@@ -41,7 +41,7 @@ complex_type!(Complex32, f32);
 complex_type!(Complex64, f64);
 
 macro_rules! complex_level1 {
-    ($module:ident, $complex:ident, $real:ty) => {
+    ($module:ident, $complex:ident, $real:ty, $real_scal:ident) => {
         #[doc = concat!("Complex BLAS-1 operations for `", stringify!($complex), "` values.")]
         pub mod $module {
             use super::$complex;
@@ -195,6 +195,63 @@ macro_rules! complex_level1 {
                 nrm2_values(x.iter().copied())
             }
 
+            /// Scales complex elements by a real scalar (`csscal` or `zdscal`).
+            #[inline]
+            pub fn $real_scal(alpha: $real, x: &mut [$complex]) {
+                for value in x {
+                    value.re *= alpha;
+                    value.im *= alpha;
+                }
+            }
+
+            /// Applies a real-cosine, real-sine rotation to complex vectors.
+            #[inline]
+            pub fn rot(
+                c: $real,
+                s: $real,
+                x: &mut [$complex],
+                y: &mut [$complex],
+            ) -> Result<(), LengthMismatch> {
+                check_lengths(x.len(), y.len())?;
+                for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+                    let old_x = *x;
+                    let old_y = *y;
+                    *x = $complex::new(c * old_x.re + s * old_y.re, c * old_x.im + s * old_y.im);
+                    *y = $complex::new(c * old_y.re - s * old_x.re, c * old_y.im - s * old_x.im);
+                }
+                Ok(())
+            }
+
+            /// Constructs the complex Givens rotation used by `crotg`/`zrotg`.
+            #[inline]
+            pub fn rotg(a: $complex, b: $complex) -> crate::ComplexGivens<$complex, $real> {
+                let abs_a = a.re.hypot(a.im);
+                let abs_b = b.re.hypot(b.im);
+                if abs_b == 0.0 {
+                    return crate::ComplexGivens {
+                        r: a,
+                        c: 1.0,
+                        s: $complex::new(0.0, 0.0),
+                    };
+                }
+                if abs_a == 0.0 {
+                    return crate::ComplexGivens {
+                        r: $complex::new(abs_b, 0.0),
+                        c: 0.0,
+                        s: $complex::new(b.re / abs_b, -b.im / abs_b),
+                    };
+                }
+                let norm = abs_a.hypot(abs_b);
+                let alpha = $complex::new(a.re / abs_a, a.im / abs_a);
+                let conjugate_b = $complex::new(b.re, -b.im);
+                let s = multiply(alpha, conjugate_b);
+                crate::ComplexGivens {
+                    r: $complex::new(alpha.re * norm, alpha.im * norm),
+                    c: abs_a / norm,
+                    s: $complex::new(s.re / norm, s.im / norm),
+                }
+            }
+
             /// Computes `y[i] += alpha * x[i]` for positive-stride views.
             #[inline]
             pub fn axpy_strided(
@@ -307,9 +364,36 @@ macro_rules! complex_level1 {
             pub fn nrm2_strided(x: Strided<'_, $complex>) -> $real {
                 nrm2_values(x.iter().copied())
             }
+
+            /// Scales a positive-stride view by a real scalar.
+            #[inline]
+            pub fn scal_real_strided(alpha: $real, mut x: StridedMut<'_, $complex>) {
+                for value in x.iter_mut() {
+                    value.re *= alpha;
+                    value.im *= alpha;
+                }
+            }
+
+            /// Applies a real-cosine, real-sine rotation to strided complex vectors.
+            #[inline]
+            pub fn rot_strided(
+                c: $real,
+                s: $real,
+                mut x: StridedMut<'_, $complex>,
+                mut y: StridedMut<'_, $complex>,
+            ) -> Result<(), LengthMismatch> {
+                check_lengths(x.len(), y.len())?;
+                for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+                    let old_x = *x;
+                    let old_y = *y;
+                    *x = $complex::new(c * old_x.re + s * old_y.re, c * old_x.im + s * old_y.im);
+                    *y = $complex::new(c * old_y.re - s * old_x.re, c * old_y.im - s * old_x.im);
+                }
+                Ok(())
+            }
         }
     };
 }
 
-complex_level1!(c, Complex32, f32);
-complex_level1!(z, Complex64, f64);
+complex_level1!(c, Complex32, f32, csscal);
+complex_level1!(z, Complex64, f64, zdscal);

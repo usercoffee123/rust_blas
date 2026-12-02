@@ -3,6 +3,7 @@ name = "blas-rust"
 version = "0.1.0"
 edition = "2021"
 description = "Safe, high-performance Rust BLAS"
+build = "build.rs"
 
 [lib]
 name = "blas_rust"
@@ -13,8 +14,14 @@ wide = "0.7"
 
 [features]
 openblas-bench = []
+reference-blas = []
 
 [[bench]]
 name = "level1"
 harness = false
+
+[[bench]]
+name = "reference_level1"
+harness = false
+required-features = ["reference-blas"]
 

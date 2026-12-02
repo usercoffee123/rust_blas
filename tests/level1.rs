@@ -115,7 +115,7 @@ fn strided_views_validate_bounds_and_operate_on_logical_elements() {
         Err(StrideError::OutOfBounds { .. })
     ));
     assert_eq!(
-        Strided::new(&[1.0, 2.0], 0, usize::MAX, 3).unwrap_err(),
+        Strided::new(&[1.0, 2.0], 0, isize::MAX, 4).unwrap_err(),
         StrideError::LengthOverflow
     );
 }
