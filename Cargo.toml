@@ -1,0 +1,20 @@
+[package]
+name = "blas-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Safe, high-performance Rust BLAS"
+
+[lib]
+name = "blas_rust"
+path = "src/lib.rs"
+
+[dependencies]
+wide = "0.7"
+
+[features]
+openblas-bench = []
+
+[[bench]]
+name = "level1"
+harness = false
+
