@@ -1,0 +1,9 @@
+[submodule "vendor/openblas"]
+	path = vendor/openblas
+	url = https://github.com/OpenMathLib/OpenBLAS.git
+[submodule "vendor/blis"]
+	path = vendor/blis
+	url = https://github.com/flame/blis.git
+[submodule "vendor/reference-lapack"]
+	path = vendor/reference-lapack
+	url = https://github.com/Reference-LAPACK/lapack.git

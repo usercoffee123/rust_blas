@@ -25,3 +25,9 @@ name = "reference_level1"
 harness = false
 required-features = ["reference-blas"]
 
+[[bench]]
+name = "openblas_level1"
+path = "benches/openblas_level1.rs"
+harness = false
+required-features = ["openblas-bench"]
+

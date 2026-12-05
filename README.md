@@ -42,21 +42,22 @@ assert_eq!(y, [6.0, 9.0, 12.0]);
 # Ok::<(), blas_rust::LengthMismatch>(())
 ```
 
-Run the test suite with `cargo test`. Run the Rust throughput benchmark with
-`cargo bench --bench level1`. To compare with OpenBLAS, build the vendored
-library and enable the optional CBLAS benchmark adapter:
+Run the test suite with `cargo test`. The basic Rust/scalar throughput
+benchmark is `cargo bench --bench level1`. For the complete comparison against
+optimized OpenBLAS, build the vendored library and run:
 
 ```sh
 make -C vendor/openblas NOFORTRAN=1 NO_LAPACK=1
 RUSTFLAGS="-L native=$PWD/vendor/openblas" \
 DYLD_LIBRARY_PATH="$PWD/vendor/openblas" \
-  cargo bench --bench level1 --features openblas-bench
+  cargo bench --bench openblas_level1 --features openblas-bench
 ```
 
-The adapter links `cblas_daxpy`, `cblas_ddot`, `cblas_dasum`, and
-`cblas_dnrm2` from OpenBLAS and pins it to one thread for a single-threaded
-comparison. It reports the median of three timed samples after warm-up.
-Performance parity remains to be established on target hardware.
+The benchmark compares every standard Level-1 routine in `s`, `d`, `c`, and
+`z`, plus mixed-precision dots, at 256, 16,384, and 1,048,576 elements. It
+prints the OpenBLAS runtime configuration, pins OpenBLAS to one thread, and
+reports median timings and Rust/OpenBLAS ratios after warm-up. These are
+machine- and build-specific microbenchmark results, not performance guarantees.
 
 ## Reference correctness and performance checks
 
@@ -73,7 +74,7 @@ cargo bench --bench reference_level1 --features reference-blas
 ```
 
 The reference benchmark reports median Rust and Reference-LAPACK timings for
-each routine at two vector sizes. It is a local microbenchmark, not a
+each routine at three vector sizes. It is a local microbenchmark, not a
 hardware-independent performance guarantee; use the output on target hardware
 to assess relative performance.
 
