@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+
+  reference-blas:
+    name: Reference BLAS tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch Reference-LAPACK
+        run: git submodule update --init -- vendor/reference-lapack
+      - name: Install native compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gfortran
+      - run: cargo test --locked --release --features reference-blas
