@@ -41,20 +41,11 @@ complex_type!(Complex32, f32);
 complex_type!(Complex64, f64);
 
 macro_rules! complex_level1 {
-    ($module:ident, $complex:ident, $real:ty, $real_scal:ident) => {
+    ($module:ident, $complex:ident, $real:ty, $iamax:path, $asum:path, $dot:path) => {
         #[doc = concat!("Complex BLAS-1 operations for `", stringify!($complex), "` values.")]
-        pub mod $module {
+        pub(crate) mod $module {
             use super::$complex;
             use crate::{LengthMismatch, Strided, StridedMut};
-
-            #[inline]
-            fn check_lengths(x: usize, y: usize) -> Result<(), LengthMismatch> {
-                if x == y {
-                    Ok(())
-                } else {
-                    Err(LengthMismatch { x, y })
-                }
-            }
 
             #[inline]
             fn multiply(x: $complex, y: $complex) -> $complex {
@@ -94,113 +85,215 @@ macro_rules! complex_level1 {
                 }
             }
 
-            /// Computes `y[i] += alpha * x[i]`.
-            #[inline]
-            pub fn axpy(
-                alpha: $complex,
-                x: &[$complex],
-                y: &mut [$complex],
-            ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                if alpha.re == 0.0 && alpha.im == 0.0 {
-                    return Ok(());
+            impl crate::Vector for [$complex] {
+                type Scalar = $complex;
+                type Real = $real;
+                #[inline]
+                fn norm(&self) -> $real {
+                    let x = self;
+                    nrm2_values(x.iter().copied())
                 }
-                for (x, y) in x.iter().zip(y.iter_mut()) {
-                    let product = multiply(alpha, *x);
-                    y.re += product.re;
-                    y.im += product.im;
+                #[inline]
+                fn abs_sum(&self) -> $real {
+                    let x = self;
+                    $asum(x)
                 }
-                Ok(())
-            }
-
-            /// Copies `x` into `y`.
-            #[inline]
-            pub fn copy(x: &[$complex], y: &mut [$complex]) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                y.copy_from_slice(x);
-                Ok(())
-            }
-
-            /// Returns the unconjugated complex dot product.
-            #[inline]
-            pub fn dotu(x: &[$complex], y: &[$complex]) -> Result<$complex, LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                let mut sum = $complex::new(0.0, 0.0);
-                for (x, y) in x.iter().zip(y) {
-                    let product = multiply(*x, *y);
-                    sum.re += product.re;
-                    sum.im += product.im;
+                #[inline]
+                fn max_abs_index(&self) -> Option<usize> {
+                    let x = self;
+                    $iamax(x)
                 }
-                Ok(sum)
-            }
-
-            /// Returns the dot product with `x` conjugated.
-            #[inline]
-            pub fn dotc(x: &[$complex], y: &[$complex]) -> Result<$complex, LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                let mut sum = $complex::new(0.0, 0.0);
-                for (x, y) in x.iter().zip(y) {
-                    let product = conjugate_multiply(*x, *y);
-                    sum.re += product.re;
-                    sum.im += product.im;
+                #[inline]
+                fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
+                    let x = self;
+                    let y = other;
+                    crate::check_lengths(x.len(), y.len())?;
+                    Ok($dot(x, y, true))
                 }
-                Ok(sum)
             }
 
-            /// Returns the sum of `|re| + |im|` for each element.
-            #[inline]
-            pub fn asum(x: &[$complex]) -> $real {
-                x.iter().map(|value| value.re.abs() + value.im.abs()).sum()
+            impl crate::ComplexVector for [$complex] {
+                type Scalar = $complex;
+                #[inline]
+                fn dot_unconjugated(&self, other: &Self) -> Result<$complex, LengthMismatch> {
+                    let x = self;
+                    let y = other;
+                    crate::check_lengths(x.len(), y.len())?;
+                    Ok($dot(x, y, false))
+                }
             }
 
-            /// Returns the first index with maximum `|re| + |im|`.
-            ///
-            /// Returns `None` for an empty slice.
-            #[inline]
-            pub fn iamax(x: &[$complex]) -> Option<usize> {
-                let (first, rest) = x.split_first()?;
-                let mut best_index = 0;
-                let mut best = first.re.abs() + first.im.abs();
-                for (index, value) in rest.iter().enumerate() {
-                    let magnitude = value.re.abs() + value.im.abs();
-                    if magnitude > best {
-                        best = magnitude;
-                        best_index = index + 1;
+            impl crate::Vector for Strided<'_, $complex> {
+                type Scalar = $complex;
+                type Real = $real;
+                #[inline]
+                fn norm(&self) -> $real {
+                    let x = *self;
+                    nrm2_values(x.iter().copied())
+                }
+                #[inline]
+                fn abs_sum(&self) -> $real {
+                    let x = *self;
+                    x.iter().map(|value| value.re.abs() + value.im.abs()).sum()
+                }
+                #[inline]
+                fn max_abs_index(&self) -> Option<usize> {
+                    let x = *self;
+                    let mut iter = x.iter().enumerate();
+                    let (mut best_index, first) = iter.next()?;
+                    let mut best = first.re.abs() + first.im.abs();
+                    for (index, value) in iter {
+                        let magnitude = value.re.abs() + value.im.abs();
+                        if magnitude > best {
+                            best = magnitude;
+                            best_index = index;
+                        }
+                    }
+                    Some(best_index)
+                }
+                #[inline]
+                fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
+                    let x = *self;
+                    let y = *other;
+                    crate::check_lengths(x.len(), y.len())?;
+                    let mut sum = $complex::new(0.0, 0.0);
+                    for (x, y) in x.iter().zip(y.iter()) {
+                        let product = conjugate_multiply(*x, *y);
+                        sum.re += product.re;
+                        sum.im += product.im;
+                    }
+                    Ok(sum)
+                }
+            }
+
+            impl crate::ComplexVector for Strided<'_, $complex> {
+                type Scalar = $complex;
+                #[inline]
+                fn dot_unconjugated(&self, other: &Self) -> Result<$complex, LengthMismatch> {
+                    let x = *self;
+                    let y = *other;
+                    crate::check_lengths(x.len(), y.len())?;
+                    let mut sum = $complex::new(0.0, 0.0);
+                    for (x, y) in x.iter().zip(y.iter()) {
+                        let product = multiply(*x, *y);
+                        sum.re += product.re;
+                        sum.im += product.im;
+                    }
+                    Ok(sum)
+                }
+            }
+
+            impl crate::VectorMut for [$complex] {
+                type Scalar = $complex;
+                type Source<'a> = [$complex];
+                type Other<'a> = [$complex];
+                #[inline]
+                fn scale(&mut self, alpha: $complex) -> () {
+                    let x = self;
+                    for value in x {
+                        *value = multiply(alpha, *value);
                     }
                 }
-                Some(best_index)
-            }
-
-            /// Multiplies every element of `x` by `alpha`.
-            #[inline]
-            pub fn scal(alpha: $complex, x: &mut [$complex]) {
-                for value in x {
-                    *value = multiply(alpha, *value);
+                #[inline]
+                fn add_scaled<'a>(
+                    &mut self,
+                    alpha: $complex,
+                    source: &(impl AsRef<Self::Source<'a>> + ?Sized),
+                ) -> Result<(), LengthMismatch> {
+                    let x = source.as_ref();
+                    let y = self;
+                    crate::check_lengths(x.len(), y.len())?;
+                    if alpha.re == 0.0 && alpha.im == 0.0 {
+                        return Ok(());
+                    }
+                    for (x, y) in x.iter().zip(y.iter_mut()) {
+                        let product = multiply(alpha, *x);
+                        y.re += product.re;
+                        y.im += product.im;
+                    }
+                    Ok(())
+                }
+                #[inline]
+                fn swap_with<'a>(
+                    &mut self,
+                    other: &mut (impl AsMut<Self::Other<'a>> + ?Sized),
+                ) -> Result<(), LengthMismatch> {
+                    let x = self;
+                    let y = other.as_mut();
+                    crate::check_lengths(x.len(), y.len())?;
+                    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+                        std::mem::swap(x, y);
+                    }
+                    Ok(())
                 }
             }
 
-            /// Swaps corresponding elements of `x` and `y`.
-            #[inline]
-            pub fn swap(x: &mut [$complex], y: &mut [$complex]) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-                    std::mem::swap(x, y);
+            impl crate::ComplexVectorMut for [$complex] {
+                type Real = $real;
+                #[inline]
+                fn scale_real(&mut self, alpha: $real) -> () {
+                    let x = self;
+                    for value in x {
+                        value.re *= alpha;
+                        value.im *= alpha;
+                    }
                 }
-                Ok(())
             }
 
-            /// Returns the Euclidean norm of `x`.
-            #[inline]
-            pub fn nrm2(x: &[$complex]) -> $real {
-                nrm2_values(x.iter().copied())
+            impl crate::VectorMut for StridedMut<'_, $complex> {
+                type Scalar = $complex;
+                type Source<'a> = Strided<'a, $complex>;
+                type Other<'a> = StridedMut<'a, $complex>;
+                #[inline]
+                fn scale(&mut self, alpha: $complex) -> () {
+                    let mut x = self.reborrow();
+                    for value in x.iter_mut() {
+                        *value = multiply(alpha, *value);
+                    }
+                }
+                #[inline]
+                fn add_scaled<'a>(
+                    &mut self,
+                    alpha: $complex,
+                    source: &(impl AsRef<Self::Source<'a>> + ?Sized),
+                ) -> Result<(), LengthMismatch> {
+                    let x = *source.as_ref();
+                    let mut y = self.reborrow();
+                    crate::check_lengths(x.len(), y.len())?;
+                    if alpha.re == 0.0 && alpha.im == 0.0 {
+                        return Ok(());
+                    }
+                    for (x, y) in x.iter().zip(y.iter_mut()) {
+                        let product = multiply(alpha, *x);
+                        y.re += product.re;
+                        y.im += product.im;
+                    }
+                    Ok(())
+                }
+                #[inline]
+                fn swap_with<'a>(
+                    &mut self,
+                    other: &mut (impl AsMut<Self::Other<'a>> + ?Sized),
+                ) -> Result<(), LengthMismatch> {
+                    let mut x = self.reborrow();
+                    let mut y = other.as_mut().reborrow();
+                    crate::check_lengths(x.len(), y.len())?;
+                    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+                        std::mem::swap(x, y);
+                    }
+                    Ok(())
+                }
             }
 
-            /// Scales complex elements by a real scalar (`csscal` or `zdscal`).
-            #[inline]
-            pub fn $real_scal(alpha: $real, x: &mut [$complex]) {
-                for value in x {
-                    value.re *= alpha;
-                    value.im *= alpha;
+            impl crate::ComplexVectorMut for StridedMut<'_, $complex> {
+                type Real = $real;
+                #[inline]
+                fn scale_real(&mut self, alpha: $real) -> () {
+                    let mut x = self.reborrow();
+                    for value in x.iter_mut() {
+                        value.re *= alpha;
+                        value.im *= alpha;
+                    }
                 }
             }
 
@@ -212,7 +305,7 @@ macro_rules! complex_level1 {
                 x: &mut [$complex],
                 y: &mut [$complex],
             ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
+                crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
                     let old_x = *x;
                     let old_y = *y;
@@ -224,18 +317,21 @@ macro_rules! complex_level1 {
 
             /// Constructs the complex Givens rotation used by `crotg`/`zrotg`.
             #[inline]
-            pub fn rotg(a: $complex, b: $complex) -> crate::ComplexGivens<$complex, $real> {
+            pub fn rotg(
+                a: $complex,
+                b: $complex,
+            ) -> crate::rotation::ComplexGivens<$complex, $real> {
                 let abs_a = a.re.hypot(a.im);
                 let abs_b = b.re.hypot(b.im);
                 if abs_b == 0.0 {
-                    return crate::ComplexGivens {
+                    return crate::rotation::ComplexGivens {
                         r: a,
                         c: 1.0,
                         s: $complex::new(0.0, 0.0),
                     };
                 }
                 if abs_a == 0.0 {
-                    return crate::ComplexGivens {
+                    return crate::rotation::ComplexGivens {
                         r: $complex::new(abs_b, 0.0),
                         c: 0.0,
                         s: $complex::new(b.re / abs_b, -b.im / abs_b),
@@ -245,132 +341,10 @@ macro_rules! complex_level1 {
                 let alpha = $complex::new(a.re / abs_a, a.im / abs_a);
                 let conjugate_b = $complex::new(b.re, -b.im);
                 let s = multiply(alpha, conjugate_b);
-                crate::ComplexGivens {
+                crate::rotation::ComplexGivens {
                     r: $complex::new(alpha.re * norm, alpha.im * norm),
                     c: abs_a / norm,
                     s: $complex::new(s.re / norm, s.im / norm),
-                }
-            }
-
-            /// Computes `y[i] += alpha * x[i]` for positive-stride views.
-            #[inline]
-            pub fn axpy_strided(
-                alpha: $complex,
-                x: Strided<'_, $complex>,
-                mut y: StridedMut<'_, $complex>,
-            ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                if alpha.re == 0.0 && alpha.im == 0.0 {
-                    return Ok(());
-                }
-                for (x, y) in x.iter().zip(y.iter_mut()) {
-                    let product = multiply(alpha, *x);
-                    y.re += product.re;
-                    y.im += product.im;
-                }
-                Ok(())
-            }
-
-            /// Copies positive-stride view `x` into `y`.
-            #[inline]
-            pub fn copy_strided(
-                x: Strided<'_, $complex>,
-                mut y: StridedMut<'_, $complex>,
-            ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                for (x, y) in x.iter().zip(y.iter_mut()) {
-                    *y = *x;
-                }
-                Ok(())
-            }
-
-            /// Returns the unconjugated dot product of positive-stride views.
-            #[inline]
-            pub fn dotu_strided(
-                x: Strided<'_, $complex>,
-                y: Strided<'_, $complex>,
-            ) -> Result<$complex, LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                let mut sum = $complex::new(0.0, 0.0);
-                for (x, y) in x.iter().zip(y.iter()) {
-                    let product = multiply(*x, *y);
-                    sum.re += product.re;
-                    sum.im += product.im;
-                }
-                Ok(sum)
-            }
-
-            /// Returns the conjugated dot product of positive-stride views.
-            #[inline]
-            pub fn dotc_strided(
-                x: Strided<'_, $complex>,
-                y: Strided<'_, $complex>,
-            ) -> Result<$complex, LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                let mut sum = $complex::new(0.0, 0.0);
-                for (x, y) in x.iter().zip(y.iter()) {
-                    let product = conjugate_multiply(*x, *y);
-                    sum.re += product.re;
-                    sum.im += product.im;
-                }
-                Ok(sum)
-            }
-
-            /// Returns the sum of `|re| + |im|` for a positive-stride view.
-            #[inline]
-            pub fn asum_strided(x: Strided<'_, $complex>) -> $real {
-                x.iter().map(|value| value.re.abs() + value.im.abs()).sum()
-            }
-
-            /// Returns the first index with maximum `|re| + |im|`.
-            #[inline]
-            pub fn iamax_strided(x: Strided<'_, $complex>) -> Option<usize> {
-                let mut iter = x.iter().enumerate();
-                let (mut best_index, first) = iter.next()?;
-                let mut best = first.re.abs() + first.im.abs();
-                for (index, value) in iter {
-                    let magnitude = value.re.abs() + value.im.abs();
-                    if magnitude > best {
-                        best = magnitude;
-                        best_index = index;
-                    }
-                }
-                Some(best_index)
-            }
-
-            /// Multiplies each element in a positive-stride view by `alpha`.
-            #[inline]
-            pub fn scal_strided(alpha: $complex, mut x: StridedMut<'_, $complex>) {
-                for value in x.iter_mut() {
-                    *value = multiply(alpha, *value);
-                }
-            }
-
-            /// Swaps two positive-stride views.
-            #[inline]
-            pub fn swap_strided(
-                mut x: StridedMut<'_, $complex>,
-                mut y: StridedMut<'_, $complex>,
-            ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
-                for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-                    std::mem::swap(x, y);
-                }
-                Ok(())
-            }
-
-            /// Returns the Euclidean norm of a positive-stride view.
-            #[inline]
-            pub fn nrm2_strided(x: Strided<'_, $complex>) -> $real {
-                nrm2_values(x.iter().copied())
-            }
-
-            /// Scales a positive-stride view by a real scalar.
-            #[inline]
-            pub fn scal_real_strided(alpha: $real, mut x: StridedMut<'_, $complex>) {
-                for value in x.iter_mut() {
-                    value.re *= alpha;
-                    value.im *= alpha;
                 }
             }
 
@@ -382,7 +356,7 @@ macro_rules! complex_level1 {
                 mut x: StridedMut<'_, $complex>,
                 mut y: StridedMut<'_, $complex>,
             ) -> Result<(), LengthMismatch> {
-                check_lengths(x.len(), y.len())?;
+                crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
                     let old_x = *x;
                     let old_y = *y;
@@ -395,5 +369,19 @@ macro_rules! complex_level1 {
     };
 }
 
-complex_level1!(c, Complex32, f32, csscal);
-complex_level1!(z, Complex64, f64, zdscal);
+complex_level1!(
+    c,
+    Complex32,
+    f32,
+    crate::simd::complex_iamax_f32,
+    crate::simd::complex_asum_f32,
+    crate::simd::complex_dot_f32
+);
+complex_level1!(
+    z,
+    Complex64,
+    f64,
+    crate::simd::complex_iamax_f64,
+    crate::simd::complex_asum_f64,
+    crate::simd::complex_dot_f64
+);

@@ -1,3 +1,4 @@
+use crate::{Complex32, Complex64};
 use wide::{f32x4, f64x2};
 
 #[inline]
@@ -184,4 +185,286 @@ pub(crate) fn asum_f64(x: &[f64]) -> f64 {
         result += value.abs();
     }
     result
+}
+
+// NEON fast_max propagates NaNs, so we can detect them after the tree and
+// rescan only the affected block. Other backends may drop NaNs arbitrarily,
+// so clear unordered lanes up front on those targets.
+#[inline]
+fn max_numbers_f32(v: f32x4) -> f32x4 {
+    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+        v
+    } else {
+        v.is_nan().blend(f32x4::ZERO, v)
+    }
+}
+
+#[inline]
+fn max_numbers_f64(v: f64x2) -> f64x2 {
+    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+        v
+    } else {
+        v.is_nan().blend(f64x2::ZERO, v)
+    }
+}
+
+macro_rules! iamax_blocks {
+    ($name:ident, $elem:ty, $real:ty, $width:literal, $load:ident, $clean:ident, $magnitude:expr) => {
+        #[inline]
+        pub(crate) fn $name(x: &[$elem]) -> Option<usize> {
+            let magnitude = $magnitude;
+            let mut best = magnitude(x.first()?);
+            if best.is_nan() {
+                return Some(0);
+            }
+            const HALF: usize = $width * 8;
+            const BLOCK: usize = HALF * 2;
+            let chunks = x.chunks_exact(BLOCK);
+            let tail = chunks.remainder();
+            let mut winner = None;
+            for (block, chunk) in chunks.enumerate() {
+                let reduce = |x: &[$elem]| {
+                    let a = $clean($load(&x[..$width]));
+                    let b = $clean($load(&x[$width..2 * $width]));
+                    let c = $clean($load(&x[2 * $width..3 * $width]));
+                    let d = $clean($load(&x[3 * $width..4 * $width]));
+                    let e = $clean($load(&x[4 * $width..5 * $width]));
+                    let f = $clean($load(&x[5 * $width..6 * $width]));
+                    let g = $clean($load(&x[6 * $width..7 * $width]));
+                    let h = $clean($load(&x[7 * $width..8 * $width]));
+                    a.fast_max(b)
+                        .fast_max(c.fast_max(d))
+                        .fast_max(e.fast_max(f).fast_max(g.fast_max(h)))
+                };
+                let lanes = reduce(&chunk[..HALF]).fast_max(reduce(&chunk[HALF..]));
+                let top = if cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+                    && lanes.is_nan().any()
+                {
+                    chunk.iter().map(magnitude).fold(0.0 as $real, <$real>::max)
+                } else {
+                    lanes
+                        .to_array()
+                        .into_iter()
+                        .fold(0.0 as $real, <$real>::max)
+                };
+                if top > best {
+                    best = top;
+                    winner = Some(block * BLOCK);
+                }
+            }
+            let tail_start = x.len() - tail.len();
+            for (i, v) in tail.iter().enumerate() {
+                let value = magnitude(v);
+                if value > best {
+                    best = value;
+                    winner = Some(tail_start + i);
+                }
+            }
+            match winner {
+                Some(start) if start < tail_start => x[start..start + BLOCK]
+                    .iter()
+                    .position(|v| magnitude(v) == best)
+                    .map(|i| start + i),
+                Some(index) => Some(index),
+                None => Some(0),
+            }
+        }
+    };
+}
+
+#[inline]
+fn abs_f32(x: &[f32]) -> f32x4 {
+    load_f32(x).abs()
+}
+#[inline]
+fn abs_f64(x: &[f64]) -> f64x2 {
+    load_f64(x).abs()
+}
+
+#[inline]
+fn components_f32(x: &[Complex32]) -> (f32x4, f32x4) {
+    (
+        f32x4::new([x[0].re, x[1].re, x[2].re, x[3].re]),
+        f32x4::new([x[0].im, x[1].im, x[2].im, x[3].im]),
+    )
+}
+#[inline]
+fn components_f64(x: &[Complex64]) -> (f64x2, f64x2) {
+    (
+        f64x2::new([x[0].re, x[1].re]),
+        f64x2::new([x[0].im, x[1].im]),
+    )
+}
+#[inline]
+fn complex_abs_f32(x: &[Complex32]) -> f32x4 {
+    f32x4::new([
+        x[0].re.abs() + x[0].im.abs(),
+        x[1].re.abs() + x[1].im.abs(),
+        x[2].re.abs() + x[2].im.abs(),
+        x[3].re.abs() + x[3].im.abs(),
+    ])
+}
+#[inline]
+fn complex_abs_f64(x: &[Complex64]) -> f64x2 {
+    f64x2::new([
+        x[0].re.abs() + x[0].im.abs(),
+        x[1].re.abs() + x[1].im.abs(),
+    ])
+}
+
+iamax_blocks!(
+    iamax_f32,
+    f32,
+    f32,
+    4,
+    abs_f32,
+    max_numbers_f32,
+    |v: &f32| v.abs()
+);
+iamax_blocks!(
+    iamax_f64,
+    f64,
+    f64,
+    2,
+    abs_f64,
+    max_numbers_f64,
+    |v: &f64| v.abs()
+);
+iamax_blocks!(
+    complex_iamax_f32,
+    Complex32,
+    f32,
+    4,
+    complex_abs_f32,
+    max_numbers_f32,
+    |v: &Complex32| v.re.abs() + v.im.abs()
+);
+iamax_blocks!(
+    complex_iamax_f64,
+    Complex64,
+    f64,
+    2,
+    complex_abs_f64,
+    max_numbers_f64,
+    |v: &Complex64| v.re.abs() + v.im.abs()
+);
+
+#[inline]
+fn interleaved_f32(x: &[Complex32]) -> f32x4 {
+    f32x4::new([x[0].re, x[0].im, x[1].re, x[1].im])
+}
+
+#[inline]
+fn interleaved_f64(x: &[Complex64]) -> f64x2 {
+    f64x2::new([x[0].re, x[0].im])
+}
+
+macro_rules! complex_reductions {
+    ($asum:ident, $dot:ident, $complex:ty, $real:ty, $vec:ident, $width:literal, $accumulators:literal, $load:ident, $interleaved:ident, $pairs:literal) => {
+        #[inline]
+        pub(crate) fn $asum(x: &[$complex]) -> $real {
+            let mut sums = [$vec::ZERO; 8];
+            let chunks = x.chunks_exact($pairs * 8);
+            let tail = chunks.remainder();
+            for block in chunks {
+                for (sum, values) in sums.iter_mut().zip(block.chunks_exact($pairs)) {
+                    *sum += $interleaved(values).abs();
+                }
+            }
+            let lo = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+            let hi = (sums[4] + sums[5]) + (sums[6] + sums[7]);
+            let mut sum = (lo + hi).reduce_add();
+            for v in tail {
+                sum += v.re.abs() + v.im.abs();
+            }
+            sum
+        }
+
+        #[inline]
+        pub(crate) fn $dot(x: &[$complex], y: &[$complex], conjugate: bool) -> $complex {
+            let mut real = [$vec::ZERO; $accumulators];
+            let mut imag = [$vec::ZERO; $accumulators];
+            const BLOCK: usize = $width * $accumulators;
+            let end = x.len() / BLOCK * BLOCK;
+            for (xb, yb) in x.chunks_exact(BLOCK).zip(y.chunks_exact(BLOCK)) {
+                for (j, (x, y)) in xb
+                    .chunks_exact($width)
+                    .zip(yb.chunks_exact($width))
+                    .enumerate()
+                {
+                    let (xr, xi) = $load(x);
+                    let (yr, yi) = $load(y);
+                    if conjugate {
+                        real[j] += xr * yr + xi * yi;
+                        imag[j] += xr * yi - xi * yr;
+                    } else {
+                        real[j] += xr * yr - xi * yi;
+                        imag[j] += xr * yi + xi * yr;
+                    }
+                }
+            }
+            let mut rvec = real[0];
+            let mut ivec = imag[0];
+            for (&rv, &iv) in real[1..].iter().zip(&imag[1..]) {
+                rvec = rvec + rv;
+                ivec = ivec + iv;
+            }
+            let mut r = rvec.reduce_add();
+            let mut i = ivec.reduce_add();
+            for (x, y) in x[end..].iter().zip(&y[end..]) {
+                if conjugate {
+                    r += x.re * y.re + x.im * y.im;
+                    i += x.re * y.im - x.im * y.re;
+                } else {
+                    r += x.re * y.re - x.im * y.im;
+                    i += x.re * y.im + x.im * y.re;
+                }
+            }
+            <$complex>::new(r, i)
+        }
+    };
+}
+complex_reductions!(
+    complex_asum_f32,
+    complex_dot_f32,
+    Complex32,
+    f32,
+    f32x4,
+    4,
+    4,
+    components_f32,
+    interleaved_f32,
+    2
+);
+complex_reductions!(
+    complex_asum_f64,
+    complex_dot_f64,
+    Complex64,
+    f64,
+    f64x2,
+    2,
+    4,
+    components_f64,
+    interleaved_f64,
+    1
+);
+
+#[inline]
+pub(crate) fn mixed_dot(initial: f64, x: &[f32], y: &[f32]) -> f64 {
+    let mut sums = [f64x2::ZERO; 4];
+    let end = x.len() / 8 * 8;
+    for (xb, yb) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+        for (sum, (x, y)) in sums
+            .iter_mut()
+            .zip(xb.chunks_exact(2).zip(yb.chunks_exact(2)))
+        {
+            *sum += f64x2::new([f64::from(x[0]), f64::from(x[1])])
+                * f64x2::new([f64::from(y[0]), f64::from(y[1])]);
+        }
+    }
+    let mut sum = initial + ((sums[0] + sums[1]) + (sums[2] + sums[3])).reduce_add();
+    for (&x, &y) in x[end..].iter().zip(&y[end..]) {
+        sum += f64::from(x) * f64::from(y);
+    }
+    sum
 }

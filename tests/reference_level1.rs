@@ -1,6 +1,7 @@
 #![cfg(feature = "reference-blas")]
 
-use blas_rust::{c, d, s, z, Complex32, Complex64, ModifiedRotation, Strided, StridedMut};
+use blas_rust::prelude::*;
+use blas_rust::rotation::{self, ModifiedRotation};
 use std::ffi::c_void;
 
 extern "C" {
@@ -203,7 +204,7 @@ fn check_s_rotmg(d1: f32, d2: f32, x1: f32, y1: f32) {
             params.as_mut_ptr(),
         )
     };
-    let actual = s::rotmg(d1, d2, x1, y1);
+    let actual = rotation::modified_givens(d1 as f32, d2, x1, y1);
     close_f32(actual.d1, reference_d1);
     close_f32(actual.d2, reference_d2);
     close_f32(actual.x1, reference_x1);
@@ -226,7 +227,7 @@ fn check_d_rotmg(d1: f64, d2: f64, x1: f64, y1: f64) {
             params.as_mut_ptr(),
         )
     };
-    let actual = d::rotmg(d1, d2, x1, y1);
+    let actual = rotation::modified_givens(d1 as f64, d2, x1, y1);
     close_f64(actual.d1, reference_d1);
     close_f64(actual.d2, reference_d2);
     close_f64(actual.x1, reference_x1);
@@ -243,19 +244,19 @@ fn all_single_real_level1_routines_match_reference() {
     let y = [4.0_f32, -1.0, 2.0, 5.0];
     let n = x.len() as i32;
 
-    assert_eq!(s::dot(&x, &y).unwrap(), unsafe {
+    assert_eq!(x.dot(&y).unwrap(), unsafe {
         cblas_sdot(n, x.as_ptr(), 1, y.as_ptr(), 1)
     });
-    close_f32(s::asum(&x), unsafe { cblas_sasum(n, x.as_ptr(), 1) });
-    close_f32(s::nrm2(&x), unsafe { cblas_snrm2(n, x.as_ptr(), 1) });
+    close_f32(x.abs_sum(), unsafe { cblas_sasum(n, x.as_ptr(), 1) });
+    close_f32(x.norm(), unsafe { cblas_snrm2(n, x.as_ptr(), 1) });
     assert_eq!(
-        s::iamax(&x),
+        x.max_abs_index(),
         Some(unsafe { cblas_isamax(n, x.as_ptr(), 1) })
     );
 
     let mut actual = y;
     let mut expected = y;
-    s::axpy(0.5, &x, &mut actual).unwrap();
+    actual.add_scaled(0.5, &x).unwrap();
     unsafe { cblas_saxpy(n, 0.5, x.as_ptr(), 1, expected.as_mut_ptr(), 1) };
     for (a, e) in actual.iter().zip(expected) {
         close_f32(*a, e);
@@ -263,14 +264,14 @@ fn all_single_real_level1_routines_match_reference() {
 
     actual = [0.0; 4];
     unsafe { cblas_scopy(n, x.as_ptr(), 1, actual.as_mut_ptr(), 1) };
-    s::copy(&x, &mut expected).unwrap();
+    expected.copy_from_slice(&x);
     assert_eq!(expected, x);
     assert_eq!(actual, expected);
 
     actual = x;
     unsafe { cblas_sscal(n, -2.0, actual.as_mut_ptr(), 1) };
     let mut scaled = x;
-    s::scal(-2.0, &mut scaled);
+    scaled.scale(-2.0);
     assert_eq!(actual, scaled);
 
     let mut swap_actual = x;
@@ -286,7 +287,7 @@ fn all_single_real_level1_routines_match_reference() {
             1,
         )
     };
-    s::swap(&mut swap_actual, &mut swap_expected).unwrap();
+    swap_actual.swap_with(&mut swap_expected).unwrap();
     assert_eq!(swap_actual, reference_swap_x);
     assert_eq!(swap_expected, reference_swap_y);
 
@@ -294,7 +295,7 @@ fn all_single_real_level1_routines_match_reference() {
     let mut ry = y;
     let mut ex = x;
     let mut ey = y;
-    s::rot(0.8, 0.6, &mut rx, &mut ry).unwrap();
+    rotation::rotate(0.8, 0.6, &mut rx, &mut ry).unwrap();
     unsafe { cblas_srot(n, ex.as_mut_ptr(), 1, ey.as_mut_ptr(), 1, 0.8, 0.6) };
     for (a, e) in rx.iter().zip(ex) {
         close_f32(*a, e);
@@ -305,7 +306,7 @@ fn all_single_real_level1_routines_match_reference() {
 
     let (mut a, mut b, mut c, mut sine) = (3.0_f32, -4.0_f32, 0.0, 0.0);
     unsafe { cblas_srotg(&mut a, &mut b, &mut c, &mut sine) };
-    let result = s::rotg(3.0, -4.0);
+    let result = rotation::givens(3.0 as f32, -4.0);
     close_f32(result.r, a);
     close_f32(result.z, b);
     close_f32(result.c, c);
@@ -319,7 +320,7 @@ fn all_single_real_level1_routines_match_reference() {
     };
     let params = [-1.0, rotation.h11, rotation.h21, rotation.h12, rotation.h22];
     let (mut rx, mut ry, mut ex, mut ey) = (x, y, x, y);
-    s::rotm(rotation, &mut rx, &mut ry).unwrap();
+    rotation.apply(&mut rx, &mut ry).unwrap();
     unsafe { cblas_srotm(n, ex.as_mut_ptr(), 1, ey.as_mut_ptr(), 1, params.as_ptr()) };
     for (a, e) in rx.iter().zip(ex) {
         close_f32(*a, e);
@@ -343,7 +344,7 @@ fn all_single_real_level1_routines_match_reference() {
             p.as_mut_ptr(),
         )
     };
-    let generated = s::rotmg(rd1, rd2, rx1, y1);
+    let generated = rotation::modified_givens(rd1 as f32, rd2, rx1, y1);
     close_f32(generated.d1, reference_d1);
     close_f32(generated.d2, reference_d2);
     close_f32(generated.x1, reference_x1);
@@ -353,7 +354,7 @@ fn all_single_real_level1_routines_match_reference() {
     close_f32(generated.rotation.h21, expanded.h21);
     close_f32(generated.rotation.h22, expanded.h22);
 
-    close_f32(s::sdsdot(0.25, &x, &y).unwrap(), unsafe {
+    close_f32(x.dot_precise_with_offset(&y, 0.25).unwrap(), unsafe {
         cblas_sdsdot(n, 0.25, x.as_ptr(), 1, y.as_ptr(), 1)
     });
 }
@@ -363,7 +364,7 @@ fn rotation_generators_cover_zero_sign_and_rescaling_paths() {
     for (a, b) in [(0.0_f32, 0.0), (0.0, -3.0), (-3.0, 0.0), (-3.0, 4.0)] {
         let (mut reference_a, mut reference_b, mut c, mut sine) = (a, b, 0.0, 0.0);
         unsafe { cblas_srotg(&mut reference_a, &mut reference_b, &mut c, &mut sine) };
-        let actual = s::rotg(a, b);
+        let actual = rotation::givens(a as f32, b);
         close_f32(actual.r, reference_a);
         close_f32(actual.z, reference_b);
         close_f32(actual.c, c);
@@ -373,7 +374,7 @@ fn rotation_generators_cover_zero_sign_and_rescaling_paths() {
     for (a, b) in [(0.0_f64, 0.0), (0.0, -3.0), (-3.0, 0.0), (-3.0, 4.0)] {
         let (mut reference_a, mut reference_b, mut c, mut sine) = (a, b, 0.0, 0.0);
         unsafe { cblas_drotg(&mut reference_a, &mut reference_b, &mut c, &mut sine) };
-        let actual = d::rotg(a, b);
+        let actual = rotation::givens(a as f64, b);
         close_f64(actual.r, reference_a);
         close_f64(actual.z, reference_b);
         close_f64(actual.c, c);
@@ -396,7 +397,7 @@ fn rotation_generators_cover_zero_sign_and_rescaling_paths() {
                 (&mut sine as *mut Complex32).cast(),
             )
         };
-        let actual = c::rotg(a, b);
+        let actual = rotation::givens(a, b);
         close_c32(actual.r, reference_a);
         close_f32(actual.c, c);
         close_c32(actual.s, sine);
@@ -418,7 +419,7 @@ fn rotation_generators_cover_zero_sign_and_rescaling_paths() {
                 (&mut sine as *mut Complex64).cast(),
             )
         };
-        let actual = z::rotg(a, b);
+        let actual = rotation::givens(a, b);
         close_c64(actual.r, reference_a);
         close_f64(actual.c, c);
         close_c64(actual.s, sine);
@@ -443,19 +444,19 @@ fn all_double_real_level1_routines_match_reference() {
     let y = [4.0_f64, -1.0, 2.0, 5.0];
     let n = x.len() as i32;
 
-    close_f64(d::dot(&x, &y).unwrap(), unsafe {
+    close_f64(x.dot(&y).unwrap(), unsafe {
         cblas_ddot(n, x.as_ptr(), 1, y.as_ptr(), 1)
     });
-    close_f64(d::asum(&x), unsafe { cblas_dasum(n, x.as_ptr(), 1) });
-    close_f64(d::nrm2(&x), unsafe { cblas_dnrm2(n, x.as_ptr(), 1) });
+    close_f64(x.abs_sum(), unsafe { cblas_dasum(n, x.as_ptr(), 1) });
+    close_f64(x.norm(), unsafe { cblas_dnrm2(n, x.as_ptr(), 1) });
     assert_eq!(
-        d::iamax(&x),
+        x.max_abs_index(),
         Some(unsafe { cblas_idamax(n, x.as_ptr(), 1) })
     );
 
     let mut actual = y;
     let mut expected = y;
-    d::axpy(0.5, &x, &mut actual).unwrap();
+    actual.add_scaled(0.5, &x).unwrap();
     unsafe { cblas_daxpy(n, 0.5, x.as_ptr(), 1, expected.as_mut_ptr(), 1) };
     for (a, e) in actual.iter().zip(expected) {
         close_f64(*a, e);
@@ -464,12 +465,12 @@ fn all_double_real_level1_routines_match_reference() {
     let mut copied = [0.0; 4];
     unsafe { cblas_dcopy(n, x.as_ptr(), 1, copied.as_mut_ptr(), 1) };
     let mut rust_copy = [0.0; 4];
-    d::copy(&x, &mut rust_copy).unwrap();
+    rust_copy.copy_from_slice(&x);
     assert_eq!(copied, rust_copy);
 
     let mut scaled = x;
     let mut reference_scaled = x;
-    d::scal(-2.0, &mut scaled);
+    scaled.scale(-2.0);
     unsafe { cblas_dscal(n, -2.0, reference_scaled.as_mut_ptr(), 1) };
     assert_eq!(scaled, reference_scaled);
 
@@ -477,7 +478,7 @@ fn all_double_real_level1_routines_match_reference() {
     let mut sy = y;
     let mut ex = x;
     let mut ey = y;
-    d::swap(&mut sx, &mut sy).unwrap();
+    sx.swap_with(&mut sy).unwrap();
     unsafe { cblas_dswap(n, ex.as_mut_ptr(), 1, ey.as_mut_ptr(), 1) };
     assert_eq!(sx, ex);
     assert_eq!(sy, ey);
@@ -486,7 +487,7 @@ fn all_double_real_level1_routines_match_reference() {
     let mut ry = y;
     let mut ex = x;
     let mut ey = y;
-    d::rot(0.8, 0.6, &mut rx, &mut ry).unwrap();
+    rotation::rotate(0.8, 0.6, &mut rx, &mut ry).unwrap();
     unsafe { cblas_drot(n, ex.as_mut_ptr(), 1, ey.as_mut_ptr(), 1, 0.8, 0.6) };
     for (a, e) in rx.iter().zip(ex) {
         close_f64(*a, e);
@@ -497,7 +498,7 @@ fn all_double_real_level1_routines_match_reference() {
 
     let (mut a, mut b, mut c, mut sine) = (3.0_f64, -4.0_f64, 0.0, 0.0);
     unsafe { cblas_drotg(&mut a, &mut b, &mut c, &mut sine) };
-    let result = d::rotg(3.0, -4.0);
+    let result = rotation::givens(3.0 as f64, -4.0);
     close_f64(result.r, a);
     close_f64(result.z, b);
     close_f64(result.c, c);
@@ -511,7 +512,7 @@ fn all_double_real_level1_routines_match_reference() {
     };
     let params = [-1.0, rotation.h11, rotation.h21, rotation.h12, rotation.h22];
     let (mut rx, mut ry, mut ex, mut ey) = (x, y, x, y);
-    d::rotm(rotation, &mut rx, &mut ry).unwrap();
+    rotation.apply(&mut rx, &mut ry).unwrap();
     unsafe { cblas_drotm(n, ex.as_mut_ptr(), 1, ey.as_mut_ptr(), 1, params.as_ptr()) };
     for (a, e) in rx.iter().zip(ex) {
         close_f64(*a, e);
@@ -531,7 +532,7 @@ fn all_double_real_level1_routines_match_reference() {
             p.as_mut_ptr(),
         )
     };
-    let generated = d::rotmg(2.0, 3.0, 4.0, 5.0);
+    let generated = rotation::modified_givens(2.0 as f64, 3.0, 4.0, 5.0);
     close_f64(generated.d1, reference_d1);
     close_f64(generated.d2, reference_d2);
     close_f64(generated.x1, reference_x1);
@@ -543,7 +544,7 @@ fn all_double_real_level1_routines_match_reference() {
 
     let xf = [1.0_f32, -2.0, 3.5, 0.25];
     let yf = [4.0_f32, -1.0, 2.0, 5.0];
-    close_f64(d::dsdot(&xf, &yf).unwrap(), unsafe {
+    close_f64(xf.dot_precise(&yf).unwrap(), unsafe {
         cblas_dsdot(n, xf.as_ptr(), 1, yf.as_ptr(), 1)
     });
 }
@@ -554,14 +555,14 @@ fn negative_strides_follow_reference_blas_logical_order() {
     let mut actual = [4.0_f64, -30.0, 5.0, -30.0, 6.0];
     let mut expected = actual;
     let xv = Strided::new(&x, 4, -2, 3).unwrap();
-    let yv = StridedMut::new(&mut actual, 4, -2, 3).unwrap();
-    d::axpy_strided(0.5, xv, yv).unwrap();
+    let mut yv = StridedMut::new(&mut actual, 4, -2, 3).unwrap();
+    yv.add_scaled(0.5, &xv).unwrap();
     unsafe { cblas_daxpy(3, 0.5, x.as_ptr(), -2, expected.as_mut_ptr(), -2) };
     for (a, e) in actual.iter().zip(expected) {
         close_f64(*a, e);
     }
     assert_eq!(
-        d::dot_strided(xv, Strided::new(&expected, 4, -2, 3).unwrap()).unwrap(),
+        xv.dot(&Strided::new(&expected, 4, -2, 3).unwrap()).unwrap(),
         unsafe { cblas_ddot(3, x.as_ptr(), -2, expected.as_ptr(), -2) }
     );
 }
@@ -590,16 +591,14 @@ fn all_complex_single_level1_routines_match_reference() {
             (&mut dotc as *mut Complex32).cast(),
         );
     }
-    close_c32(c::dotu(&x, &y).unwrap(), dotu);
-    close_c32(c::dotc(&x, &y).unwrap(), dotc);
-    close_f32(c::asum(&x), unsafe {
+    close_c32(x.dot_unconjugated(&y).unwrap(), dotu);
+    close_c32(x.dot(&y).unwrap(), dotc);
+    close_f32(x.abs_sum(), unsafe {
         cblas_scasum(n, x.as_ptr().cast(), 1)
     });
-    close_f32(c::nrm2(&x), unsafe {
-        cblas_scnrm2(n, x.as_ptr().cast(), 1)
-    });
+    close_f32(x.norm(), unsafe { cblas_scnrm2(n, x.as_ptr().cast(), 1) });
     assert_eq!(
-        c::iamax(&x),
+        x.max_abs_index(),
         Some(unsafe { cblas_icamax(n, x.as_ptr().cast(), 1) })
     );
 
@@ -616,7 +615,7 @@ fn all_complex_single_level1_routines_match_reference() {
             1,
         )
     };
-    c::axpy(alpha, &x, &mut axpy).unwrap();
+    axpy.add_scaled(alpha, &x).unwrap();
     for (a, e) in axpy.iter().zip(reference_axpy) {
         close_c32(*a, e);
     }
@@ -626,7 +625,7 @@ fn all_complex_single_level1_routines_match_reference() {
         cblas_ccopy(n, x.as_ptr().cast(), 1, copied.as_mut_ptr().cast(), 1);
     }
     let mut rust_copy = [Complex32::default(); 2];
-    c::copy(&x, &mut rust_copy).unwrap();
+    rust_copy.copy_from_slice(&x);
     assert_eq!(copied, rust_copy);
 
     let mut scaled = x;
@@ -640,7 +639,7 @@ fn all_complex_single_level1_routines_match_reference() {
             1,
         )
     };
-    c::scal(scale, &mut scaled);
+    scaled.scale(scale);
     for (a, e) in scaled.iter().zip(reference_scaled) {
         close_c32(*a, e);
     }
@@ -648,14 +647,14 @@ fn all_complex_single_level1_routines_match_reference() {
     let mut real_scaled = x;
     let mut reference_real_scaled = x;
     unsafe { cblas_csscal(n, 2.0, reference_real_scaled.as_mut_ptr().cast(), 1) };
-    c::csscal(2.0, &mut real_scaled);
+    real_scaled.scale_real(2.0);
     assert_eq!(real_scaled, reference_real_scaled);
 
     let mut sx = x;
     let mut sy = y;
     let mut ex = x;
     let mut ey = y;
-    c::swap(&mut sx, &mut sy).unwrap();
+    sx.swap_with(&mut sy).unwrap();
     unsafe { cblas_cswap(n, ex.as_mut_ptr().cast(), 1, ey.as_mut_ptr().cast(), 1) };
     assert_eq!(sx, ex);
     assert_eq!(sy, ey);
@@ -664,7 +663,7 @@ fn all_complex_single_level1_routines_match_reference() {
     let mut ry = y;
     let mut ex = x;
     let mut ey = y;
-    c::rot(0.8, 0.6, &mut rx, &mut ry).unwrap();
+    rotation::rotate(0.8, 0.6, &mut rx, &mut ry).unwrap();
     unsafe {
         cblas_csrot(
             n,
@@ -697,7 +696,7 @@ fn all_complex_single_level1_routines_match_reference() {
             (&mut expected_s as *mut Complex32).cast(),
         )
     };
-    let actual = c::rotg(a, b);
+    let actual = rotation::givens(a, b);
     close_c32(actual.r, expected_r);
     close_f32(actual.c, expected_c);
     close_c32(actual.s, expected_s);
@@ -727,16 +726,14 @@ fn all_complex_double_level1_routines_match_reference() {
             (&mut dotc as *mut Complex64).cast(),
         );
     }
-    close_c64(z::dotu(&x, &y).unwrap(), dotu);
-    close_c64(z::dotc(&x, &y).unwrap(), dotc);
-    close_f64(z::asum(&x), unsafe {
+    close_c64(x.dot_unconjugated(&y).unwrap(), dotu);
+    close_c64(x.dot(&y).unwrap(), dotc);
+    close_f64(x.abs_sum(), unsafe {
         cblas_dzasum(n, x.as_ptr().cast(), 1)
     });
-    close_f64(z::nrm2(&x), unsafe {
-        cblas_dznrm2(n, x.as_ptr().cast(), 1)
-    });
+    close_f64(x.norm(), unsafe { cblas_dznrm2(n, x.as_ptr().cast(), 1) });
     assert_eq!(
-        z::iamax(&x),
+        x.max_abs_index(),
         Some(unsafe { cblas_izamax(n, x.as_ptr().cast(), 1) })
     );
 
@@ -753,7 +750,7 @@ fn all_complex_double_level1_routines_match_reference() {
             1,
         )
     };
-    z::axpy(alpha, &x, &mut axpy).unwrap();
+    axpy.add_scaled(alpha, &x).unwrap();
     for (a, e) in axpy.iter().zip(reference_axpy) {
         close_c64(*a, e);
     }
@@ -763,7 +760,7 @@ fn all_complex_double_level1_routines_match_reference() {
         cblas_zcopy(n, x.as_ptr().cast(), 1, copied.as_mut_ptr().cast(), 1);
     }
     let mut rust_copy = [Complex64::default(); 2];
-    z::copy(&x, &mut rust_copy).unwrap();
+    rust_copy.copy_from_slice(&x);
     assert_eq!(copied, rust_copy);
 
     let mut scaled = x;
@@ -777,7 +774,7 @@ fn all_complex_double_level1_routines_match_reference() {
             1,
         )
     };
-    z::scal(scale, &mut scaled);
+    scaled.scale(scale);
     for (a, e) in scaled.iter().zip(reference_scaled) {
         close_c64(*a, e);
     }
@@ -785,14 +782,14 @@ fn all_complex_double_level1_routines_match_reference() {
     let mut real_scaled = x;
     let mut reference_real_scaled = x;
     unsafe { cblas_zdscal(n, 2.0, reference_real_scaled.as_mut_ptr().cast(), 1) };
-    z::zdscal(2.0, &mut real_scaled);
+    real_scaled.scale_real(2.0);
     assert_eq!(real_scaled, reference_real_scaled);
 
     let mut sx = x;
     let mut sy = y;
     let mut ex = x;
     let mut ey = y;
-    z::swap(&mut sx, &mut sy).unwrap();
+    sx.swap_with(&mut sy).unwrap();
     unsafe { cblas_zswap(n, ex.as_mut_ptr().cast(), 1, ey.as_mut_ptr().cast(), 1) };
     assert_eq!(sx, ex);
     assert_eq!(sy, ey);
@@ -801,7 +798,7 @@ fn all_complex_double_level1_routines_match_reference() {
     let mut ry = y;
     let mut ex = x;
     let mut ey = y;
-    z::rot(0.8, 0.6, &mut rx, &mut ry).unwrap();
+    rotation::rotate(0.8, 0.6, &mut rx, &mut ry).unwrap();
     unsafe {
         cblas_zdrot(
             n,
@@ -834,7 +831,7 @@ fn all_complex_double_level1_routines_match_reference() {
             (&mut expected_s as *mut Complex64).cast(),
         )
     };
-    let actual = z::rotg(a, b);
+    let actual = rotation::givens(a, b);
     close_c64(actual.r, expected_r);
     close_f64(actual.c, expected_c);
     close_c64(actual.s, expected_s);

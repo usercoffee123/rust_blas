@@ -4,43 +4,57 @@ A safe Rust BLAS implementation, beginning with Level 1 vector operations.
 The goal is to combine an ergonomic, bounds-checked API with performance
 competitive with optimized vendor BLAS libraries.
 
-## Current implementation
+## Quick start
 
-The `s` and `d` modules provide real `f32` and `f64` routines; `c` and `z`
-provide complex `Complex32` and `Complex64` routines. The implementation
-covers the standard BLAS-1 vector and rotation routines:
-
-- Real: `axpy`, `copy`, `dot`, `asum`, `iamax`, `scal`, `swap`, `nrm2`,
-  `rot`, `rotg`, `rotm`, and `rotmg`
-- Complex: `axpy`, `copy`, `dotu`, `dotc`, `asum`, `iamax`, `scal`, `swap`,
-  `nrm2`, `rotg`, and real-cosine/sine rotations (`csrot`/`zdrot` semantics)
-- Real scaling of complex vectors: `csscal` and `zdscal`
-- Mixed precision: `sdsdot` and `dsdot`
-
-`Strided` and `StridedMut` provide checked views with positive or negative
-increments. The routines operate on safe slices or these validated views;
-the production library forbids unsafe Rust.
-
-- Binary operations return `LengthMismatch` if vector lengths differ.
-- `iamax` returns `None` for an empty vector; other reductions return zero
-  for empty input.
-- `nrm2` uses scaled accumulation to avoid intermediate overflow and
-  underflow. Real `axpy`, `scal`, `dot`, and `asum` use portable SIMD kernels
-  with scalar tails and portable fallbacks. Rotation generators return typed
-  Rust results; `rotmg` returns the full equivalent matrix rather than
-  exposing BLAS's packed flag encoding.
-
-Example:
+Import the prelude and call vector methods directly on slices, arrays, or
+`Vec`s. The element type selects the implementation. No BLAS library is linked
+into the default build.
 
 ```rust
-use blas_rust::d;
+use blas_rust::prelude::*;
 
-let x = [1.0, 2.0, 3.0];
+let x = [1.0_f64, 2.0, 3.0];
 let mut y = [4.0, 5.0, 6.0];
-d::axpy(2.0, &x, &mut y)?;
+
+assert_eq!(x.dot(&y)?, 32.0);
+assert!((x.norm() - 14.0_f64.sqrt()).abs() < 1e-14);
+
+y.add_scaled(2.0, &x)?;
 assert_eq!(y, [6.0, 9.0, 12.0]);
 # Ok::<(), blas_rust::LengthMismatch>(())
 ```
+
+Use the same vector methods with checked strided views. Use `every` to start at
+the first element or `new` for an explicit start, signed stride, and length.
+
+```rust
+use blas_rust::prelude::*;
+
+let x = [1.0_f32, 99.0, 3.0, 99.0];
+let mut y = [4.0_f32, 0.0, 6.0, 0.0];
+let x = Strided::every(&x, 2)?;
+let mut y_view = StridedMut::every(&mut y, 2)?;
+y_view.add_scaled(2.0, &x)?;
+assert_eq!(y_view.as_view().dot(&x)?, 42.0);
+assert_eq!(y, [6.0, 0.0, 12.0, 0.0]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- `norm`, `dot`, `abs_sum`, `max_abs_index`, `scale`, `add_scaled`, and
+  `swap_with` work on real and complex vectors. For copying, use
+  `copy_from_slice` on slices and `copy_from` on mutable strided views.
+- Complex `dot` conjugates its first operand. Use `dot_unconjugated` when
+  neither operand should be conjugated and `scale_real` for real multipliers.
+  Complex `abs_sum` and `max_abs_index` use `|re| + |im|`.
+- On `f32` vectors, `dot_precise` accumulates and returns in double precision.
+  `dot_precise_with_offset` includes an offset and rounds the result to `f32`.
+- Use the `rotation` module for plane rotations, Givens parameters, and
+  modified Givens transformations.
+
+Binary vector methods report a `LengthMismatch` before writing if the lengths
+differ. Reductions return zero on empty vectors, except `max_abs_index`, which
+returns `None`. Norms use scaled accumulation to avoid intermediate overflow
+and underflow. SIMD reductions can round differently from strided scalar paths.
 
 Run the test suite with `cargo test`. The basic Rust/scalar throughput
 benchmark is `cargo bench --bench level1`. For the complete comparison against
@@ -54,10 +68,16 @@ DYLD_LIBRARY_PATH="$PWD/vendor/openblas" \
 ```
 
 The benchmark compares every standard Level-1 routine in `s`, `d`, `c`, and
-`z`, plus mixed-precision dots, at 256, 16,384, and 1,048,576 elements. It
-prints the OpenBLAS runtime configuration, pins OpenBLAS to one thread, and
+`z`, plus mixed-precision dots, at 256, 16,384, 1,048,576, 2,097,152,
+4,194,304, 8,388,608, and 16,777,216 elements. It prints the OpenBLAS runtime configuration, pins OpenBLAS
+to one thread, and
 reports median timings and Rust/OpenBLAS ratios after warm-up. These are
 machine- and build-specific microbenchmark results, not performance guarantees.
+
+The OpenBLAS comparison also runs sustained single-precision `iamax` and
+`nrm2` cases at the largest size. Each case takes about 30 seconds total,
+with three five-second samples per implementation. It reports every sample's
+call count and time per element, plus the median for each implementation.
 
 ## Reference correctness and performance checks
 
@@ -74,7 +94,7 @@ cargo bench --bench reference_level1 --features reference-blas
 ```
 
 The reference benchmark reports median Rust and Reference-LAPACK timings for
-each routine at three vector sizes. It is a local microbenchmark, not a
+each routine at the same seven vector sizes. It is a local microbenchmark, not a
 hardware-independent performance guarantee; use the output on target hardware
 to assess relative performance.
 

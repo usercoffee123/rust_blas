@@ -1,6 +1,9 @@
-use blas_rust::d;
+use blas_rust::prelude::*;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+
+#[path = "support/sizes.rs"]
+mod sizes;
 
 #[cfg(feature = "openblas-bench")]
 #[path = "support/openblas.rs"]
@@ -39,7 +42,7 @@ fn main() {
     #[cfg(feature = "openblas-bench")]
     openblas::set_num_threads(1);
 
-    for len in [256, 16_384, 1_048_576] {
+    for len in sizes::VECTOR_SIZES {
         let x: Vec<_> = (0..len).map(|i| (i % 31) as f64 / 31.0).collect();
         let mut y = vec![0.5_f64; len];
         let iterations = (8_000_000 / len).clamp(8, 100_000);
@@ -47,21 +50,27 @@ fn main() {
         println!("\nsize={len}, iterations={iterations}");
         let elapsed = measure(
             || {
-                d::axpy(0.25, black_box(&x), black_box(&mut y)).unwrap();
+                black_box(y.as_mut_slice())
+                    .add_scaled(0.25, black_box(x.as_slice()))
+                    .unwrap();
             },
             iterations,
         );
         report("rust axpy", elapsed, iterations, len, 24);
 
         let elapsed = measure(
-            || scalar_axpy(0.25, black_box(&x), black_box(&mut y)),
+            || scalar_axpy(0.25, black_box(x.as_slice()), black_box(y.as_mut_slice())),
             iterations,
         );
         report("scalar axpy", elapsed, iterations, len, 24);
 
         let elapsed = measure(
             || {
-                black_box(d::dot(black_box(&x), black_box(&y)).unwrap());
+                black_box(
+                    black_box(x.as_slice())
+                        .dot(black_box(y.as_slice()))
+                        .unwrap(),
+                );
             },
             iterations,
         );
@@ -69,7 +78,7 @@ fn main() {
 
         let elapsed = measure(
             || {
-                black_box(d::asum(black_box(&x)));
+                black_box(black_box(x.as_slice()).abs_sum());
             },
             iterations,
         );
@@ -77,7 +86,7 @@ fn main() {
 
         let elapsed = measure(
             || {
-                black_box(d::nrm2(black_box(&x)));
+                black_box(black_box(x.as_slice()).norm());
             },
             iterations,
         );

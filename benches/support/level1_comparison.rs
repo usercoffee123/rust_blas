@@ -1,4 +1,5 @@
-use blas_rust::{c, d, s, z, Complex32, Complex64, ModifiedRotation};
+use blas_rust::prelude::*;
+use blas_rust::rotation::{self, ModifiedRotation};
 use std::ffi::c_void;
 #[cfg(feature = "openblas-bench")]
 use std::ffi::{c_char, CStr};
@@ -99,6 +100,9 @@ extern "C" {
     fn cblas_zrotg(a: *mut c_void, b: *mut c_void, c: *mut f64, s: *mut c_void);
 }
 
+#[path = "sizes.rs"]
+mod sizes;
+
 fn measure<R>(mut operation: impl FnMut() -> R, iterations: usize) -> Duration {
     for _ in 0..3 {
         black_box(operation());
@@ -133,7 +137,7 @@ fn compare<R, S>(
 }
 
 macro_rules! real_suite {
-    ($tag:literal, $module:ident, $length:ident, $runs:ident, $ty:ty, $axpy:ident, $copy:ident, $swap:ident, $scal:ident,
+    ($tag:literal, $length:ident, $runs:ident, $ty:ty, $axpy:ident, $copy:ident, $swap:ident, $scal:ident,
      $dot:ident, $asum:ident, $nrm2:ident, $iamax:ident, $rot:ident, $rotg:ident, $rotm:ident, $rotmg:ident) => {{
         let x: Vec<$ty> = (0..$length).map(|i| (i % 31) as $ty / 31.0).collect();
         let y: Vec<$ty> = (0..$length)
@@ -147,14 +151,18 @@ macro_rules! real_suite {
             concat!($tag, " axpy"),
             $length,
             $runs,
-            || $module::axpy(0.001, black_box(&x), black_box(&mut rust_out)).unwrap(),
+            || {
+                black_box(rust_out.as_mut_slice())
+                    .add_scaled(0.001, black_box(x.as_slice()))
+                    .unwrap()
+            },
             || unsafe { $axpy(n, 0.001, x.as_ptr(), 1, reference_out.as_mut_ptr(), 1) },
         );
         compare(
             concat!($tag, " copy"),
             $length,
             $runs,
-            || $module::copy(black_box(&x), black_box(&mut rust_out)).unwrap(),
+            || black_box(rust_out.as_mut_slice()).copy_from_slice(black_box(x.as_slice())),
             || unsafe { $copy(n, x.as_ptr(), 1, reference_out.as_mut_ptr(), 1) },
         );
         let mut swap_x = x.clone();
@@ -165,7 +173,11 @@ macro_rules! real_suite {
             concat!($tag, " swap"),
             $length,
             $runs,
-            || $module::swap(black_box(&mut swap_x), black_box(&mut swap_y)).unwrap(),
+            || {
+                black_box(swap_x.as_mut_slice())
+                    .swap_with(black_box(swap_y.as_mut_slice()))
+                    .unwrap()
+            },
             || unsafe {
                 $swap(
                     n,
@@ -180,35 +192,41 @@ macro_rules! real_suite {
             concat!($tag, " scal"),
             $length,
             $runs,
-            || $module::scal(0.999 as $ty, black_box(&mut rust_out)),
+            || black_box(rust_out.as_mut_slice()).scale(0.999 as $ty),
             || unsafe { $scal(n, 0.999, reference_out.as_mut_ptr(), 1) },
         );
         compare(
             concat!($tag, " dot"),
             $length,
             $runs,
-            || black_box($module::dot(black_box(&x), black_box(&y)).unwrap()),
+            || {
+                black_box(
+                    black_box(x.as_slice())
+                        .dot(black_box(y.as_slice()))
+                        .unwrap(),
+                )
+            },
             || black_box(unsafe { $dot(n, x.as_ptr(), 1, y.as_ptr(), 1) }),
         );
         compare(
             concat!($tag, " asum"),
             $length,
             $runs,
-            || black_box($module::asum(black_box(&x))),
+            || black_box(black_box(x.as_slice()).abs_sum()),
             || black_box(unsafe { $asum(n, x.as_ptr(), 1) }),
         );
         compare(
             concat!($tag, " nrm2"),
             $length,
             $runs,
-            || black_box($module::nrm2(black_box(&x))),
+            || black_box(black_box(x.as_slice()).norm()),
             || black_box(unsafe { $nrm2(n, x.as_ptr(), 1) }),
         );
         compare(
             concat!($tag, " iamax"),
             $length,
             $runs,
-            || black_box($module::iamax(black_box(&x))),
+            || black_box(black_box(x.as_slice()).max_abs_index()),
             || black_box(unsafe { $iamax(n, x.as_ptr(), 1) }),
         );
 
@@ -220,7 +238,15 @@ macro_rules! real_suite {
             concat!($tag, " rot"),
             $length,
             $runs,
-            || $module::rot(0.8, 0.6, black_box(&mut rx), black_box(&mut ry)).unwrap(),
+            || {
+                rotation::rotate(
+                    0.8,
+                    0.6,
+                    black_box(rx.as_mut_slice()),
+                    black_box(ry.as_mut_slice()),
+                )
+                .unwrap()
+            },
             || unsafe {
                 $rot(
                     n,
@@ -237,7 +263,7 @@ macro_rules! real_suite {
             concat!($tag, " rotg"),
             1,
             $runs.max(100_000),
-            || black_box($module::rotg(3.0 as $ty, 4.0 as $ty)),
+            || black_box(rotation::givens(3.0 as $ty, 4.0 as $ty)),
             || {
                 let (mut a, mut b, mut c, mut sine) =
                     (3.0 as $ty, 4.0 as $ty, 0.0 as $ty, 0.0 as $ty);
@@ -262,12 +288,12 @@ macro_rules! real_suite {
             $length,
             $runs,
             || {
-                $module::rotm(
-                    transform,
-                    black_box(&mut modified_rx),
-                    black_box(&mut modified_ry),
-                )
-                .unwrap()
+                transform
+                    .apply(
+                        black_box(modified_rx.as_mut_slice()),
+                        black_box(modified_ry.as_mut_slice()),
+                    )
+                    .unwrap()
             },
             || unsafe {
                 $rotm(
@@ -285,7 +311,7 @@ macro_rules! real_suite {
             1,
             $runs.max(100_000),
             || {
-                black_box($module::rotmg(
+                black_box(rotation::modified_givens(
                     2.0 as $ty, 3.0 as $ty, 4.0 as $ty, 5.0 as $ty,
                 ))
             },
@@ -300,8 +326,8 @@ macro_rules! real_suite {
 }
 
 macro_rules! complex_suite {
-    ($tag:literal, $module:ident, $length:ident, $runs:ident, $complex:ty, $real:ty, $axpy:ident, $copy:ident, $swap:ident,
-     $scal:ident, $real_scal:ident, $real_scal_ref:ident, $dotu:ident, $dotc:ident, $asum:ident, $nrm2:ident,
+    ($tag:literal, $length:ident, $runs:ident, $complex:ty, $real:ty, $axpy:ident, $copy:ident, $swap:ident,
+     $scal:ident, $real_scal_ref:ident, $dotu:ident, $dotc:ident, $asum:ident, $nrm2:ident,
      $iamax:ident, $rot:ident, $rotg:ident) => {{
         let x: Vec<$complex> = (0..$length)
             .map(|i| <$complex>::new((i % 31) as $real / 31.0, (i % 13) as $real / 13.0))
@@ -319,7 +345,11 @@ macro_rules! complex_suite {
             concat!($tag, " axpy"),
             $length,
             $runs,
-            || $module::axpy(alpha, black_box(&x), black_box(&mut rust_out)).unwrap(),
+            || {
+                black_box(rust_out.as_mut_slice())
+                    .add_scaled(alpha, black_box(x.as_slice()))
+                    .unwrap()
+            },
             || unsafe {
                 $axpy(
                     n,
@@ -335,7 +365,7 @@ macro_rules! complex_suite {
             concat!($tag, " copy"),
             $length,
             $runs,
-            || $module::copy(black_box(&x), black_box(&mut rust_out)).unwrap(),
+            || black_box(rust_out.as_mut_slice()).copy_from_slice(black_box(x.as_slice())),
             || unsafe {
                 $copy(
                     n,
@@ -354,14 +384,18 @@ macro_rules! complex_suite {
             concat!($tag, " swap"),
             $length,
             $runs,
-            || $module::swap(black_box(&mut sx), black_box(&mut sy)).unwrap(),
+            || {
+                black_box(sx.as_mut_slice())
+                    .swap_with(black_box(sy.as_mut_slice()))
+                    .unwrap()
+            },
             || unsafe { $swap(n, ex.as_mut_ptr().cast(), 1, ey.as_mut_ptr().cast(), 1) },
         );
         compare(
             concat!($tag, " scal"),
             $length,
             $runs,
-            || $module::scal(scalar, black_box(&mut rust_out)),
+            || black_box(rust_out.as_mut_slice()).scale(scalar),
             || unsafe {
                 $scal(
                     n,
@@ -375,14 +409,20 @@ macro_rules! complex_suite {
             concat!($tag, " real-scal"),
             $length,
             $runs,
-            || $module::$real_scal(0.999, black_box(&mut rust_out)),
+            || black_box(rust_out.as_mut_slice()).scale_real(0.999),
             || unsafe { $real_scal_ref(n, 0.999, reference_out.as_mut_ptr().cast(), 1) },
         );
         compare(
             concat!($tag, " dotu"),
             $length,
             $runs,
-            || black_box($module::dotu(black_box(&x), black_box(&y)).unwrap()),
+            || {
+                black_box(
+                    black_box(x.as_slice())
+                        .dot_unconjugated(black_box(y.as_slice()))
+                        .unwrap(),
+                )
+            },
             || {
                 let mut r = <$complex>::default();
                 unsafe {
@@ -402,7 +442,13 @@ macro_rules! complex_suite {
             concat!($tag, " dotc"),
             $length,
             $runs,
-            || black_box($module::dotc(black_box(&x), black_box(&y)).unwrap()),
+            || {
+                black_box(
+                    black_box(x.as_slice())
+                        .dot(black_box(y.as_slice()))
+                        .unwrap(),
+                )
+            },
             || {
                 let mut r = <$complex>::default();
                 unsafe {
@@ -422,21 +468,21 @@ macro_rules! complex_suite {
             concat!($tag, " asum"),
             $length,
             $runs,
-            || black_box($module::asum(black_box(&x))),
+            || black_box(black_box(x.as_slice()).abs_sum()),
             || black_box(unsafe { $asum(n, x.as_ptr().cast(), 1) }),
         );
         compare(
             concat!($tag, " nrm2"),
             $length,
             $runs,
-            || black_box($module::nrm2(black_box(&x))),
+            || black_box(black_box(x.as_slice()).norm()),
             || black_box(unsafe { $nrm2(n, x.as_ptr().cast(), 1) }),
         );
         compare(
             concat!($tag, " iamax"),
             $length,
             $runs,
-            || black_box($module::iamax(black_box(&x))),
+            || black_box(black_box(x.as_slice()).max_abs_index()),
             || black_box(unsafe { $iamax(n, x.as_ptr().cast(), 1) }),
         );
         let mut rx = x.clone();
@@ -447,7 +493,15 @@ macro_rules! complex_suite {
             concat!($tag, " rot"),
             $length,
             $runs,
-            || $module::rot(0.8, 0.6, black_box(&mut rx), black_box(&mut ry)).unwrap(),
+            || {
+                rotation::rotate(
+                    0.8,
+                    0.6,
+                    black_box(rx.as_mut_slice()),
+                    black_box(ry.as_mut_slice()),
+                )
+                .unwrap()
+            },
             || unsafe {
                 $rot(
                     n,
@@ -465,7 +519,7 @@ macro_rules! complex_suite {
             1,
             $runs,
             || {
-                black_box($module::rotg(
+                black_box(rotation::givens(
                     <$complex>::new(3.0, 4.0),
                     <$complex>::new(-2.0, 1.0),
                 ))
@@ -501,15 +555,14 @@ pub fn run() {
     #[cfg(not(feature = "openblas-bench"))]
     println!("Rust BLAS-1 vs vendored Reference-LAPACK CBLAS (median of 3 samples)");
 
-    for len in [256, 16_384, 1_048_576] {
-        let iterations = (1_000_000 / len).clamp(8, 4_000);
+    for len in sizes::VECTOR_SIZES {
+        let iterations = (8_000_000 / len).clamp(8, 32_000);
         let n = i32::try_from(len).expect("benchmark length fits CBLAS integer");
         let mixed_x: Vec<f32> = (0..len).map(|i| (i % 31) as f32 / 31.0).collect();
         let mixed_y: Vec<f32> = (0..len).map(|i| (i % 17) as f32 / 17.0).collect();
         println!("\nsize={len}, iterations={iterations}");
         real_suite!(
             "s",
-            s,
             len,
             iterations,
             f32,
@@ -528,7 +581,6 @@ pub fn run() {
         );
         real_suite!(
             "d",
-            d,
             len,
             iterations,
             f64,
@@ -549,7 +601,13 @@ pub fn run() {
             "sdsdot",
             len,
             iterations,
-            || black_box(s::sdsdot(0.25, black_box(&mixed_x), black_box(&mixed_y)).unwrap()),
+            || {
+                black_box(
+                    black_box(mixed_x.as_slice())
+                        .dot_precise_with_offset(black_box(mixed_y.as_slice()), 0.25)
+                        .unwrap(),
+                )
+            },
             || {
                 black_box(unsafe {
                     cblas_sdsdot(n, 0.25, mixed_x.as_ptr(), 1, mixed_y.as_ptr(), 1)
@@ -560,12 +618,17 @@ pub fn run() {
             "dsdot",
             len,
             iterations,
-            || black_box(d::dsdot(black_box(&mixed_x), black_box(&mixed_y)).unwrap()),
+            || {
+                black_box(
+                    black_box(mixed_x.as_slice())
+                        .dot_precise(black_box(mixed_y.as_slice()))
+                        .unwrap(),
+                )
+            },
             || black_box(unsafe { cblas_dsdot(n, mixed_x.as_ptr(), 1, mixed_y.as_ptr(), 1) }),
         );
         complex_suite!(
             "c",
-            c,
             len,
             iterations,
             Complex32,
@@ -574,7 +637,6 @@ pub fn run() {
             cblas_ccopy,
             cblas_cswap,
             cblas_cscal,
-            csscal,
             cblas_csscal,
             cblas_cdotu_sub,
             cblas_cdotc_sub,
@@ -586,7 +648,6 @@ pub fn run() {
         );
         complex_suite!(
             "z",
-            z,
             len,
             iterations,
             Complex64,
@@ -595,7 +656,6 @@ pub fn run() {
             cblas_zcopy,
             cblas_zswap,
             cblas_zscal,
-            zdscal,
             cblas_zdscal,
             cblas_zdotu_sub,
             cblas_zdotc_sub,
@@ -606,4 +666,82 @@ pub fn run() {
             cblas_zrotg
         );
     }
+    #[cfg(feature = "openblas-bench")]
+    run_sustained();
+}
+
+#[cfg(feature = "openblas-bench")]
+fn timed_sample<R>(operation: &mut impl FnMut() -> R, len: usize) -> (f64, u64, Duration) {
+    const SAMPLE_TIME: Duration = Duration::from_secs(5);
+    let start = Instant::now();
+    let mut calls = 0;
+    loop {
+        black_box(operation());
+        calls += 1;
+        let elapsed = start.elapsed();
+        if elapsed >= SAMPLE_TIME {
+            return (
+                elapsed.as_secs_f64() * 1e9 / (calls as f64 * len as f64),
+                calls,
+                elapsed,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "openblas-bench")]
+fn sustained_case<R, S>(
+    name: &str,
+    len: usize,
+    mut rust: impl FnMut() -> R,
+    mut openblas: impl FnMut() -> S,
+) {
+    println!("\nSustained {name}, size={len}, target=30 s combined");
+    for _ in 0..3 {
+        black_box(rust());
+        black_box(openblas());
+    }
+    let mut rust_rates = [0.0; 3];
+    let mut openblas_rates = [0.0; 3];
+    for i in 0..3 {
+        let ((r, rc, rt), (o, oc, ot)) = if i % 2 == 0 {
+            let rust_result = timed_sample(&mut rust, len);
+            (rust_result, timed_sample(&mut openblas, len))
+        } else {
+            let openblas_result = timed_sample(&mut openblas, len);
+            (timed_sample(&mut rust, len), openblas_result)
+        };
+        rust_rates[i] = r;
+        openblas_rates[i] = o;
+        println!(
+            "  sample {}: Rust {r:.3} ns/element ({rc} calls, {rt:.3?}) | OpenBLAS {o:.3} ({oc} calls, {ot:.3?})",
+            i + 1,
+        );
+    }
+    rust_rates.sort_by(f64::total_cmp);
+    openblas_rates.sort_by(f64::total_cmp);
+    let (r, o) = (rust_rates[1], openblas_rates[1]);
+    println!(
+        "  median: Rust {r:.3} ns/element | OpenBLAS {o:.3} | {:.2}x",
+        r / o
+    );
+}
+
+#[cfg(feature = "openblas-bench")]
+fn run_sustained() {
+    let len = *sizes::VECTOR_SIZES.last().unwrap();
+    let n = i32::try_from(len).expect("benchmark length fits CBLAS integer");
+    let x: Vec<f32> = (0..len).map(|i| (i % 31) as f32 / 31.0).collect();
+    sustained_case(
+        "s iamax",
+        len,
+        || black_box(x.as_slice()).max_abs_index(),
+        || unsafe { cblas_isamax(n, x.as_ptr(), 1) },
+    );
+    sustained_case(
+        "s nrm2",
+        len,
+        || black_box(x.as_slice()).norm(),
+        || unsafe { cblas_snrm2(n, x.as_ptr(), 1) },
+    );
 }

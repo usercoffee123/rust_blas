@@ -23,7 +23,7 @@ pub enum StrideError {
 impl fmt::Display for StrideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroStride => write!(f, "stride must be greater than zero"),
+            Self::ZeroStride => write!(f, "stride must be nonzero"),
             Self::LengthOverflow => write!(f, "strided vector index overflow"),
             Self::OutOfBounds {
                 data_len,
@@ -82,6 +82,21 @@ fn validate(data_len: usize, start: usize, stride: isize, len: usize) -> Result<
     Ok(())
 }
 
+fn step_value(step: usize) -> Result<isize, StrideError> {
+    if step == 0 {
+        return Err(StrideError::ZeroStride);
+    }
+    isize::try_from(step).map_err(|_| StrideError::LengthOverflow)
+}
+
+fn every_len(len: usize, step: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        1 + (len - 1) / step
+    }
+}
+
 /// An immutable view over a nonzero-stride vector in a slice.
 #[derive(Debug, Clone, Copy)]
 pub struct Strided<'a, T> {
@@ -106,6 +121,16 @@ impl<'a, T> Strided<'a, T> {
             start,
             stride,
             len,
+        })
+    }
+
+    /// Selects the first element and every `step`th element after it.
+    pub fn every(data: &'a [T], step: usize) -> Result<Self, StrideError> {
+        Ok(Self {
+            data,
+            start: 0,
+            stride: step_value(step)?,
+            len: every_len(data.len(), step),
         })
     }
 
@@ -165,6 +190,52 @@ impl<'a, T> StridedMut<'a, T> {
         })
     }
 
+    /// Selects the first element and every `step`th element after it.
+    pub fn every(data: &'a mut [T], step: usize) -> Result<Self, StrideError> {
+        let stride = step_value(step)?;
+        let len = every_len(data.len(), step);
+        Ok(Self {
+            data,
+            start: 0,
+            stride,
+            len,
+        })
+    }
+
+    /// Borrows this view for read-only operations.
+    #[inline]
+    pub fn as_view(&self) -> Strided<'_, T> {
+        Strided {
+            data: self.data,
+            start: self.start,
+            stride: self.stride,
+            len: self.len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reborrow(&mut self) -> StridedMut<'_, T> {
+        StridedMut {
+            data: self.data,
+            start: self.start,
+            stride: self.stride,
+            len: self.len,
+        }
+    }
+
+    /// Copies elements in logical order after checking lengths.
+    #[inline]
+    pub fn copy_from(&mut self, source: &Strided<'_, T>) -> Result<(), crate::LengthMismatch>
+    where
+        T: Copy,
+    {
+        crate::check_lengths(source.len(), self.len())?;
+        for (src, dst) in source.iter().zip(self.iter_mut()) {
+            *dst = *src;
+        }
+        Ok(())
+    }
+
     /// Number of elements in the view.
     #[inline]
     pub fn len(&self) -> usize {
@@ -199,11 +270,7 @@ impl<'a, T> StridedMut<'a, T> {
             }
         } else {
             let stride = self.stride.unsigned_abs();
-            let first = if len == 0 {
-                self.start
-            } else {
-                self.start - (len - 1) * stride
-            };
+            let first = self.start - (len - 1) * stride;
             StridedMutIter {
                 inner: StridedMutIterInner::Backward(
                     self.data[first..=self.start]
@@ -253,5 +320,19 @@ impl<T> ExactSizeIterator for StridedMutIter<'_, T> {
             StridedMutIterInner::Forward(iter) => iter.len(),
             StridedMutIterInner::Backward(iter) => iter.len(),
         }
+    }
+}
+
+impl<T> AsRef<Self> for Strided<'_, T> {
+    #[inline]
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl<T> AsMut<Self> for StridedMut<'_, T> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut Self {
+        self
     }
 }

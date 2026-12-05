@@ -1,72 +1,71 @@
-use blas_rust::{
-    c, d, s, z, Complex32, Complex64, LengthMismatch, StrideError, Strided, StridedMut,
-};
+use blas_rust::prelude::*;
+use blas_rust::{LengthMismatch, StrideError};
 
 #[test]
 fn double_precision_vector_operations() {
     let x = [1.0, -2.0, 3.0];
     let mut y = [4.0, 5.0, 6.0];
 
-    d::axpy(2.0, &x, &mut y).unwrap();
+    y.add_scaled(2.0, &x).unwrap();
     assert_eq!(y, [6.0, 1.0, 12.0]);
-    assert_eq!(d::dot(&x, &y).unwrap(), 40.0);
-    assert_eq!(d::asum(&x), 6.0);
-    assert_eq!(d::iamax(&x), Some(2));
-    assert_eq!(d::nrm2(&[3.0, 4.0]), 5.0);
+    assert_eq!(x.dot(&y).unwrap(), 40.0);
+    assert_eq!(x.abs_sum(), 6.0);
+    assert_eq!(x.max_abs_index(), Some(2));
+    assert_eq!([3.0, 4.0].norm(), 5.0);
 
     let mut z = [0.0; 3];
-    d::copy(&y, &mut z).unwrap();
-    d::scal(0.5, &mut z);
+    z.copy_from_slice(&y);
+    z.scale(0.5);
     assert_eq!(z, [3.0, 0.5, 6.0]);
 
-    d::swap(&mut y, &mut z).unwrap();
+    y.swap_with(&mut z).unwrap();
     assert_eq!(y, [3.0, 0.5, 6.0]);
     assert_eq!(z, [6.0, 1.0, 12.0]);
 }
 
 #[test]
 fn single_precision_operations_and_empty_inputs() {
-    assert_eq!(s::dot(&[], &[]).unwrap(), 0.0);
-    assert_eq!(s::asum(&[]), 0.0);
-    assert_eq!(s::nrm2(&[]), 0.0);
-    assert_eq!(s::iamax(&[]), None);
+    assert_eq!([0.0_f32; 0].dot(&[]).unwrap(), 0.0);
+    assert_eq!([0.0_f32; 0].abs_sum(), 0.0);
+    assert_eq!([0.0_f32; 0].norm(), 0.0);
+    assert_eq!([0.0_f32; 0].max_abs_index(), None);
 
     let mut y = [2.0_f32, 4.0];
-    s::axpy(-1.0, &[1.0, 3.0], &mut y).unwrap();
+    y.add_scaled(-1.0, &[1.0, 3.0]).unwrap();
     assert_eq!(y, [1.0, 1.0]);
 }
 
 #[test]
 fn binary_length_mismatch_is_reported_without_mutation() {
     let mut y = [10.0, 20.0];
-    let error = d::axpy(1.0, &[1.0], &mut y).unwrap_err();
+    let error = y.add_scaled(1.0, &[1.0]).unwrap_err();
     assert_eq!(error, LengthMismatch { x: 1, y: 2 });
     assert_eq!(y, [10.0, 20.0]);
-    assert_eq!(d::dot(&[1.0], &[1.0, 2.0]), Err(error));
+    assert_eq!([1.0].dot(&[1.0, 2.0]), Err(error));
 
     let mut x = [1.0, 2.0];
     let mut short_y = [3.0];
-    assert!(d::swap(&mut x, &mut short_y).is_err());
+    assert!(x.swap_with(&mut short_y).is_err());
     assert_eq!(x, [1.0, 2.0]);
     assert_eq!(short_y, [3.0]);
 }
 
 #[test]
 fn nrm2_handles_extreme_and_non_finite_values() {
-    let large = d::nrm2(&[f64::MAX / 2.0, f64::MAX / 2.0]);
+    let large = [f64::MAX / 2.0, f64::MAX / 2.0].norm();
     assert!(large.is_finite());
     assert!((large / (f64::MAX / 2.0) - 2.0_f64.sqrt()).abs() < 1e-15);
 
-    let small = d::nrm2(&[1e-300, 1e-300]);
+    let small = [1e-300_f64, 1e-300].norm();
     assert!((small / 1e-300 - 2.0_f64.sqrt()).abs() < 1e-15);
-    assert!(d::nrm2(&[f64::NAN]).is_nan());
-    assert_eq!(d::nrm2(&[f64::INFINITY]), f64::INFINITY);
+    assert!([f64::NAN].norm().is_nan());
+    assert_eq!([f64::INFINITY].norm(), f64::INFINITY);
 }
 
 #[test]
 fn axpy_with_zero_alpha_does_not_read_non_finite_values_into_output() {
     let mut y = [1.0_f64];
-    d::axpy(0.0, &[f64::INFINITY], &mut y).unwrap();
+    y.add_scaled(0.0, &[f64::INFINITY]).unwrap();
     assert_eq!(y, [1.0]);
 }
 
@@ -74,36 +73,36 @@ fn axpy_with_zero_alpha_does_not_read_non_finite_values_into_output() {
 fn vector_simd_kernels_handle_vector_lanes_and_tails() {
     let x: Vec<_> = (1..=17).map(|value| value as f32).collect();
     let mut y = vec![2.0_f32; 17];
-    s::axpy(2.0, &x, &mut y).unwrap();
+    y.add_scaled(2.0, &x).unwrap();
     assert_eq!(
         y,
         (1..=17)
             .map(|value| 2.0 + 2.0 * value as f32)
             .collect::<Vec<_>>()
     );
-    assert_eq!(s::dot(&x, &x).unwrap(), 1785.0);
-    assert_eq!(s::asum(&x), 153.0);
-    s::scal(0.5, &mut y);
+    assert_eq!(x.dot(&x).unwrap(), 1785.0);
+    assert_eq!(x.abs_sum(), 153.0);
+    y.scale(0.5);
     assert_eq!(
         y,
         (1..=17).map(|value| 1.0 + value as f32).collect::<Vec<_>>()
     );
 
     let x: Vec<_> = (1..=17).map(f64::from).collect();
-    assert_eq!(d::dot(&x, &x).unwrap(), 1785.0);
-    assert_eq!(d::asum(&x), 153.0);
+    assert_eq!(x.dot(&x).unwrap(), 1785.0);
+    assert_eq!(x.abs_sum(), 153.0);
 }
 
 #[test]
 fn strided_views_validate_bounds_and_operate_on_logical_elements() {
     let x = [1.0, -100.0, 2.0, -100.0, 3.0];
     let x_view = Strided::new(&x, 0, 2, 3).unwrap();
-    assert_eq!(d::asum_strided(x_view), 6.0);
-    assert_eq!(d::dot_strided(x_view, x_view).unwrap(), 14.0);
+    assert_eq!(x_view.abs_sum(), 6.0);
+    assert_eq!(x_view.dot(&x_view).unwrap(), 14.0);
 
     let mut y = [10.0; 6];
-    let y_view = StridedMut::new(&mut y, 1, 2, 3).unwrap();
-    d::axpy_strided(2.0, x_view, y_view).unwrap();
+    let mut y_view = StridedMut::new(&mut y, 1, 2, 3).unwrap();
+    y_view.add_scaled(2.0, &x_view).unwrap();
     assert_eq!(y, [10.0, 12.0, 10.0, 14.0, 10.0, 16.0]);
 
     assert_eq!(
@@ -125,15 +124,15 @@ fn complex_level1_dot_products_and_norm() {
     let x = [Complex32::new(1.0, 2.0), Complex32::new(-1.0, 1.0)];
     let y = [Complex32::new(3.0, 1.0), Complex32::new(2.0, -1.0)];
 
-    assert_eq!(c::dotu(&x, &y).unwrap(), Complex32::new(0.0, 10.0));
-    assert_eq!(c::dotc(&x, &y).unwrap(), Complex32::new(2.0, -6.0));
-    assert_eq!(c::asum(&x), 5.0);
-    assert_eq!(c::iamax(&x), Some(0));
-    assert!((c::nrm2(&x) - 7.0_f32.sqrt()).abs() < 1e-6);
+    assert_eq!(x.dot_unconjugated(&y).unwrap(), Complex32::new(0.0, 10.0));
+    assert_eq!(x.dot(&y).unwrap(), Complex32::new(2.0, -6.0));
+    assert_eq!(x.abs_sum(), 5.0);
+    assert_eq!(x.max_abs_index(), Some(0));
+    assert!((x.norm() - 7.0_f32.sqrt()).abs() < 1e-6);
 
     let mut out = [Complex32::default(); 2];
-    c::copy(&x, &mut out).unwrap();
-    c::axpy(Complex32::new(1.0, 0.0), &y, &mut out).unwrap();
+    out.copy_from_slice(&x);
+    out.add_scaled(Complex32::new(1.0, 0.0), &y).unwrap();
     assert_eq!(out, [Complex32::new(4.0, 3.0), Complex32::new(1.0, 0.0)]);
 }
 
@@ -146,8 +145,10 @@ fn complex_strided_routine_uses_logical_indices() {
     ];
     let x_view = Strided::new(&x, 0, 2, 2).unwrap();
     let mut y = [Complex32::default(); 4];
-    let y_view = StridedMut::new(&mut y, 1, 2, 2).unwrap();
-    c::axpy_strided(Complex32::new(1.0, 0.0), x_view, y_view).unwrap();
+    let mut y_view = StridedMut::new(&mut y, 1, 2, 2).unwrap();
+    y_view
+        .add_scaled(Complex32::new(1.0, 0.0), &x_view)
+        .unwrap();
     assert_eq!(
         y,
         [
@@ -162,6 +163,160 @@ fn complex_strided_routine_uses_logical_indices() {
 #[test]
 fn double_complex_dotc_conjugates_the_first_vector() {
     let x = [Complex64::new(1.0, -2.0)];
-    assert_eq!(z::dotc(&x, &x).unwrap(), Complex64::new(5.0, 0.0));
-    assert!((z::nrm2(&x) - 5.0_f64.sqrt()).abs() < 1e-15);
+    assert_eq!(x.dot(&x).unwrap(), Complex64::new(5.0, 0.0));
+    assert!((x.norm() - 5.0_f64.sqrt()).abs() < 1e-15);
+}
+
+#[test]
+fn vector_iamax_preserves_first_index_and_nan_behavior() {
+    let mut x: Vec<f32> = (0..141).map(|i| (i % 17) as f32).collect();
+    x[5] = f32::from_bits(0x7f80_0001);
+    x[63] = -f32::INFINITY;
+    x[64] = f32::INFINITY;
+    let check = |x: &[f32], index| {
+        let y: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let cx: Vec<_> = x.iter().map(|&v| Complex32::new(0.0, v)).collect();
+        let cy: Vec<_> = y.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        assert_eq!(x.max_abs_index(), Some(index));
+        assert_eq!(y.max_abs_index(), Some(index));
+        assert_eq!(cx.max_abs_index(), Some(index));
+        assert_eq!(cy.max_abs_index(), Some(index));
+    };
+    check(&x, 63);
+    check(&x[64..], 0);
+    x[0] = f32::NAN;
+    check(&x, 0);
+    x[0] = 0.0;
+    x[63] = 0.0;
+    x[64] = 0.0;
+    x[140] = -32.0;
+    check(&x, 140);
+}
+
+#[test]
+fn vector_complex_and_mixed_reductions_cover_blocks_and_tails() {
+    for len in 0..70 {
+        let x: Vec<f32> = (0..len).map(|i| (i % 13) as f32 - 6.0).collect();
+        let y: Vec<f32> = (0..len).map(|i| (i % 11) as f32 - 5.0).collect();
+        let cx: Vec<_> = x
+            .iter()
+            .zip(&y)
+            .map(|(&r, &i)| Complex32::new(r, i))
+            .collect();
+        let cy: Vec<_> = x
+            .iter()
+            .zip(&y)
+            .map(|(&r, &i)| Complex32::new(i, -r))
+            .collect();
+        let zx: Vec<_> = cx
+            .iter()
+            .map(|v| Complex64::new(v.re.into(), v.im.into()))
+            .collect();
+        let zy: Vec<_> = cy
+            .iter()
+            .map(|v| Complex64::new(v.re.into(), v.im.into()))
+            .collect();
+        let sum: f32 = cx.iter().map(|v| v.re.abs() + v.im.abs()).sum();
+        let cross: f32 = x.iter().zip(&y).map(|(x, y)| x * y).sum();
+        let squares: f32 = x.iter().zip(&y).map(|(x, y)| x * x + y * y).sum();
+        let diff: f32 = x.iter().zip(&y).map(|(x, y)| y * y - x * x).sum();
+        assert_eq!(cx.abs_sum(), sum);
+        assert_eq!(zx.abs_sum(), f64::from(sum));
+        assert_eq!(
+            cx.dot_unconjugated(&cy).unwrap(),
+            Complex32::new(2.0 * cross, diff)
+        );
+        assert_eq!(
+            zx.dot_unconjugated(&zy).unwrap(),
+            Complex64::new(2.0 * f64::from(cross), diff.into())
+        );
+        assert_eq!(cx.dot(&cy).unwrap(), Complex32::new(0.0, -squares));
+        assert_eq!(
+            zx.dot(&zy).unwrap(),
+            Complex64::new(0.0, -f64::from(squares))
+        );
+        assert_eq!(x.dot_precise(&y).unwrap(), f64::from(cross));
+        assert_eq!(x.dot_precise_with_offset(&y, 0.25).unwrap(), cross + 0.25);
+    }
+    let x = [f32::MAX; 33];
+    let y = [f32::MAX; 33];
+    assert!(x.dot_precise(&y).unwrap().is_finite());
+}
+
+#[test]
+fn vector_reductions_match_high_precision_reference() {
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((state >> 40) as f32 / (1 << 23) as f32) - 1.0
+    };
+    let x: Vec<_> = (0..10_003)
+        .map(|_| Complex32::new(next(), next()))
+        .collect();
+    let y: Vec<_> = (0..x.len())
+        .map(|_| Complex32::new(next(), next()))
+        .collect();
+    let expected_asum: f64 = x
+        .iter()
+        .map(|v| f64::from(v.re.abs()) + f64::from(v.im.abs()))
+        .sum();
+    assert!((f64::from(x.abs_sum()) - expected_asum).abs() < expected_asum * 1e-6);
+    for conjugate in [false, true] {
+        let (mut r, mut i) = (0.0, 0.0);
+        for (x, y) in x.iter().zip(&y) {
+            let (xr, xi, yr, yi) = (
+                f64::from(x.re),
+                f64::from(x.im),
+                f64::from(y.re),
+                f64::from(y.im),
+            );
+            let xi = if conjugate { -xi } else { xi };
+            r += xr * yr - xi * yi;
+            i += xr * yi + xi * yr;
+        }
+        let actual = if conjugate {
+            x.dot(&y)
+        } else {
+            x.dot_unconjugated(&y)
+        }
+        .unwrap();
+        assert!((f64::from(actual.re) - r).abs() < 3e-4);
+        assert!((f64::from(actual.im) - i).abs() < 3e-4);
+    }
+}
+
+#[test]
+fn vector_api_accepts_arrays_slices_and_vecs() {
+    let x = [1.0_f64, 2.0, 3.0];
+    let mut y = vec![4.0, 5.0, 6.0];
+
+    assert_eq!(x.dot(&y).unwrap(), 32.0);
+    y.add_scaled(2.0, &x).unwrap();
+    assert_eq!(y, [6.0, 9.0, 12.0]);
+
+    y.as_mut_slice().scale(0.5);
+    assert_eq!(y, [3.0, 4.5, 6.0]);
+}
+
+#[test]
+fn strided_views_can_be_reused_and_accept_shorter_lived_sources() {
+    let mut y = [4.0_f32, 0.0, 6.0, 0.0];
+    let mut y_view = StridedMut::every(&mut y, 2).unwrap();
+    {
+        let x = [1.0_f32, 99.0, 3.0, 99.0];
+        let x_view = Strided::every(&x, 2).unwrap();
+        y_view.add_scaled(2.0, &x_view).unwrap();
+        assert_eq!(y_view.as_view().dot(&x_view).unwrap(), 42.0);
+    }
+
+    y_view.scale(0.5);
+    assert_eq!(y, [3.0, 0.0, 6.0, 0.0]);
+    assert!(matches!(
+        Strided::every(&y, 0),
+        Err(StrideError::ZeroStride)
+    ));
+    assert_eq!(Strided::every(&y[..0], 2).unwrap().len(), 0);
+    assert_eq!(Strided::every(&y[..3], 2).unwrap().len(), 2);
 }
