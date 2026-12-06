@@ -4,7 +4,7 @@
 //! before writing. For rank updates, only the requested output triangle is
 //! written. Matrix views may use padded rows.
 
-use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm};
+use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm, try_packed_symm};
 use crate::{Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
 
 impl<T: MatrixScalar> MatrixRef<'_, T> {
@@ -281,6 +281,9 @@ fn structured_product<T: MatrixScalar>(
     }
     if alpha == T::zero() {
         scale(&mut c, beta);
+        return Ok(());
+    }
+    if !hermitian && try_packed_symm(alpha, a, b, side, triangle, beta, &mut c) {
         return Ok(());
     }
     for i in 0..m {

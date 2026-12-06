@@ -245,7 +245,9 @@ impl<T> IndexMut<(usize, usize)> for MatrixMut<'_, T> {
 }
 
 mod private {
-    use crate::{gemm, simd, Complex32, Complex64, MatrixMut, MatrixRef, Transpose};
+    use crate::{
+        gemm, simd, Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Triangle,
+    };
 
     pub trait Scalar: Sized {
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
@@ -258,6 +260,17 @@ mod private {
             _ta: Transpose,
             _b: MatrixRef<'_, Self>,
             _tb: Transpose,
+            _beta: Self,
+            _c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            false
+        }
+        fn packed_symm(
+            _alpha: Self,
+            _a: MatrixRef<'_, Self>,
+            _b: MatrixRef<'_, Self>,
+            _side: Side,
+            _triangle: Triangle,
             _beta: Self,
             _c: &mut MatrixMut<'_, Self>,
         ) -> bool {
@@ -299,6 +312,18 @@ mod private {
         ) -> bool {
             gemm::gemm_f64(alpha, a, ta, b, tb, beta, c)
         }
+        fn packed_symm(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            side: Side,
+            triangle: Triangle,
+            beta: Self,
+            c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            gemm::symm_f64(alpha, a, b, side, triangle, beta, c)
+        }
+
         #[inline]
         fn four_row_dot(rows: [&[Self]; 4], x: &[Self]) -> Option<[Self; 4]> {
             Some(simd::four_row_dot_f64(rows, x))
@@ -347,6 +372,18 @@ pub(crate) fn try_packed_gemm<T: MatrixScalar>(
     c: &mut MatrixMut<'_, T>,
 ) -> bool {
     T::packed_gemm(alpha, a, ta, b, tb, beta, c)
+}
+
+pub(crate) fn try_packed_symm<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    side: Side,
+    triangle: Triangle,
+    beta: T,
+    c: &mut MatrixMut<'_, T>,
+) -> bool {
+    T::packed_symm(alpha, a, b, side, triangle, beta, c)
 }
 
 /// Scalar types supported by matrix operations.

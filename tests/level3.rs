@@ -693,3 +693,69 @@ fn contiguous_rank_updates_use_the_correct_conjugation_and_triangle() {
         }
     }
 }
+
+#[test]
+fn packed_symm_uses_only_stored_triangle_with_padded_and_partial_panels() {
+    let (m, n) = (67, 261);
+    let (ldb, ldc) = (n + 1, n + 3);
+    let mut b = vec![f64::NAN; m * ldb];
+    for i in 0..m {
+        for j in 0..n {
+            b[i * ldb + j] = ((i * 5 + j * 3) % 11) as f64 - 5.;
+        }
+    }
+    let b = MatrixRef::with_stride(&b, m, n, ldb).unwrap();
+    let symmetric = |i: usize, j: usize| ((i.min(j) * 7 + i.max(j) * 11) % 13) as f64 - 6.;
+    for side in [Side::Left, Side::Right] {
+        let dim = if side == Side::Left { m } else { n };
+        let lda = dim + 2;
+        for triangle in [Triangle::Upper, Triangle::Lower] {
+            let mut a = vec![f64::NAN; dim * lda];
+            for i in 0..dim {
+                for j in 0..dim {
+                    if (triangle == Triangle::Upper && i <= j)
+                        || (triangle == Triangle::Lower && i >= j)
+                    {
+                        a[i * lda + j] = symmetric(i, j);
+                    }
+                }
+            }
+            let a = MatrixRef::with_stride(&a, dim, dim, lda).unwrap();
+            for beta in [0., -0.5] {
+                let initial = if beta == 0. { f64::NAN } else { 3. };
+                let mut c = vec![123.; m * ldc];
+                for row in c.chunks_exact_mut(ldc) {
+                    row[..n].fill(initial);
+                }
+                symm(
+                    1.25,
+                    a,
+                    b,
+                    side,
+                    triangle,
+                    beta,
+                    MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                )
+                .unwrap();
+                for i in 0..m {
+                    for j in 0..n {
+                        let sum: f64 = (0..dim)
+                            .map(|p| {
+                                if side == Side::Left {
+                                    symmetric(i, p) * b[(p, j)]
+                                } else {
+                                    b[(i, p)] * symmetric(p, j)
+                                }
+                            })
+                            .sum();
+                        assert_eq!(
+                            c[i * ldc + j],
+                            1.25 * sum + if beta == 0. { 0. } else { beta * initial }
+                        );
+                    }
+                    assert_eq!(&c[i * ldc + n..(i + 1) * ldc], &[123.; 3]);
+                }
+            }
+        }
+    }
+}

@@ -1,10 +1,41 @@
 //! Packed SIMD microkernels for real GEMM.
 
-use crate::{MatrixMut, MatrixRef, Transpose};
+use crate::{MatrixMut, MatrixRef, Side, Transpose, Triangle};
 use wide::{f32x4, f64x2};
 
+// The logical row is partly contiguous in storage and partly reflected.
+// Split at the diagonal so the microkernel never checks the triangle.
+#[inline]
+fn pack_symmetric_row<T: Copy>(
+    a: MatrixRef<'_, T>,
+    row: usize,
+    col: usize,
+    triangle: Triangle,
+    out: &mut [T],
+) {
+    let copy_reflected = |first, target: &mut [T]| {
+        for (j, dst) in target.iter_mut().enumerate() {
+            *dst = a[(first + j, row)];
+        }
+    };
+    match triangle {
+        Triangle::Upper => {
+            let split = row.saturating_sub(col).min(out.len());
+            let (reflected, stored) = out.split_at_mut(split);
+            copy_reflected(col, reflected);
+            stored.copy_from_slice(&a.row(row)[col + split..col + split + stored.len()]);
+        }
+        Triangle::Lower => {
+            let split = (row + 1).saturating_sub(col).min(out.len());
+            let (stored, reflected) = out.split_at_mut(split);
+            stored.copy_from_slice(&a.row(row)[col..col + split]);
+            copy_reflected(col + split, reflected);
+        }
+    }
+}
+
 macro_rules! packed_gemm {
-    ($gemm:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $only_nt:literal) => {
+    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $only_nt:literal) => {
         // Each of the four output rows has two independent SIMD accumulators.
         #[inline(always)]
         fn $kernel(a: &[[$scalar; 4]], b: &[[$vec; 2]], acc: &mut [[$vec; 2]; 4]) {
@@ -32,6 +63,20 @@ macro_rules! packed_gemm {
             tb: Transpose,
             beta: $scalar,
             c: &mut MatrixMut<'_, $scalar>,
+        ) -> bool {
+            $packed::<false, false>(alpha, a, ta, b, tb, beta, c, Triangle::Upper)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn $packed<const MIRROR_A: bool, const MIRROR_B: bool>(
+            alpha: $scalar,
+            a: MatrixRef<'_, $scalar>,
+            ta: Transpose,
+            b: MatrixRef<'_, $scalar>,
+            tb: Transpose,
+            beta: $scalar,
+            c: &mut MatrixMut<'_, $scalar>,
+            triangle: Triangle,
         ) -> bool {
             const MR: usize = 4;
             const NR: usize = 2 * $lanes;
@@ -64,7 +109,16 @@ macro_rules! packed_gemm {
                             let active = (m - row).min(MR);
                             for (q, values) in panel[..depth].iter_mut().enumerate() {
                                 *values = [0.0; MR];
-                                if ta {
+                                if MIRROR_A {
+                                    // A column equals its logical row for a real symmetric matrix.
+                                    pack_symmetric_row(
+                                        a,
+                                        p + q,
+                                        row,
+                                        triangle,
+                                        &mut values[..active],
+                                    );
+                                } else if ta {
                                     values[..active]
                                         .copy_from_slice(&a.row(p + q)[row..row + active]);
                                 } else {
@@ -83,7 +137,15 @@ macro_rules! packed_gemm {
                                 let active = (n - col).min(NR);
                                 for (q, values) in panel[..depth].iter_mut().enumerate() {
                                     let mut lanes = [0.0; NR];
-                                    if tb {
+                                    if MIRROR_B {
+                                        pack_symmetric_row(
+                                            b,
+                                            p + q,
+                                            col,
+                                            triangle,
+                                            &mut lanes[..active],
+                                        );
+                                    } else if tb {
                                         for (s, lane) in lanes[..active].iter_mut().enumerate() {
                                             *lane = b.row(col + s)[p + q];
                                         }
@@ -137,5 +199,21 @@ macro_rules! packed_gemm {
 
 // On the measured ARM64 host the unpacked f32 paths already stream well
 // except when only B is transposed.
-packed_gemm!(gemm_f32, kernel_f32, f32, f32x4, 4, true);
-packed_gemm!(gemm_f64, kernel_f64, f64, f64x2, 2, false);
+packed_gemm!(gemm_f32, packed_f32, kernel_f32, f32, f32x4, 4, true);
+packed_gemm!(gemm_f64, packed_f64, kernel_f64, f64, f64x2, 2, false);
+
+pub(crate) fn symm_f64(
+    alpha: f64,
+    a: MatrixRef<'_, f64>,
+    b: MatrixRef<'_, f64>,
+    side: Side,
+    triangle: Triangle,
+    beta: f64,
+    c: &mut MatrixMut<'_, f64>,
+) -> bool {
+    let n = Transpose::None;
+    match side {
+        Side::Left => packed_f64::<true, false>(alpha, a, n, b, n, beta, c, triangle),
+        Side::Right => packed_f64::<false, true>(alpha, b, n, a, n, beta, c, triangle),
+    }
+}

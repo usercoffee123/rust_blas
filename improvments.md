@@ -126,3 +126,15 @@ shape diagnostics without changing the existing BLAS calls. The
 On the M4, the warmed workspace took 91.34–97.06 ms at 4096³ versus
 90.93–91.68 ms with explicit SME scratch. See the
 [workspace benchmark](experiments/sme/README.md#view-based-workspace-comparison).
+
+## Packed double-precision SYMM
+
+Large real `f64` symmetric products now resolve the selected triangle while
+packing GEMM panels, without allocating a dense copy of the symmetric
+matrix. The original small-product and other scalar paths are unchanged.
+The standard 256³ benchmark on Apple M4 rose from 1.20 to 22.08 GFLOP/s
+in Rust, versus 298.41 GFLOP/s for single-threaded OpenBLAS in the new
+run. A separate matched test of left/upper SYMM fell from 26.93 to 1.41 ms
+at 256³ and from 221.83 to 13.33 ms at 512³. At those sizes, ordinary Rust
+GEMM takes about as long as the new SYMM path, so the shared double
+microkernel is the next place to look for a large speedup.
