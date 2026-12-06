@@ -70,3 +70,50 @@ fn sme_panel_and_rectangular_edges() {
         assert_eq!((output[0], output[m * n + 1]), (101., 202.));
     }
 }
+
+#[test]
+fn grouped_sme_matches_original_with_reused_scratch() {
+    let Some(sme) = Sme::detect() else {
+        return;
+    };
+    let (m, n, k) = (1537, 1569, 1537);
+    let len = sme.recommended_b_scratch_len(m, n, k);
+    if len == 0 {
+        return;
+    }
+    assert!(len <= 8 * 1024 * 1024 / size_of::<f32>());
+    assert_eq!(sme.recommended_b_scratch_len(32, n, k), 0);
+    assert_eq!(sme.recommended_b_scratch_len(m, n, usize::MAX), 0);
+    let a: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.).collect();
+    let b: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 - 3.).collect();
+    let mut a_scratch = vec![0.; m * k];
+    let packed = sme.pack_a(m, k, &a, &mut a_scratch).unwrap();
+    let mut original = vec![f32::NAN; m * n];
+    sme.mul_packed_into_with_b_scratch(n, &packed, &b, &mut original, &mut [])
+        .unwrap();
+    let mut output = vec![f32::NAN; m * n + 2];
+    output[0] = 123.;
+    output[m * n + 1] = 456.;
+    let mut b_scratch = vec![f32::NAN; len + 2];
+    b_scratch[0] = 789.;
+    b_scratch[len + 1] = 987.;
+    for capacity in [k * 63, len] {
+        sme.mul_packed_into_with_b_scratch(
+            n,
+            &packed,
+            &b,
+            &mut output[1..m * n + 1],
+            &mut b_scratch[1..capacity + 1],
+        )
+        .unwrap();
+        assert!(output[1..m * n + 1]
+            .iter()
+            .zip(&original)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!((output[0], output[m * n + 1]), (123., 456.));
+        assert_eq!((b_scratch[0], b_scratch[len + 1]), (789., 987.));
+    }
+    sme.mul_packed_into(n, &packed, &b, &mut output[1..m * n + 1])
+        .unwrap();
+    assert_eq!(output[1..m * n + 1], original);
+}

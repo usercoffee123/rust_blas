@@ -209,3 +209,40 @@ reused buffers, including both packing steps and B scratch allocation.
 The corresponding OpenBLAS times in the prototype run were 10.74 ms and
 89.14 ms. These results are from a temporary benchmark build and the
 grouped path is not dispatched by the library.
+
+## Integrated grouped B with reusable scratch
+
+Run `bash experiments/sme/run.sh --grouped` for the large-shape comparison.
+The opt-in library now groups packed B for large products and uses the
+original predicated kernel for any output edges. It keeps the full
+accumulation depth in ZA. The default grouping uses at most 8 MiB for B
+scratch. Call `recommended_b_scratch_len` and use
+`mul_into_with_b_scratch` to reuse it across calls, or pass empty B scratch
+to select the original path.
+
+Second run on Apple M4, one thread, median milliseconds per call. All
+paths reuse A scratch and output where applicable. Both grouped columns
+include packing A and B and use the same group width. The allocation
+column also allocates, initializes and frees B scratch on each call.
+
+| M × N × K | Group columns | Original SME | Allocate B scratch | Reuse B scratch | OpenBLAS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1024³ | — | 1.426 | 1.417 | 1.420 | 1.206 |
+| 2048³ | 1024 | 27.367 | 12.147 | 12.256 | 10.599 |
+| 1984 × 2112 × 2053 | 992 | 24.135 | 11.985 | 11.300 | 10.267 |
+| 2048 × 2051 × 2053 | 992 | 17.927 | 12.295 | 12.013 | 11.299 |
+| 4032 × 4160 × 4097 | 480 | 337.945 | 98.030 | 92.984 | 82.341 |
+| 4096³ | 512 | 346.182 | 101.188 | 91.765 | 87.086 |
+
+At 4096³ the reused path took 91.77–96.72 ms across two runs and OpenBLAS
+took 87.09–87.41 ms. Reuse avoids repeated allocations but did not
+consistently lower wall time relative to allocating. The stable gain
+came from grouping B. At 4096³ the 1024-column group took 197.81–200.19 ms
+while the 512-column group took 91.59–95.86 ms, including both packing
+steps. The wider group was suitable near 2048³, so the default stays
+size-dependent.
+
+Both benchmark sweeps passed the 23 reference shapes and large-shape
+scalar spot checks. Hardware integration tests also compare a grouped
+odd-sized product to the original path bit for bit, including a short
+final group and canaries around the output and scratch.

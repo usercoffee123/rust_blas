@@ -5,7 +5,7 @@ packs bounded groups of B's column tiles and reuses each group across A's
 row panels without splitting the accumulation depth. It is not compiled
 by the normal or SME-enabled library builds.
 
-In a fresh, disposable checkout of the commit containing this directory,
+In a fresh, disposable checkout of commit `25579af`,
 apply the patch and run the SME benchmark with an existing LP64 OpenBLAS
 dylib. The patch uses zero context and is specific to this baseline.
 

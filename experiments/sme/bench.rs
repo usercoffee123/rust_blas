@@ -110,6 +110,100 @@ fn check(sme: &Sme, p: Problem) {
     }
 }
 
+fn compare_grouped(sme: &Sme) {
+    let cases = [
+        "original",
+        "allocate B",
+        "reuse B",
+        "OpenBLAS",
+        "256 columns",
+        "512 columns",
+        "1024 columns",
+    ];
+    println!("Median ms/call. Output and A scratch are reused. All SME timings include packing.");
+    println!("MxNxK default_cols | {}", cases.join(" | "));
+    for (m, n, k) in [
+        (1024, 1024, 1024),
+        (2048, 2048, 2048),
+        (1984, 2112, 2053),
+        (2048, 2051, 2053),
+        (4032, 4160, 4097),
+        (4096, 4096, 4096),
+    ] {
+        let p = Problem { m, n, k };
+        let a = input(m * k, 5);
+        let b = input(k * n, 29);
+        let mut c = vec![0.; m * n];
+        let mut a_scratch = vec![0.; m * k];
+        let len = sme.recommended_b_scratch_len(m, n, k);
+        let mut b_scratch = vec![0.; if len == 0 { 0 } else { k * 1024 }];
+        let mut run = |case| {
+            let a = black_box(&a);
+            let b = black_box(&b);
+            if case == 3 {
+                p.openblas(a, b, &mut c);
+            } else if case == 1 {
+                sme.mul_into(m, n, k, a, b, &mut c, &mut a_scratch).unwrap();
+            } else {
+                let capacity = match case {
+                    0 => 0,
+                    2 => len,
+                    4..=6 => k * (256 << (case - 4)),
+                    _ => unreachable!(),
+                };
+                sme.mul_into_with_b_scratch(
+                    m,
+                    n,
+                    k,
+                    a,
+                    b,
+                    &mut c,
+                    &mut a_scratch,
+                    &mut b_scratch[..capacity],
+                )
+                .unwrap();
+            }
+            black_box(&c);
+        };
+        let count = if len == 0 { 4 } else { cases.len() };
+        let mut samples = [[0.; 7]; 7];
+        for case in 0..count {
+            run(case);
+        }
+        for round in 0..7 {
+            for offset in 0..count {
+                let case = (offset + round) % count;
+                let start = Instant::now();
+                let mut reps = 0;
+                loop {
+                    run(case);
+                    reps += 1;
+                    if start.elapsed().as_millis() >= 35 {
+                        break;
+                    }
+                }
+                samples[case][round] = start.elapsed().as_secs_f64() * 1000. / f64::from(reps);
+            }
+        }
+        // Spot-check the default dispatch at every benchmark shape.
+        run(2);
+        for i in 0..16 {
+            let row = (i * 137 + 11) % m;
+            let col = (i * 213 + 17) % n;
+            let wanted: f64 = (0..k)
+                .map(|q| f64::from(a[row * k + q]) * f64::from(b[q * n + col]))
+                .sum();
+            assert!((f64::from(c[row * n + col]) - wanted).abs() < 0.001);
+        }
+        print!("{m}x{n}x{k} {:4}", len / k);
+        for times in &mut samples[..count] {
+            times.sort_by(f64::total_cmp);
+            print!(" | {:.3}", times[3]);
+        }
+        println!();
+    }
+}
+
 fn main() {
     let sme = Sme::detect().expect("SME feature flag unavailable");
     // These calls take no pointers. Configure the reference on this thread
@@ -151,6 +245,10 @@ fn main() {
         check_shapes.len()
     );
     if std::env::args().any(|a| a == "--check-only") {
+        return;
+    }
+    if std::env::args().any(|a| a == "--grouped") {
+        compare_grouped(&sme);
         return;
     }
     println!("Median µs/call      Reused buffers, SME repacks A         Fresh buffers per call              Diagnostics");

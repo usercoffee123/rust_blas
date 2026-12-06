@@ -139,6 +139,14 @@ It takes an `m × k` scratch buffer and does not support strides, transpose,
 or scaling. To multiply the same A by different right operands, call
 `pack_a(m, k, a, scratch)` once and pass the returned operand to
 `mul_packed_into(n, &packed, b, c)`. This avoids repacking A on every call.
+For large products, SME also packs B in bounded groups. To avoid allocating
+that scratch on every call, allocate
+`sme.recommended_b_scratch_len(m, n, k)` floats once and pass the buffer to
+`mul_into_with_b_scratch` along with the existing A scratch. Use
+`mul_packed_into_with_b_scratch` when A is already packed. A zero-length
+recommendation means the shape does not need B scratch. The default
+recommendation is at most 8 MiB.
+
 Unsupported targets and CPUs return `None` from `Sme::detect()`.
 The native call lives in an optional backend crate, so this library still
 forbids `unsafe`. See the [correctness and performance results](experiments/sme/README.md).

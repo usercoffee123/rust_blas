@@ -1,6 +1,7 @@
 #include <arm_sme.h>
 #include <arm_neon.h>
 #include <stddef.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 
@@ -54,14 +55,14 @@ void blas_rust_sme_pack_a(size_t m, size_t k, const float *a, float *packed) {
 // A uses the panel layout above. B and C are row-major.
 __arm_new("za") __arm_locally_streaming
 void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
-                const float *b, float *c) {
+                const float *b, float *c, int edges_only) {
     const size_t lanes = svcntsw();
     const size_t block = 2 * lanes;
     const size_t full_m = block == A_PANEL_ROWS ? m / block * block : 0;
     const size_t full_n = n / block * block;
     // Reuse each loaded vector across two FMOPA updates in full blocks.
     const svbool_t all = svptrue_b32();
-    for (size_t i = 0; i < full_m; i += block) {
+    for (size_t i = 0; !edges_only && i < full_m; i += block) {
         for (size_t j = 0; j < full_n; j += block) {
             svzero_za();
             for (size_t p = 0; p < k; ++p) {
@@ -144,4 +145,66 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
         }
     }
 #undef EDGE_TILES
+}
+
+int sme_grouped_available(void) {
+    return svcntsw() == 16;
+}
+
+// Full 32 x 32 tiles with the complete depth live in ZA. B contains
+// just this column group's packed panels, reused across all rows.
+__arm_new("za") __arm_locally_streaming
+static void run_group(size_t m, size_t n, size_t k, const float *a,
+                      const float *b, float *c, size_t start, size_t end) {
+    const size_t lanes = 16, block = 32;
+    const svbool_t all = svptrue_b32();
+    for (size_t i = 0; i < m; i += block) {
+        for (size_t j = start; j < end; j += block) {
+            svzero_za();
+            for (size_t p = 0; p < k; ++p) {
+                const float *ap = a + i*k + p*A_PANEL_ROWS;
+                const float *bp = b + (j-start)*k + p*32;
+                svfloat32_t a0 = svld1_f32(all, ap);
+                svfloat32_t a1 = svld1_f32(all, ap + lanes);
+                svfloat32_t b0 = svld1_f32(all, bp);
+                svfloat32_t b1 = svld1_f32(all, bp + lanes);
+                svmopa_za32_f32_m(0, all, all, a0, b0);
+                svmopa_za32_f32_m(1, all, all, a0, b1);
+                svmopa_za32_f32_m(2, all, all, a1, b0);
+                svmopa_za32_f32_m(3, all, all, a1, b1);
+            }
+            for (size_t r = 0; r < lanes; ++r) {
+                float *top = c + (i+r)*n + j;
+                float *bottom = c + (i+lanes+r)*n + j;
+                svst1_hor_za32(0, r, all, top);
+                svst1_hor_za32(1, r, all, top + lanes);
+                svst1_hor_za32(2, r, all, bottom);
+                svst1_hor_za32(3, r, all, bottom + lanes);
+            }
+        }
+    }
+}
+
+// The Rust boundary supplies a tile-aligned group width that fits the
+// scratch buffer and disjoint buffers with checked lengths.
+void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
+                       const float *b, float *c, float *panel, size_t group) {
+    // Do not enter the fixed-width kernel if this thread's streaming
+    // vector length differs from the value seen by the Rust handle.
+    if (!sme_grouped_available()) {
+        sme_sgemm(m, n, k, a, b, c, 0);
+        return;
+    }
+    const size_t full_m = m / A_PANEL_ROWS * A_PANEL_ROWS;
+    const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
+    for (size_t start = 0; start < full_n; start += group) {
+        const size_t width = full_n - start < group ? full_n - start : group;
+        for (size_t j = 0; j < width; j += A_PANEL_ROWS)
+            for (size_t p = 0; p < k; ++p)
+                memcpy(panel + j*k + p*A_PANEL_ROWS,
+                       b + p*n + start + j, A_PANEL_ROWS*sizeof(float));
+        run_group(full_m, n, k, a, panel, c, start, start + width);
+    }
+    if (full_m != m || full_n != n)
+        sme_sgemm(m, n, k, a, b, c, 1);
 }

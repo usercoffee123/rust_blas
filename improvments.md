@@ -106,3 +106,11 @@ and B scratch allocation included, it ran 4096³ in 100.17 ms versus
 341.37 ms for the previous SME backend and 89.14 ms for OpenBLAS.
 The [reproducible prototype and full results](experiments/sme/grouped-b/README.md)
 are kept separate from library dispatch.
+
+## Integrated grouped B
+
+Large SME GEMM now uses bounded B scratch, with a caller-owned option
+for repeated products. At 4096³ the reused path took 91.77–96.72 ms
+versus 87.09–87.41 ms for OpenBLAS. The grouped traversal, not allocation
+reuse by itself, provided the consistent speedup. See the [integrated
+comparison and group-width sweep](experiments/sme/README.md#integrated-grouped-b-with-reusable-scratch).
