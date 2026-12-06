@@ -1,0 +1,12 @@
+[package]
+name = "blas-sme-experiment"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "blas-sme-experiment"
+path = "bench.rs"
+
+[dependencies]
+blas-rust = { path = "../..", features = ["sme"] }

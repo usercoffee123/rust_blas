@@ -1,0 +1,188 @@
+use blas_rust::{level3::gemm, sme::Sme, MatrixMut, MatrixRef, Transpose};
+use std::{hint::black_box, time::Instant};
+
+extern "C" {
+    fn openblas_set_num_threads(n: i32);
+    fn openblas_get_num_threads() -> i32;
+    fn cblas_sgemm(
+        layout: i32,
+        ta: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Problem {
+    m: usize,
+    n: usize,
+    k: usize,
+}
+
+impl Problem {
+    fn rust(self, a: &[f32], b: &[f32], c: &mut [f32]) {
+        let Self { m, n, k } = self;
+        gemm(
+            1.,
+            MatrixRef::new(a, m, k).unwrap(),
+            Transpose::None,
+            MatrixRef::new(b, k, n).unwrap(),
+            Transpose::None,
+            0.,
+            MatrixMut::new(c, m, n).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn openblas(self, a: &[f32], b: &[f32], c: &mut [f32]) {
+        let Self { m, n, k } = self;
+        assert_eq!(Some(a.len()), m.checked_mul(k));
+        assert_eq!(Some(b.len()), k.checked_mul(n));
+        assert_eq!(Some(c.len()), m.checked_mul(n));
+        let [m, n, k] = [m, n, k].map(|x| i32::try_from(x).unwrap());
+        // CBLAS row-major/no-transpose with validated contiguous buffers.
+        unsafe {
+            cblas_sgemm(
+                101,
+                111,
+                111,
+                m,
+                n,
+                k,
+                1.,
+                a.as_ptr(),
+                k.max(1),
+                b.as_ptr(),
+                n.max(1),
+                0.,
+                c.as_mut_ptr(),
+                n.max(1),
+            )
+        }
+    }
+}
+
+fn input(len: usize, seed: u32) -> Vec<f32> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((x >> 16) as f32 - 32768.) / 32768.
+        })
+        .collect()
+}
+
+fn check(sme: &Sme, p: Problem) {
+    let Problem { m, n, k } = p;
+    let a = input(m * k, 5);
+    let b = input(k * n, 29);
+    let mut c = vec![f32::NAN; m * n];
+    let mut packed = vec![0.; m * k];
+    sme.mul_into(m, n, k, &a, &b, &mut c, &mut packed).unwrap();
+    for i in 0..m {
+        for j in 0..n {
+            let (want, magnitude) = (0..k).fold((0., 0.), |(sum, mag), q| {
+                let prod = f64::from(a[i * k + q]) * f64::from(b[q * n + j]);
+                (sum + prod, mag + prod.abs())
+            });
+            let actual = f64::from(c[i * n + j]);
+            let tolerance = 1e-7 + f64::from(f32::EPSILON) * k as f64 * magnitude;
+            assert!(
+                (actual - want).abs() <= tolerance,
+                "{m}x{n}x{k} [{i},{j}]: {actual} != {want}"
+            );
+        }
+    }
+}
+
+fn main() {
+    let sme = Sme::detect().expect("SME feature flag unavailable");
+    // These calls take no pointers. Configure the reference on this thread
+    // before any BLAS call and never change the setting while measuring.
+    unsafe {
+        openblas_set_num_threads(1);
+        assert_eq!(openblas_get_num_threads(), 1);
+    }
+    for (m, n, k) in [
+        (0, 17, 1),
+        (17, 0, 1),
+        (17, 19, 0),
+        (1, 1, 1),
+        (1, 17, 33),
+        (15, 16, 17),
+        (16, 15, 16),
+        (17, 19, 23),
+        (63, 33, 65),
+        (129, 257, 113),
+    ] {
+        check(&sme, Problem { m, n, k });
+    }
+    println!("SME correctness passed (10 shapes, checked against f64 scalar)");
+    if std::env::args().any(|a| a == "--check-only") {
+        return;
+    }
+    println!("MxNxK         Rust µs     SME µs OpenBLAS µs  Rust/SME   OB/SME");
+    for (m, n, k) in [
+        (16, 16, 16),
+        (63, 65, 67),
+        (128, 128, 128),
+        (256, 256, 256),
+        (384, 640, 256),
+        (512, 512, 512),
+        (1024, 1024, 1024),
+    ] {
+        let p = Problem { m, n, k };
+        let a = input(m * k, 5);
+        let b = input(k * n, 29);
+        let mut c = vec![0.; m * n];
+        let mut packed = vec![0.; m * k];
+        let mut run = |backend| {
+            let a = black_box(&a);
+            let b = black_box(&b);
+            match backend {
+                0 => p.rust(a, b, &mut c),
+                1 => sme.mul_into(m, n, k, a, b, &mut c, &mut packed).unwrap(),
+                _ => p.openblas(a, b, &mut c),
+            }
+            black_box(&c);
+        };
+        let mut samples = [[0.; 7]; 3];
+        for backend in 0..3 {
+            run(backend);
+        }
+        for round in 0..7 {
+            for offset in 0..3 {
+                let backend = (offset + round) % 3;
+                let start = Instant::now();
+                let mut count = 0;
+                loop {
+                    run(backend);
+                    count += 1;
+                    if start.elapsed().as_millis() >= 35 {
+                        break;
+                    }
+                }
+                samples[backend][round] = start.elapsed().as_secs_f64() * 1e6 / f64::from(count);
+            }
+        }
+        let [rust, sme, ob] = samples.map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            times[3]
+        });
+        println!(
+            "{m:4}x{n:<4}x{k:<4} {rust:9.2} {sme:10.2} {ob:11.2} {:9.2} {:8.2}",
+            rust / sme,
+            ob / sme
+        );
+    }
+}

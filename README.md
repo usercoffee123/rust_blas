@@ -99,14 +99,46 @@ intrinsics. The library can use SIMD without writing its own unsafe loads or
 requiring callers to manage CPU features.
 
 The repository's explicit `unsafe` blocks are in optional native comparison
-tests and benchmarks. Calling CBLAS requires an unsafe foreign-function
-call because Rust cannot verify what the linked C or Fortran code will do
-with the pointers it receives. The caller must match the native ABI and
+tests and benchmarks and the opt-in SME backend. Calling CBLAS requires an
+unsafe foreign-function call because Rust cannot verify what the linked C or
+Fortran code will do with the pointers it receives. The caller must match the native ABI and
 provide live, correctly laid out buffers with sufficient storage for the
 specified dimensions and strides, plus writable output and no overlap where
 the routine disallows it. This boundary is needed to compare with native
 BLAS implementations. It is not used to compute results in the Rust library,
 and the default build does not link native BLAS.
+
+## Opt in to Arm SME matrix multiplication
+
+Enable the Cargo feature with `cargo add blas-rust --path /path/to/blas_rust --features sme`
+or add `features = ["sme"]` to an existing dependency entry. On arm64 macOS,
+building this feature requires Clang with Arm SME ACLE support. Enabling it
+does not change the behavior of existing GEMM calls. Call the backend
+explicitly and keep the portable implementation as a fallback.
+
+```rust
+use blas_rust::{sme::Sme, MatrixMut, MatrixRef};
+
+let a = [1.0_f32, 2.0, 3.0, 4.0];
+let b = [2.0_f32, 0.0, 0.0, 3.0];
+let mut c = [0.0_f32; 4];
+
+if let Some(sme) = Sme::detect() {
+    let mut scratch = [0.0_f32; 4]; // Reuse across products of the same shape.
+    sme.mul_into(2, 2, 2, &a, &b, &mut c, &mut scratch)?;
+} else {
+    MatrixRef::new(&a, 2, 2)?
+        .mul_mat_into(MatrixRef::new(&b, 2, 2)?, MatrixMut::new(&mut c, 2, 2)?)?;
+}
+assert_eq!(c, [2.0, 6.0, 6.0, 12.0]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The checked API computes contiguous row-major `C = A × B` in `f32` only.
+It takes an `m × k` scratch buffer and does not support strides, transpose,
+or scaling. Unsupported targets and CPUs return `None` from `Sme::detect()`.
+The native call lives in an optional backend crate, so this library still
+forbids `unsafe`. See the [correctness and performance results](experiments/sme/README.md).
 
 ## Tests and benchmarks
 

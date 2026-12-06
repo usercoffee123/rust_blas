@@ -11,8 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 wide = "0.7"
+blas-rust-sme = { path = "backends/sme", optional = true }
 
 [features]
+sme = ["dep:blas-rust-sme"]
 openblas-bench = []
 reference-blas = []
 

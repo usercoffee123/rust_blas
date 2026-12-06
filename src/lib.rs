@@ -76,3 +76,7 @@ pub mod prelude {
         PreciseDot, Side, Strided, StridedMut, Transpose, Triangle, Vector, VectorMut,
     };
 }
+
+/// Explicit opt-in API for the Apple Silicon Arm SME backend.
+#[cfg(feature = "sme")]
+pub use blas_rust_sme as sme;
