@@ -116,4 +116,17 @@ fn grouped_sme_matches_original_with_reused_scratch() {
     sme.mul_packed_into(n, &packed, &b, &mut output[1..m * n + 1])
         .unwrap();
     assert_eq!(output[1..m * n + 1], original);
+    use blas_rust::{GemmBackend, GemmWorkspace, MatrixMut, MatrixRef};
+    let mut workspace = GemmWorkspace::prefer_sme();
+    for _ in 0..2 {
+        let backend = workspace
+            .multiply_into(
+                MatrixRef::new(&a, m, k).unwrap(),
+                MatrixRef::new(&b, k, n).unwrap(),
+                MatrixMut::new(&mut output[1..m * n + 1], m, n).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(backend, GemmBackend::Sme);
+        assert_eq!(output[1..m * n + 1], original);
+    }
 }

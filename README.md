@@ -84,6 +84,26 @@ banded and packed formats and which triangle is read or written. Level-2
 vector operands are slices except for `gemv_strided`, which accepts checked
 positive and negative strides.
 
+## Which API should I use?
+
+The crate's [compiled recipes](src/lib.rs) show these calls with real
+dimensions and expected results.
+
+| Task | Start here |
+| --- | --- |
+| One portable matrix product | `a.mul_mat_into(b, c)` |
+| Repeated FP32 products with optional hardware acceleration | Create one `GemmWorkspace::prefer_sme()`, then reuse `workspace.multiply_into(a, b, c)` |
+| Matrix product with scaling or transpose | `a.mul_mat_into_with(b, c, GemmOptions { .. })` |
+| Matrix–vector product with scaling or transpose | `a.mul_vec_into_with(x, y, GemvOptions { .. })` |
+| Triangular solve or exact BLAS semantics | `level3::trsm` or the relevant routine in `level2` / `level3` |
+| Dot product with a strided operand | Use `Strided` for both operands, with a step of one for a contiguous operand |
+
+All matrix shapes are specified in stored row-major order. The named options
+methods report expected and actual dimensions without changing the original
+BLAS error types. A zero inner dimension in `mul_vec_into` writes zeros.
+`mul_vec_into_with` preserves BLAS GEMV's behavior and leaves y unchanged
+when either dimension of A is zero.
+
 ## Safe Rust and where `unsafe` is needed
 
 The library itself forbids `unsafe` with `#![forbid(unsafe_code)]`.
@@ -113,8 +133,26 @@ and the default build does not link native BLAS.
 Enable the Cargo feature with `cargo add blas-rust --path /path/to/blas_rust --features sme`
 or add `features = ["sme"]` to an existing dependency entry. On arm64 macOS,
 building this feature requires Clang with Arm SME ACLE support. Enabling it
-does not change the behavior of existing GEMM calls. Call the backend
-explicitly and keep the portable implementation as a fallback.
+does not change the behavior of existing portable GEMM calls. Use
+`GemmWorkspace::prefer_sme()` for repeated contiguous FP32 products. It
+gets dimensions from the matrix views, reuses scratch, and falls back to
+portable Rust for unsupported CPUs and layouts. The same code builds without
+the feature. The returned `GemmBackend` tells you which path ran.
+
+```rust
+use blas_rust::{GemmWorkspace, MatrixMut, MatrixRef};
+
+let a = MatrixRef::new(&[1.0_f32, 2., 3., 4., 5., 6.], 2, 3)?;
+let b = MatrixRef::new(&[1.0, 0., 0., 1., 1., 1.], 3, 2)?;
+let mut c = [0.; 4];
+let mut workspace = GemmWorkspace::prefer_sme();
+workspace.multiply_into(a, b, MatrixMut::new(&mut c, 2, 2)?)?;
+assert_eq!(c, [4., 5., 10., 11.]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Use the lower-level SME API only when you need to manage scratch or reuse
+a prepacked A directly.
 
 ```rust
 use blas_rust::{sme::Sme, MatrixMut, MatrixRef};
@@ -134,9 +172,9 @@ assert_eq!(c, [2.0, 6.0, 6.0, 12.0]);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The checked API computes contiguous row-major `C = A × B` in `f32` only.
-It takes an `m × k` scratch buffer and does not support strides, transpose,
-or scaling. To multiply the same A by different right operands, call
+Both SME APIs compute contiguous row-major `C = A × B` in `f32` only.
+The low-level API takes an `m × k` scratch buffer. SME does not support
+strides, transpose, or scaling. To multiply the same A by different right operands, call
 `pack_a(m, k, a, scratch)` once and pass the returned operand to
 `mul_packed_into(n, &packed, b, c)`. This avoids repacking A on every call.
 For large products, SME also packs B in bounded groups. To avoid allocating

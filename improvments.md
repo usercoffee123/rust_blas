@@ -114,3 +114,15 @@ for repeated products. At 4096³ the reused path took 91.77–96.72 ms
 versus 87.09–87.41 ms for OpenBLAS. The grouped traversal, not allocation
 reuse by itself, provided the consistent speedup. See the [integrated
 comparison and group-width sweep](experiments/sme/README.md#integrated-grouped-b-with-reusable-scratch).
+
+## View-based matrix API
+
+Use one `GemmWorkspace` for repeated FP32 products. It owns scratch,
+checks view shapes, reports the selected backend, and falls back to
+portable Rust when SME cannot run. Named GEMM and GEMV options expose
+shape diagnostics without changing the existing BLAS calls. The
+[compiled recipes](src/lib.rs) cover common matrix and vector tasks.
+
+On the M4, the warmed workspace took 91.34–97.06 ms at 4096³ versus
+90.93–91.68 ms with explicit SME scratch. See the
+[workspace benchmark](experiments/sme/README.md#view-based-workspace-comparison).

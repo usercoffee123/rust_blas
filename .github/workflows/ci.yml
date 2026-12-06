@@ -16,6 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
+      - run: cargo test --locked --features sme
 
   reference-blas:
     name: Reference BLAS tests

@@ -246,3 +246,29 @@ Both benchmark sweeps passed the 23 reference shapes and large-shape
 scalar spot checks. Hardware integration tests also compare a grouped
 odd-sized product to the original path bit for bit, including a short
 final group and canaries around the output and scratch.
+
+## View-based workspace comparison
+
+The `--grouped` benchmark also measures `GemmWorkspace::prefer_sme()`
+against the caller-owned scratch API at the same default group width.
+Both paths are warmed before sampling, reuse their buffers, and include
+packing on every call. The workspace timing also includes constructing and
+validating its matrix views. Scratch initialization is outside the timed
+region. The workspace returns the
+selected backend and the harness checks that SME actually ran.
+
+Second run on Apple M4, one thread, median milliseconds per call.
+
+| M × N × K | Explicit SME scratch | GEMM workspace | OpenBLAS |
+| --- | ---: | ---: | ---: |
+| 1024³ | 1.430 | 1.444 | 1.197 |
+| 2048³ | 11.812 | 12.152 | 10.638 |
+| 1984 × 2112 × 2053 | 11.386 | 11.440 | 10.310 |
+| 2048 × 2051 × 2053 | 11.845 | 11.967 | 11.429 |
+| 4032 × 4160 × 4097 | 90.704 | 90.466 | 81.344 |
+| 4096³ | 90.928 | 91.340 | 83.356 |
+
+Across two runs, the workspace at 4096³ took 91.34–97.06 ms versus
+90.93–91.68 ms using explicit scratch and 83.36–88.13 ms for OpenBLAS.
+The measured workspace difference varied between runs, so it should
+not be treated as a fixed wrapper overhead.

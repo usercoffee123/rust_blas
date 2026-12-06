@@ -199,6 +199,17 @@ macro_rules! view {
 view!(MatrixRef, &'a [T]);
 view!(MatrixMut, &'a mut [T]);
 
+#[cfg(feature = "sme")]
+impl<'a, T> MatrixRef<'a, T> {
+    pub(crate) fn contiguous_data(&self) -> Option<&'a [T]> {
+        if self.layout.stride == self.layout.cols {
+            self.data.get(..self.rows().checked_mul(self.cols())?)
+        } else {
+            None
+        }
+    }
+}
+
 impl<T> MatrixMut<'_, T> {
     /// Borrows the matrix for read-only use.
     #[inline]
@@ -206,6 +217,16 @@ impl<T> MatrixMut<'_, T> {
         MatrixRef {
             data: self.data,
             layout: self.layout,
+        }
+    }
+
+    #[cfg(feature = "sme")]
+    pub(crate) fn contiguous_data_mut(&mut self) -> Option<&mut [T]> {
+        if self.layout.stride == self.layout.cols {
+            let len = self.rows().checked_mul(self.cols())?;
+            self.data.get_mut(..len)
+        } else {
+            None
         }
     }
 

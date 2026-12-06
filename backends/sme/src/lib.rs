@@ -135,22 +135,16 @@ impl Sme {
         scratch: &mut [f32],
         b_scratch: Option<&mut [f32]>,
     ) -> Result<(), ShapeMismatch> {
-        if m.checked_mul(k) != Some(a.len())
-            || scratch.len() != a.len()
-            || k.checked_mul(n) != Some(b.len())
-            || m.checked_mul(n) != Some(c.len())
-        {
+        if m.checked_mul(k) != Some(a.len()) || scratch.len() != a.len() {
             return Err(ShapeMismatch);
         }
+        check_output(m, n, k, b.len(), c.len())?;
         if m == 0 || n == 0 {
             return Ok(());
         }
-        if k == 0 {
-            c.fill(0.);
-            return Ok(());
-        }
-        let packed = self.pack_a(m, k, a, scratch)?;
-        self.mul_packed_impl(n, &packed, b, c, b_scratch)
+        let packed = self.pack_a_checked(m, k, a, scratch);
+        self.mul_packed_checked(n, &packed, b, c, b_scratch);
+        Ok(())
     }
 
     /// Packs a row-major m × k left operand into caller-provided storage.
@@ -165,6 +159,16 @@ impl Sme {
         if m.checked_mul(k) != Some(a.len()) || scratch.len() != a.len() {
             return Err(ShapeMismatch);
         }
+        Ok(self.pack_a_checked(m, k, a, scratch))
+    }
+
+    fn pack_a_checked<'a>(
+        &self,
+        m: usize,
+        k: usize,
+        a: &[f32],
+        scratch: &'a mut [f32],
+    ) -> PackedA<'a> {
         if m != 0 && k != 0 {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             // SAFETY: The checked product is the exact length of both slices.
@@ -173,13 +177,16 @@ impl Sme {
                 blas_rust_sme_pack_a(m, k, a.as_ptr(), scratch.as_mut_ptr())
             }
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            unreachable!("Sme::detect cannot construct a handle on this target");
+            {
+                let _ = a;
+                unreachable!("Sme::detect cannot construct a handle on this target");
+            }
         }
-        Ok(PackedA {
+        PackedA {
             m,
             k,
             data: scratch,
-        })
+        }
     }
 
     /// Multiplies a previously packed left operand by a row-major k × n B.
@@ -214,16 +221,26 @@ impl Sme {
         c: &mut [f32],
         b_scratch: Option<&mut [f32]>,
     ) -> Result<(), ShapeMismatch> {
+        check_output(packed.m, n, packed.k, b.len(), c.len())?;
+        self.mul_packed_checked(n, packed, b, c, b_scratch);
+        Ok(())
+    }
+
+    fn mul_packed_checked(
+        &self,
+        n: usize,
+        packed: &PackedA<'_>,
+        b: &[f32],
+        c: &mut [f32],
+        b_scratch: Option<&mut [f32]>,
+    ) {
         let PackedA { m, k, data } = *packed;
-        if k.checked_mul(n) != Some(b.len()) || m.checked_mul(n) != Some(c.len()) {
-            return Err(ShapeMismatch);
-        }
         if m == 0 || n == 0 {
-            return Ok(());
+            return;
         }
         if k == 0 {
             c.fill(0.);
-            return Ok(());
+            return;
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
@@ -256,19 +273,26 @@ impl Sme {
                         columns,
                     )
                 }
-                return Ok(());
+                return;
             }
             // SAFETY: The OS reported SME. PackedA guarantees its checked
             // dimensions and layout. The remaining lengths and Rust borrows
             // establish live input buffers and a disjoint, writable output.
             unsafe { sme_sgemm(m, n, k, data.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 0) }
-            Ok(())
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = (data, b_scratch);
+            let _ = (data, b, b_scratch);
             unreachable!("Sme::detect cannot construct a handle on this target")
         }
+    }
+}
+
+fn check_output(m: usize, n: usize, k: usize, b: usize, c: usize) -> Result<(), ShapeMismatch> {
+    if k.checked_mul(n) == Some(b) && m.checked_mul(n) == Some(c) {
+        Ok(())
+    } else {
+        Err(ShapeMismatch)
     }
 }
 

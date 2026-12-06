@@ -1,4 +1,6 @@
-use blas_rust::{level3::gemm, sme::Sme, MatrixMut, MatrixRef, Transpose};
+use blas_rust::{
+    level3::gemm, sme::Sme, GemmBackend, GemmWorkspace, MatrixMut, MatrixRef, Transpose,
+};
 use std::{hint::black_box, time::Instant};
 
 extern "C" {
@@ -110,12 +112,17 @@ fn check(sme: &Sme, p: Problem) {
     }
 }
 
+fn view<T>(data: &[T], rows: usize, cols: usize) -> MatrixRef<'_, T> {
+    MatrixRef::new(data, rows, cols).unwrap()
+}
+
 fn compare_grouped(sme: &Sme) {
     let cases = [
         "original",
         "allocate B",
         "reuse B",
         "OpenBLAS",
+        "workspace",
         "256 columns",
         "512 columns",
         "1024 columns",
@@ -123,6 +130,7 @@ fn compare_grouped(sme: &Sme) {
     println!("Median ms/call. Output and A scratch are reused. All SME timings include packing.");
     println!("MxNxK default_cols | {}", cases.join(" | "));
     for (m, n, k) in [
+        (16, 16, 16),
         (1024, 1024, 1024),
         (2048, 2048, 2048),
         (1984, 2112, 2053),
@@ -137,6 +145,7 @@ fn compare_grouped(sme: &Sme) {
         let mut a_scratch = vec![0.; m * k];
         let len = sme.recommended_b_scratch_len(m, n, k);
         let mut b_scratch = vec![0.; if len == 0 { 0 } else { k * 1024 }];
+        let mut workspace = GemmWorkspace::prefer_sme();
         let mut run = |case| {
             let a = black_box(&a);
             let b = black_box(&b);
@@ -144,11 +153,20 @@ fn compare_grouped(sme: &Sme) {
                 p.openblas(a, b, &mut c);
             } else if case == 1 {
                 sme.mul_into(m, n, k, a, b, &mut c, &mut a_scratch).unwrap();
+            } else if case == 4 {
+                let backend = workspace
+                    .multiply_into(
+                        view(a, m, k),
+                        view(b, k, n),
+                        MatrixMut::new(&mut c, m, n).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(backend, GemmBackend::Sme);
             } else {
                 let capacity = match case {
                     0 => 0,
                     2 => len,
-                    4..=6 => k * (256 << (case - 4)),
+                    5..=7 => k * (256 << (case - 5)),
                     _ => unreachable!(),
                 };
                 sme.mul_into_with_b_scratch(
@@ -165,8 +183,8 @@ fn compare_grouped(sme: &Sme) {
             }
             black_box(&c);
         };
-        let count = if len == 0 { 4 } else { cases.len() };
-        let mut samples = [[0.; 7]; 7];
+        let count = if len == 0 { 5 } else { cases.len() };
+        let mut samples = [[0.; 7]; 8];
         for case in 0..count {
             run(case);
         }
@@ -186,7 +204,7 @@ fn compare_grouped(sme: &Sme) {
             }
         }
         // Spot-check the default dispatch at every benchmark shape.
-        run(2);
+        run(4);
         for i in 0..16 {
             let row = (i * 137 + 11) % m;
             let col = (i * 213 + 17) % n;
@@ -198,7 +216,7 @@ fn compare_grouped(sme: &Sme) {
         print!("{m}x{n}x{k} {:4}", len / k);
         for times in &mut samples[..count] {
             times.sort_by(f64::total_cmp);
-            print!(" | {:.3}", times[3]);
+            print!(" | {:.6}", times[3]);
         }
         println!();
     }

@@ -48,7 +48,7 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
 }
 
 #[inline]
-fn shape<T>(a: &MatrixRef<'_, T>, op: Transpose) -> (usize, usize) {
+pub(crate) fn shape<T>(a: &MatrixRef<'_, T>, op: Transpose) -> (usize, usize) {
     match op {
         Transpose::None => (a.rows(), a.cols()),
         Transpose::Transpose | Transpose::ConjugateTranspose => (a.cols(), a.rows()),
