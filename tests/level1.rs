@@ -120,6 +120,43 @@ fn strided_views_validate_bounds_and_operate_on_logical_elements() {
 }
 
 #[test]
+fn mutable_strided_iter_stops_at_the_view_endpoint() {
+    for (start, stride, expected) in [
+        (1, 2, [0, 10, 2, 30, 4, 5, 6]),
+        (5, -2, [0, 1, 2, 30, 4, 10, 6]),
+    ] {
+        let mut data = [0, 1, 2, 3, 4, 5, 6];
+        let mut view = StridedMut::new(&mut data, start, stride, 2).unwrap();
+        let mut iter = view.iter_mut();
+        assert_eq!(iter.len(), 2);
+        let first = iter.next().unwrap();
+        assert_eq!(iter.len(), 1);
+        let second = iter.nth(0).unwrap();
+        *first = 10;
+        *second = 30;
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next(), None);
+        assert_eq!(data, expected);
+    }
+
+    let mut data = [1, 2, 3];
+    let mut empty = StridedMut::new(&mut data, 3, -1, 0).unwrap();
+    assert_eq!(empty.iter_mut().next(), None);
+    let mut single = StridedMut::new(&mut data, 1, isize::MIN, 1).unwrap();
+    let mut iter = single.iter_mut();
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.next(), Some(&mut 2));
+    assert_eq!(iter.next(), None);
+
+    let mut reverse = StridedMut::new(&mut data, 2, -1, 3).unwrap();
+    let mut iter = reverse.iter_mut();
+    assert_eq!(iter.nth(1), Some(&mut 2));
+    assert_eq!(iter.len(), 1);
+    assert_eq!(iter.nth(1), None);
+    assert_eq!(iter.len(), 0);
+}
+
+#[test]
 fn complex_level1_dot_products_and_norm() {
     let x = [Complex32::new(1.0, 2.0), Complex32::new(-1.0, 1.0)];
     let y = [Complex32::new(3.0, 1.0), Complex32::new(2.0, -1.0)];

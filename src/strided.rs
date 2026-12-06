@@ -255,38 +255,38 @@ impl<'a, T> StridedMut<'a, T> {
         if len == 0 {
             return StridedMutIter {
                 inner: StridedMutIterInner::Forward(
-                    self.data[self.start..].iter_mut().step_by(1).take(0),
+                    self.data[self.start..self.start].iter_mut().step_by(1),
                 ),
             };
         }
+        // The constructor checked the endpoints. Restrict the slice to
+        // exactly that span so stepping yields len elements without take().
+        let stride = self.stride.unsigned_abs();
+        let offset = (len - 1) * stride;
         if self.stride > 0 {
             StridedMutIter {
                 inner: StridedMutIterInner::Forward(
-                    self.data[self.start..]
+                    self.data[self.start..=self.start + offset]
                         .iter_mut()
-                        .step_by(self.stride as usize)
-                        .take(len),
+                        .step_by(stride),
                 ),
             }
         } else {
-            let stride = self.stride.unsigned_abs();
-            let first = self.start - (len - 1) * stride;
+            let first = self.start - offset;
             StridedMutIter {
                 inner: StridedMutIterInner::Backward(
                     self.data[first..=self.start]
                         .iter_mut()
                         .rev()
-                        .step_by(stride)
-                        .take(len),
+                        .step_by(stride),
                 ),
             }
         }
     }
 }
 
-type ForwardIter<'a, T> = std::iter::Take<std::iter::StepBy<slice::IterMut<'a, T>>>;
-type BackwardIter<'a, T> =
-    std::iter::Take<std::iter::StepBy<std::iter::Rev<slice::IterMut<'a, T>>>>;
+type ForwardIter<'a, T> = std::iter::StepBy<slice::IterMut<'a, T>>;
+type BackwardIter<'a, T> = std::iter::StepBy<std::iter::Rev<slice::IterMut<'a, T>>>;
 
 enum StridedMutIterInner<'a, T> {
     Forward(ForwardIter<'a, T>),
@@ -305,6 +305,13 @@ impl<'a, T> Iterator for StridedMutIter<'a, T> {
         match &mut self.inner {
             StridedMutIterInner::Forward(iter) => iter.next(),
             StridedMutIterInner::Backward(iter) => iter.next(),
+        }
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        match &mut self.inner {
+            StridedMutIterInner::Forward(iter) => iter.nth(n),
+            StridedMutIterInner::Backward(iter) => iter.nth(n),
         }
     }
 

@@ -84,6 +84,30 @@ banded and packed formats and which triangle is read or written. Level-2
 vector operands are slices except for `gemv_strided`, which accepts checked
 positive and negative strides.
 
+## Safe Rust and where `unsafe` is needed
+
+The library itself forbids `unsafe` with `#![forbid(unsafe_code)]`.
+Vector and matrix operations use borrowed slices, checked views, and safe
+iterators. A strided view checks that its endpoints are in bounds and that the
+stride is nonzero. Its mutable iterator steps through a slice iterator, which
+can yield distinct mutable references without this crate doing any raw
+pointer arithmetic.
+
+The SIMD kernels call the safe API of [`wide`](https://crates.io/crates/wide).
+That dependency uses `unsafe` internally for operations such as architecture
+intrinsics. The library can use SIMD without writing its own unsafe loads or
+requiring callers to manage CPU features.
+
+The repository's explicit `unsafe` blocks are in optional native comparison
+tests and benchmarks. Calling CBLAS requires an unsafe foreign-function
+call because Rust cannot verify what the linked C or Fortran code will do
+with the pointers it receives. The caller must match the native ABI and
+provide live, correctly laid out buffers with sufficient storage for the
+specified dimensions and strides, plus writable output and no overlap where
+the routine disallows it. This boundary is needed to compare with native
+BLAS implementations. It is not used to compute results in the Rust library,
+and the default build does not link native BLAS.
+
 ## Tests and benchmarks
 
 Run the test suite with `cargo test`. The basic Rust/scalar throughput

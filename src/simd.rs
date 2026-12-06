@@ -306,10 +306,7 @@ fn complex_abs_f32(x: &[Complex32]) -> f32x4 {
 }
 #[inline]
 fn complex_abs_f64(x: &[Complex64]) -> f64x2 {
-    f64x2::new([
-        x[0].re.abs() + x[0].im.abs(),
-        x[1].re.abs() + x[1].im.abs(),
-    ])
+    f64x2::new([x[0].re.abs() + x[0].im.abs(), x[1].re.abs() + x[1].im.abs()])
 }
 
 iamax_blocks!(
