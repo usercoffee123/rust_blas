@@ -86,9 +86,14 @@ fn check(sme: &Sme, p: Problem) {
     let Problem { m, n, k } = p;
     let a = input(m * k, 5);
     let b = input(k * n, 29);
-    let mut c = vec![f32::NAN; m * n];
+    let mut output = vec![f32::NAN; m * n + 2];
+    output[0] = 123.;
+    output[m * n + 1] = 456.;
     let mut packed = vec![0.; m * k];
-    sme.mul_into(m, n, k, &a, &b, &mut c, &mut packed).unwrap();
+    sme.mul_into(m, n, k, &a, &b, &mut output[1..m * n + 1], &mut packed)
+        .unwrap();
+    assert_eq!((output[0], output[m * n + 1]), (123., 456.));
+    let c = &output[1..m * n + 1];
     for i in 0..m {
         for j in 0..n {
             let (want, magnitude) = (0..k).fold((0., 0.), |(sum, mag), q| {
@@ -113,7 +118,7 @@ fn main() {
         openblas_set_num_threads(1);
         assert_eq!(openblas_get_num_threads(), 1);
     }
-    for (m, n, k) in [
+    let check_shapes = [
         (0, 17, 1),
         (17, 0, 1),
         (17, 19, 0),
@@ -122,16 +127,30 @@ fn main() {
         (15, 16, 17),
         (16, 15, 16),
         (17, 19, 23),
+        (31, 32, 29),
+        (32, 32, 31),
+        (32, 33, 32),
+        (33, 32, 33),
+        (33, 33, 35),
+        (64, 64, 63),
         (63, 33, 65),
         (129, 257, 113),
-    ] {
+        (65, 97, 129),
+        (160, 97, 257),
+        (128, 128, 513),
+    ];
+    for (m, n, k) in check_shapes {
         check(&sme, Problem { m, n, k });
     }
-    println!("SME correctness passed (10 shapes, checked against f64 scalar)");
+    println!(
+        "SME correctness passed ({} shapes, checked against f64 scalar)",
+        check_shapes.len()
+    );
     if std::env::args().any(|a| a == "--check-only") {
         return;
     }
-    println!("MxNxK         Rust µs     SME µs OpenBLAS µs  Rust/SME   OB/SME");
+    println!("Median µs/call      Reused buffers, SME repacks A         Fresh buffers per call              Diagnostics");
+    println!("MxNxK                  Rust        SME    OpenBLAS         Rust        SME    OpenBLAS      Pack A  Prepacked SME");
     for (m, n, k) in [
         (16, 16, 16),
         (63, 65, 67),
@@ -146,23 +165,45 @@ fn main() {
         let b = input(k * n, 29);
         let mut c = vec![0.; m * n];
         let mut packed = vec![0.; m * k];
+        let mut prepared_storage = vec![0.; m * k];
+        let prepared = sme.pack_a(m, k, &a, &mut prepared_storage).unwrap();
         let mut run = |backend| {
             let a = black_box(&a);
             let b = black_box(&b);
             match backend {
                 0 => p.rust(a, b, &mut c),
                 1 => sme.mul_into(m, n, k, a, b, &mut c, &mut packed).unwrap(),
-                _ => p.openblas(a, b, &mut c),
+                2 => p.openblas(a, b, &mut c),
+                3 => {
+                    black_box(sme.pack_a(m, k, a, &mut packed).unwrap());
+                }
+                4 => sme.mul_packed_into(n, &prepared, b, &mut c).unwrap(),
+                5..=7 => {
+                    let mut fresh_c = vec![0.; m * n];
+                    match backend {
+                        5 => p.rust(a, b, &mut fresh_c),
+                        6 => {
+                            let mut fresh_scratch = vec![0.; m * k];
+                            sme.mul_into(m, n, k, a, b, &mut fresh_c, &mut fresh_scratch)
+                                .unwrap();
+                            black_box(&fresh_scratch);
+                        }
+                        _ => p.openblas(a, b, &mut fresh_c),
+                    }
+                    black_box(&fresh_c);
+                }
+                _ => unreachable!(),
             }
             black_box(&c);
         };
-        let mut samples = [[0.; 7]; 3];
-        for backend in 0..3 {
+        const CASES: usize = 8;
+        let mut samples = [[0.; 7]; CASES];
+        for backend in 0..CASES {
             run(backend);
         }
         for round in 0..7 {
-            for offset in 0..3 {
-                let backend = (offset + round) % 3;
+            for offset in 0..CASES {
+                let backend = (offset + round) % CASES;
                 let start = Instant::now();
                 let mut count = 0;
                 loop {
@@ -175,14 +216,13 @@ fn main() {
                 samples[backend][round] = start.elapsed().as_secs_f64() * 1e6 / f64::from(count);
             }
         }
-        let [rust, sme, ob] = samples.map(|mut times| {
-            times.sort_by(f64::total_cmp);
-            times[3]
-        });
+        let [rust, sme, ob, pack, kernel, fresh_rust, fresh_sme, fresh_ob] =
+            samples.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                times[3]
+            });
         println!(
-            "{m:4}x{n:<4}x{k:<4} {rust:9.2} {sme:10.2} {ob:11.2} {:9.2} {:8.2}",
-            rust / sme,
-            ob / sme
+            "{m:4}x{n:<4}x{k:<4} {rust:11.2} {sme:10.2} {ob:11.2} {fresh_rust:12.2} {fresh_sme:10.2} {fresh_ob:11.2} {pack:11.2} {kernel:13.2}"
         );
     }
 }

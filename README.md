@@ -136,7 +136,10 @@ assert_eq!(c, [2.0, 6.0, 6.0, 12.0]);
 
 The checked API computes contiguous row-major `C = A × B` in `f32` only.
 It takes an `m × k` scratch buffer and does not support strides, transpose,
-or scaling. Unsupported targets and CPUs return `None` from `Sme::detect()`.
+or scaling. To multiply the same A by different right operands, call
+`pack_a(m, k, a, scratch)` once and pass the returned operand to
+`mul_packed_into(n, &packed, b, c)`. This avoids repacking A on every call.
+Unsupported targets and CPUs return `None` from `Sme::detect()`.
 The native call lives in an optional backend crate, so this library still
 forbids `unsafe`. See the [correctness and performance results](experiments/sme/README.md).
 

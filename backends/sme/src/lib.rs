@@ -3,6 +3,7 @@
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
+    fn blas_rust_sme_pack_a(m: usize, k: usize, a: *const f32, packed: *mut f32);
     fn sme_f32_available() -> std::ffi::c_int;
     fn sme_sgemm(m: usize, n: usize, k: usize, a: *const f32, b: *const f32, c: *mut f32);
 }
@@ -68,24 +69,78 @@ impl Sme {
             c.fill(0.);
             return Ok(());
         }
+        let packed = self.pack_a(m, k, a, scratch)?;
+        self.mul_packed_into(n, &packed, b, c)
+    }
+
+    /// Packs a row-major m × k left operand into caller-provided storage.
+    /// Reuse the returned operand when multiplying by different right operands.
+    pub fn pack_a<'a>(
+        &self,
+        m: usize,
+        k: usize,
+        a: &[f32],
+        scratch: &'a mut [f32],
+    ) -> Result<PackedA<'a>, ShapeMismatch> {
+        if m.checked_mul(k) != Some(a.len()) || scratch.len() != a.len() {
+            return Err(ShapeMismatch);
+        }
+        if m != 0 && k != 0 {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            // SAFETY: The checked product is the exact length of both slices.
+            // The immutable input and writable output are disjoint by borrowing.
+            unsafe {
+                blas_rust_sme_pack_a(m, k, a.as_ptr(), scratch.as_mut_ptr())
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            unreachable!("Sme::detect cannot construct a handle on this target");
+        }
+        Ok(PackedA {
+            m,
+            k,
+            data: scratch,
+        })
+    }
+
+    /// Multiplies a previously packed left operand by a row-major k × n B.
+    /// Overwrites row-major m × n C without repacking A.
+    pub fn mul_packed_into(
+        &self,
+        n: usize,
+        packed: &PackedA<'_>,
+        b: &[f32],
+        c: &mut [f32],
+    ) -> Result<(), ShapeMismatch> {
+        let PackedA { m, k, data } = *packed;
+        if k.checked_mul(n) != Some(b.len()) || m.checked_mul(n) != Some(c.len()) {
+            return Err(ShapeMismatch);
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            c.fill(0.);
+            return Ok(());
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            for i in (0..m).step_by(32) {
-                for p in (0..k).step_by(32) {
-                    for r in i..(i + 32).min(m) {
-                        for q in p..(p + 32).min(k) {
-                            scratch[q * m + r] = a[r * k + q];
-                        }
-                    }
-                }
-            }
-            // SAFETY: This handle was created only after the OS reported SME.
-            // Checked lengths cover each row-major operand and the packed A.
-            // Rust's borrows keep the buffers live and the output disjoint.
-            unsafe { sme_sgemm(m, n, k, scratch.as_ptr(), b.as_ptr(), c.as_mut_ptr()) }
+            // SAFETY: The OS reported SME. PackedA guarantees its checked
+            // dimensions and layout. The remaining lengths and Rust borrows
+            // establish live input buffers and a disjoint, writable output.
+            unsafe { sme_sgemm(m, n, k, data.as_ptr(), b.as_ptr(), c.as_mut_ptr()) }
             Ok(())
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        unreachable!("Sme::detect cannot construct a handle on this target")
+        {
+            let _ = data;
+            unreachable!("Sme::detect cannot construct a handle on this target")
+        }
     }
+}
+
+/// An SME left operand packed into caller-provided scratch storage.
+pub struct PackedA<'a> {
+    m: usize,
+    k: usize,
+    data: &'a [f32],
 }

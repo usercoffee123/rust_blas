@@ -78,3 +78,17 @@ See the [experiment source and runner](experiments/sme/) and the [library README
 The integrated API was rebenchmarked on the same M4. It passed all ten scalar
 reference cases and ran in 4.89 ms for 1024³, versus 70.70 ms for safe Rust and
 1.20 ms for OpenBLAS. See the [opt-in instructions](README.md#opt-in-to-arm-sme-matrix-multiplication).
+
+## Four-tile SME follow-up
+
+The four-tile kernel reuses each input load across two FMOPA operations.
+Two runs put 1024³ at 1.716 ms including packing, versus 4.892 ms before
+and about 1.18 ms for OpenBLAS. The expanded 16-shape reference check and
+the hardware integration test passed. See the [updated benchmark table
+and trial notes](experiments/sme/README.md#four-tile-follow-up).
+
+The packing follow-up reduced 1024³ A packing from 424 µs to 145 µs with
+a NEON transpose. The retained SME path took 1.43–1.46 ms end to end versus
+1.18–1.19 ms for OpenBLAS. With A already packed it took 1.27 ms. Depth
+blocking at 128 and 256 reduced performance and was not retained. See the
+[split timings and comparison](experiments/sme/README.md#packing-and-depth-blocking-follow-up).

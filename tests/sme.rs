@@ -29,6 +29,20 @@ fn checked_sme_multiply() {
     );
     assert_eq!(c, [58., 64., 139., 154.]);
 
+    assert!(matches!(sme.pack_a(2, 3, &a, &mut []), Err(ShapeMismatch)));
+    let packed = sme.pack_a(2, 3, &a, &mut scratch).unwrap();
+    sme.mul_packed_into(2, &packed, &b, &mut c).unwrap();
+    assert_eq!(c, [58., 64., 139., 154.]);
+    assert_eq!(
+        sme.mul_packed_into(2, &packed, &b[..5], &mut c),
+        Err(ShapeMismatch)
+    );
+    assert_eq!(c, [58., 64., 139., 154.]);
+    let mut d = [f32::NAN; 2];
+    sme.mul_packed_into(1, &packed, &[1., 0., 1.], &mut d)
+        .unwrap();
+    assert_eq!(d, [4., 10.]);
+
     sme.mul_into(2, 2, 0, &[], &[], &mut c, &mut []).unwrap();
     assert_eq!(c, [0.; 4]);
 }
