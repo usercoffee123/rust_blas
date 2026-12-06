@@ -46,3 +46,27 @@ fn checked_sme_multiply() {
     sme.mul_into(2, 2, 0, &[], &[], &mut c, &mut []).unwrap();
     assert_eq!(c, [0.; 4]);
 }
+
+#[test]
+fn sme_panel_and_rectangular_edges() {
+    let Some(sme) = Sme::detect() else {
+        return;
+    };
+    for (m, n, k) in [(8, 65, 11), (65, 8, 11), (33, 65, 35), (63, 65, 67)] {
+        let a: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.).collect();
+        let b: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 - 3.).collect();
+        let mut scratch = vec![f32::NAN; m * k];
+        let mut output = vec![f32::NAN; m * n + 2];
+        output[0] = 101.;
+        output[m * n + 1] = 202.;
+        sme.mul_into(m, n, k, &a, &b, &mut output[1..m * n + 1], &mut scratch)
+            .unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let expected: f32 = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+                assert_eq!(output[1 + i * n + j], expected, "{m}x{n}x{k} at [{i},{j}]");
+            }
+        }
+        assert_eq!((output[0], output[m * n + 1]), (101., 202.));
+    }
+}

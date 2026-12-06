@@ -1,0 +1,84 @@
+--- a/backends/sme/kernel.c
++++ b/backends/sme/kernel.c
+@@ -3,0 +4,2 @@
++#include <stdlib.h>
++#include <string.h>
+@@ -56 +58 @@
+-void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
++static void sme_sgemm_original(size_t m, size_t n, size_t k, const float *a,
+@@ -147,0 +150,54 @@
++
++
++__arm_new("za") __arm_locally_streaming
++static void run_group(size_t m, size_t n, size_t k, const float *a,
++                      const float *b, float *c, size_t start, size_t end) {
++    const size_t lanes = 16, block = 32;
++    const svbool_t all = svptrue_b32();
++        for (size_t i = 0; i < m; i += block) {
++            for (size_t j = start; j < end; j += block) {
++            svzero_za();
++            for (size_t p = 0; p < k; ++p) {
++                const float *ap = a + i*k + p*A_PANEL_ROWS;
++                const float *bp = b + (j-start)*k + p*32;
++                svfloat32_t a0 = svld1_f32(all, ap);
++                svfloat32_t a1 = svld1_f32(all, ap + lanes);
++                svfloat32_t b0 = svld1_f32(all, bp);
++                svfloat32_t b1 = svld1_f32(all, bp + lanes);
++                svmopa_za32_f32_m(0, all, all, a0, b0);
++                svmopa_za32_f32_m(1, all, all, a0, b1);
++                svmopa_za32_f32_m(2, all, all, a1, b0);
++                svmopa_za32_f32_m(3, all, all, a1, b1);
++            }
++            for (size_t r = 0; r < lanes; ++r) {
++                float *top = c + (i+r)*n + j;
++                float *bottom = c + (i+lanes+r)*n + j;
++                svst1_hor_za32(0, r, all, top);
++                svst1_hor_za32(1, r, all, top + lanes);
++                svst1_hor_za32(2, r, all, bottom);
++                svst1_hor_za32(3, r, all, bottom + lanes);
++            }
++        }
++    }
++}
++
++void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
++               const float *b, float *c) {
++    if (m >= 1536 && n >= 1536 && k >= 1536 &&
++        m % 32 == 0 && n % 32 == 0 && svcntsw() == 16) {
++        const size_t group = k >= 3072 ? 512 : 1024;
++        float *panel = malloc(group * k * sizeof(float));
++        if (panel) {
++            for (size_t start = 0; start < n; start += group) {
++                size_t width = n - start < group ? n - start : group;
++                for (size_t j = 0; j < width; j += 32)
++                    for (size_t p = 0; p < k; ++p)
++                        memcpy(panel + j*k + p*32, b + p*n + start + j, 32*sizeof(float));
++                run_group(m, n, k, a, panel, c, start, start + width);
++            }
++            free(panel);
++            return;
++        }
++    }
++    sme_sgemm_original(m, n, k, a, b, c);
++}
+--- a/experiments/sme/bench.rs
++++ b/experiments/sme/bench.rs
+@@ -172,6 +172 @@
+-    let shapes = if std::env::args().any(|a| a == "--large-only") {
+-        large.as_slice()
+-    } else {
+-        standard.as_slice()
+-    };
+-    for &(m, n, k) in shapes {
++    for (m, n, k) in standard.into_iter().chain(large) {
+@@ -184,0 +180,10 @@
++        if m >= 2048 {
++            sme.mul_into(m, n, k, &a, &b, &mut c, &mut packed).unwrap();
++            for i in 0..16 {
++                let row = (i * 137 + 11) % m;
++                let col = (i * 213 + 17) % n;
++                let expected: f64 = (0..k).map(|q| f64::from(a[row*k+q]) * f64::from(b[q*n+col])).sum();
++                assert!((f64::from(c[row*n+col])-expected).abs() < 0.001);
++            }
++            println!("Grouped path scalar spot check passed at {m}x{n}x{k}");
++        }

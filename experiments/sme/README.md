@@ -148,3 +148,64 @@ microseconds per call from the second run.
 OpenBLAS won all seven shapes under both comparisons in both runs.
 For 1024³, SME was 39.4× faster than safe Rust with fresh buffers and
 took 24.4% longer than OpenBLAS. Both runs passed all 19 reference cases.
+
+## Panel-order packing and rectangular edge kernels
+
+A is now packed in depth-major panels of up to 32 rows, in the order the
+four-tile kernel reads it. The scratch size is unchanged. At 1024³, packing
+fell from 145.93 to 117.49 µs. The prepacked kernel did not show a clear gain
+at that size (1.27 ms before, 1.28 ms after). The total reused-buffer call
+fell from 1.46 ms to 1.42 ms.
+
+The edge kernels now share loads across whichever 1×1, 1×2, 2×1, or 2×2
+tile group fits, using predicates at the boundary and retaining the same
+depth accumulation order. In a panel-only control run, prepacked time
+was 0.40 µs for 8×128×64 and 0.88 µs for 63×65×67. With the edge kernels,
+those were 0.26 and 0.55 µs respectively.
+
+Final run on Apple M4, single-threaded median microseconds per call.
+Both SME timing columns include packing A.
+
+| M × N × K | Safe Rust, reused | SME, reused | OpenBLAS, reused | SME, fresh | OpenBLAS, fresh |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 × 16 × 16 | 0.51 | 0.12 | 0.10 | 1.02 | 0.13 |
+| 8 × 128 × 64 | 3.59 | 0.36 | 0.46 | 0.78 | 0.78 |
+| 128 × 8 × 64 | 17.01 | 1.80 | 0.75 | 4.21 | 1.78 |
+| 24 × 40 × 64 | 4.25 | 0.38 | 0.31 | 1.28 | 0.42 |
+| 40 × 24 × 64 | 5.88 | 0.48 | 0.38 | 1.35 | 1.31 |
+| 63 × 65 × 67 | 22.05 | 1.70 | 0.79 | 2.19 | 1.90 |
+| 128 × 128 × 128 | 119.98 | 5.11 | 2.65 | 9.76 | 4.37 |
+| 256 × 256 × 256 | 951.61 | 27.76 | 19.00 | 32.54 | 24.88 |
+| 384 × 640 × 256 | 3,687.56 | 78.31 | 66.58 | 86.84 | 74.88 |
+| 512 × 512 × 512 | 7,574.32 | 168.84 | 149.78 | 182.81 | 157.88 |
+| 1024 × 1024 × 1024 | 60,338.62 | 1,420.52 | 1,199.75 | 1,476.20 | 1,205.73 |
+
+The 8×128×64 reused-buffer win repeated with the specialized packer.
+The fresh-buffer result should be treated as a tie in the final run,
+not a repeatable win. Both benchmark runs with the
+specialized packer passed all 23 reference shapes. The final hardware
+integration suite also passed both tests.
+
+### Larger square matrices
+
+Run `bash experiments/sme/run.sh --large-only` for these two additional
+sizes. The harness uses the same seven-sample median, with three backends
+run single-threaded. Reused SME buffers still include packing A.
+
+| M × N × K | Safe Rust, reused | SME, reused | OpenBLAS, reused | Safe Rust, fresh | SME, fresh | OpenBLAS, fresh |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048³ | 516.360 ms | 26.297 ms | 10.571 ms | 517.129 ms | 26.837 ms | 10.724 ms |
+| 4096³ | 8,180.782 ms | 341.366 ms | 88.107 ms | 8,158.287 ms | 341.487 ms | 88.551 ms |
+
+At 2048³ and 4096³ the reused-buffer SME path took 2.49× and 3.87× as long
+as OpenBLAS. Prepacked SME still took 26.08 ms and 336.41 ms respectively,
+so packing A is not the main source of the gap at these sizes.
+
+### Experimental grouped B
+
+The [separate grouped-B prototype](grouped-b/README.md) reduced 2048³
+from 26.30 ms to 12.84 ms and 4096³ from 341.37 ms to 100.17 ms with
+reused buffers, including both packing steps and B scratch allocation.
+The corresponding OpenBLAS times in the prototype run were 10.74 ms and
+89.14 ms. These results are from a temporary benchmark build and the
+grouped path is not dispatched by the library.

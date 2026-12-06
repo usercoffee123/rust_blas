@@ -92,3 +92,17 @@ a NEON transpose. The retained SME path took 1.43–1.46 ms end to end versus
 1.18–1.19 ms for OpenBLAS. With A already packed it took 1.27 ms. Depth
 blocking at 128 and 256 reduced performance and was not retained. See the
 [split timings and comparison](experiments/sme/README.md#packing-and-depth-blocking-follow-up).
+
+## Panel-order packing and rectangular edge kernels
+
+Fixed-width A panels cut packing at 1024³ from 146 µs to 117 µs without
+increasing scratch space. The specialized edge loops cut the prepacked
+63 × 65 × 67 time from 0.88 µs in the panel-only control to 0.55 µs.
+The final run beat OpenBLAS with reused buffers at 8 × 128 × 64, but large
+end-to-end GEMM still trailed OpenBLAS. See the [shape-by-shape results](experiments/sme/README.md#panel-order-packing-and-rectangular-edge-kernels).
+
+The large-matrix diagnosis led to a grouped-B prototype. With packing
+and B scratch allocation included, it ran 4096³ in 100.17 ms versus
+341.37 ms for the previous SME backend and 89.14 ms for OpenBLAS.
+The [reproducible prototype and full results](experiments/sme/grouped-b/README.md)
+are kept separate from library dispatch.

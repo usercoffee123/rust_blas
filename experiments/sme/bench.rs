@@ -124,6 +124,10 @@ fn main() {
         (17, 19, 0),
         (1, 1, 1),
         (1, 17, 33),
+        (8, 128, 64),
+        (128, 8, 64),
+        (24, 40, 64),
+        (40, 24, 64),
         (15, 16, 17),
         (16, 15, 16),
         (17, 19, 23),
@@ -151,15 +155,26 @@ fn main() {
     }
     println!("Median µs/call      Reused buffers, SME repacks A         Fresh buffers per call              Diagnostics");
     println!("MxNxK                  Rust        SME    OpenBLAS         Rust        SME    OpenBLAS      Pack A  Prepacked SME");
-    for (m, n, k) in [
+    let standard = [
         (16, 16, 16),
+        (8, 128, 64),
+        (128, 8, 64),
+        (24, 40, 64),
+        (40, 24, 64),
         (63, 65, 67),
         (128, 128, 128),
         (256, 256, 256),
         (384, 640, 256),
         (512, 512, 512),
         (1024, 1024, 1024),
-    ] {
+    ];
+    let large = [(2048, 2048, 2048), (4096, 4096, 4096)];
+    let shapes = if std::env::args().any(|a| a == "--large-only") {
+        large.as_slice()
+    } else {
+        standard.as_slice()
+    };
+    for &(m, n, k) in shapes {
         let p = Problem { m, n, k };
         let a = input(m * k, 5);
         let b = input(k * n, 29);
