@@ -31,3 +31,10 @@ path = "benches/openblas_level1.rs"
 harness = false
 required-features = ["openblas-bench"]
 
+[[bench]]
+name = "level2"
+harness = false
+
+[[bench]]
+name = "level3"
+harness = false

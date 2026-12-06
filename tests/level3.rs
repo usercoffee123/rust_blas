@@ -1,0 +1,665 @@
+use blas_rust::level3::{gemm, hemm, her2k, herk, symm, syr2k, syrk, trmm, trsm};
+use blas_rust::{
+    Complex32, Complex64, Diagonal, MatrixError, MatrixMut, MatrixRef, Side, Transpose, Triangle,
+};
+
+const N: Transpose = Transpose::None;
+const T: Transpose = Transpose::Transpose;
+const H: Transpose = Transpose::ConjugateTranspose;
+
+fn matrix<T>(data: &[T], r: usize, c: usize) -> MatrixRef<'_, T> {
+    MatrixRef::new(data, r, c).unwrap()
+}
+
+fn output<T>(data: &mut [T], r: usize, c: usize) -> MatrixMut<'_, T> {
+    MatrixMut::new(data, r, c).unwrap()
+}
+
+fn close(a: &[f64], b: &[f64]) {
+    assert_eq!(a.len(), b.len());
+    for (&a, &b) in a.iter().zip(b) {
+        assert!((a - b).abs() <= 1e-12 * (1.0 + b.abs()), "{a} != {b}");
+    }
+}
+
+#[test]
+fn rectangular_products_accept_strides_and_transposed_inputs() {
+    let a = [1.0_f64, 2.0, 3.0, 99.0, 4.0, 5.0, 6.0, 99.0];
+    let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+    let a = MatrixRef::with_stride(&a, 2, 3, 4).unwrap();
+    assert_eq!(
+        a.mul_mat(matrix(&b, 3, 2)).unwrap(),
+        [58.0, 64.0, 139.0, 154.0]
+    );
+
+    let mut padded = [1.0, 2.0, 99.0, 3.0, 4.0, 99.0];
+    gemm(
+        2.0,
+        a,
+        N,
+        matrix(&[7.0, 9.0, 11.0, 8.0, 10.0, 12.0], 2, 3),
+        T,
+        -1.0,
+        MatrixMut::with_stride(&mut padded, 2, 2, 3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(padded, [115.0, 126.0, 99.0, 275.0, 304.0, 99.0]);
+}
+
+#[test]
+fn gemm_tiles_with_tails_match_a_direct_product() {
+    let (m, k, n) = (11, 5, 67);
+    let a: Vec<_> = (0..m * k).map(|i| (i % 17) as f64 / 11.0 - 0.5).collect();
+    let b: Vec<_> = (0..k * n).map(|i| (i % 13) as f64 / 19.0 - 0.5).collect();
+    let got = matrix(&a, m, k).mul_mat(matrix(&b, k, n)).unwrap();
+    let mut want = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            want[i * n + j] = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+        }
+    }
+    close(&got, &want);
+}
+
+#[test]
+fn gemm_handles_complex_adjoint_and_single_precision() {
+    let a = [Complex32::new(1.0, 2.0), Complex32::new(3.0, -1.0)];
+    let b = [Complex32::new(2.0, 1.0), Complex32::new(-1.0, 2.0)];
+    let mut c = [Complex32::new(f32::NAN, f32::NAN)];
+    gemm(
+        Complex32::new(1.0, 0.0),
+        matrix(&a, 2, 1),
+        H,
+        matrix(&b, 2, 1),
+        N,
+        Complex32::new(0.0, 0.0),
+        output(&mut c, 1, 1),
+    )
+    .unwrap();
+    assert_eq!(c, [Complex32::new(-1.0, 2.0)]);
+    assert_eq!(
+        matrix(&[2.0_f32, 4.0], 1, 2)
+            .mul_mat(matrix(&[3.0, 5.0], 2, 1))
+            .unwrap(),
+        [26.0]
+    );
+}
+
+#[test]
+fn shape_failures_do_not_mutate_and_zero_scales_skip_inputs() {
+    let mut c = [6.0_f64; 4];
+    let err = gemm(
+        0.0,
+        matrix(&[1.0; 4], 2, 2),
+        N,
+        matrix(&[1.0], 1, 1),
+        N,
+        0.0,
+        output(&mut c, 2, 2),
+    );
+    assert_eq!(err, Err(MatrixError::ShapeMismatch));
+    assert_eq!(c, [6.0; 4]);
+
+    gemm(
+        0.0,
+        matrix(&[f64::NAN; 4], 2, 2),
+        N,
+        matrix(&[f64::NAN; 4], 2, 2),
+        N,
+        0.5,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [3.0; 4]);
+
+    gemm(
+        f64::NAN,
+        matrix(&[], 2, 0),
+        N,
+        matrix(&[], 0, 2),
+        N,
+        0.0,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [0.0; 4]);
+}
+
+#[test]
+fn symmetric_and_hermitian_products_read_only_stored_triangles() {
+    let a = [2.0_f64, 3.0, f64::NAN, 4.0];
+    let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mut c = [f64::NAN; 6];
+    symm(
+        1.0,
+        matrix(&a, 2, 2),
+        matrix(&b, 3, 2),
+        Side::Right,
+        Triangle::Upper,
+        0.0,
+        output(&mut c, 3, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [8.0, 11.0, 18.0, 25.0, 28.0, 39.0]);
+
+    let z = Complex64::new;
+    let a = [
+        z(2.0, f64::NAN),
+        z(f64::NAN, 0.0),
+        z(1.0, 2.0),
+        z(3.0, f64::NAN),
+    ];
+    let b = [z(1.0, 0.0), z(2.0, 0.0)];
+    let mut c = [z(f64::NAN, f64::NAN); 2];
+    hemm(
+        z(1.0, 0.0),
+        matrix(&a, 2, 2),
+        matrix(&b, 2, 1),
+        Side::Left,
+        Triangle::Lower,
+        z(0.0, 0.0),
+        output(&mut c, 2, 1),
+    )
+    .unwrap();
+    assert_eq!(c, [z(4.0, -4.0), z(7.0, 2.0)]);
+}
+
+#[test]
+fn rank_updates_preserve_unselected_triangle_and_zero_the_hermitian_diagonal_imaginary_part() {
+    let a = [1.0_f64, 2.0, 3.0, 4.0];
+    let b = [2.0_f64, 0.0, 1.0, -1.0];
+    let mut c = [9.0_f64; 4];
+    syrk(
+        1.0,
+        matrix(&a, 2, 2),
+        N,
+        Triangle::Upper,
+        0.0,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [5.0, 11.0, 9.0, 25.0]);
+    syr2k(
+        1.0,
+        matrix(&a, 2, 2),
+        matrix(&b, 2, 2),
+        T,
+        Triangle::Lower,
+        0.0,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [10.0, 11.0, 5.0, -8.0]);
+
+    let z = Complex64::new;
+    let a = [z(1.0, 2.0), z(3.0, -1.0)];
+    let b = [z(2.0, 1.0), z(-1.0, 0.0)];
+    let mut c = [z(1.0, f64::NAN), z(0.0, 0.0), z(7.0, 8.0), z(2.0, f64::NAN)];
+    herk(
+        2.0,
+        matrix(&a, 2, 1),
+        N,
+        Triangle::Upper,
+        3.0,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [z(13.0, 0.0), z(2.0, 14.0), z(7.0, 8.0), z(26.0, 0.0)]);
+    her2k(
+        z(1.0, 1.0),
+        matrix(&a, 2, 1),
+        matrix(&b, 2, 1),
+        N,
+        Triangle::Upper,
+        0.0,
+        output(&mut c, 2, 2),
+    )
+    .unwrap();
+    assert_eq!(c, [z(2.0, 0.0), z(11.0, -3.0), z(7.0, 8.0), z(-8.0, 0.0)]);
+}
+
+#[test]
+fn triangular_products_and_solves_handle_both_sides_and_transpose() {
+    let a = [2.0_f64, 3.0, f64::NAN, 4.0];
+    let initial = [1.0, 2.0, 3.0, 4.0];
+    for (side, op, want) in [
+        (Side::Left, N, [11.0, 16.0, 12.0, 16.0]),
+        (Side::Left, T, [2.0, 4.0, 15.0, 22.0]),
+        (Side::Right, N, [2.0, 11.0, 6.0, 25.0]),
+        (Side::Right, T, [8.0, 8.0, 18.0, 16.0]),
+    ] {
+        let mut b = initial;
+        trmm(
+            1.0,
+            matrix(&a, 2, 2),
+            op,
+            side,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            output(&mut b, 2, 2),
+        )
+        .unwrap();
+        close(&b, &want);
+        trsm(
+            1.0,
+            matrix(&a, 2, 2),
+            op,
+            side,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            output(&mut b, 2, 2),
+        )
+        .unwrap();
+        close(&b, &initial);
+    }
+}
+
+#[test]
+fn triangular_unit_diagonal_is_ignored_and_singular_solve_is_atomic() {
+    let a = [f64::NAN, f64::NAN, 3.0, f64::NAN];
+    let mut b = [2.0, 5.0];
+    trmm(
+        2.0,
+        matrix(&a, 2, 2),
+        N,
+        Side::Left,
+        Triangle::Lower,
+        Diagonal::Unit,
+        output(&mut b, 2, 1),
+    )
+    .unwrap();
+    assert_eq!(b, [4.0, 22.0]);
+    trsm(
+        0.5,
+        matrix(&a, 2, 2),
+        N,
+        Side::Left,
+        Triangle::Lower,
+        Diagonal::Unit,
+        output(&mut b, 2, 1),
+    )
+    .unwrap();
+    assert_eq!(b, [2.0, 5.0]);
+
+    let a = [1.0, 0.0, 3.0, 0.0];
+    let err = trsm(
+        1.0,
+        matrix(&a, 2, 2),
+        N,
+        Side::Left,
+        Triangle::Lower,
+        Diagonal::NonUnit,
+        output(&mut b, 2, 1),
+    );
+    assert_eq!(err, Err(MatrixError::Singular { index: 1 }));
+    assert_eq!(b, [2.0, 5.0]);
+    trsm(
+        0.0,
+        matrix(&a, 2, 2),
+        N,
+        Side::Left,
+        Triangle::Lower,
+        Diagonal::NonUnit,
+        output(&mut b, 2, 1),
+    )
+    .unwrap();
+    assert_eq!(b, [0.0, 0.0]);
+}
+
+#[test]
+fn no_op_rank_update_and_empty_output_do_not_touch_data() {
+    let z = Complex64::new;
+    let mut c = [z(-0.0, 9.0)];
+    herk(
+        0.0,
+        matrix(&[z(f64::NAN, f64::NAN)], 1, 1),
+        N,
+        Triangle::Upper,
+        1.0,
+        output(&mut c, 1, 1),
+    )
+    .unwrap();
+    assert_eq!(c[0].re.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(c[0].im, 9.0);
+    symm(
+        0.0,
+        matrix(&[], 0, 0),
+        matrix(&[], usize::MAX, 0),
+        Side::Right,
+        Triangle::Upper,
+        0.0,
+        output(&mut [], usize::MAX, 0),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "reference-blas")]
+#[path = "../benches/support/level3_ffi.rs"]
+mod cblas;
+
+#[cfg(feature = "reference-blas")]
+#[test]
+fn structured_products_and_rank_updates_match_reference_cblas() {
+    use cblas::*;
+    let a = [1.0, -2.0, 3.0, 1.5, 2.0, 4.0];
+    let b = [0.5, 4.0, 1.0, -0.5, 1.0, 2.0];
+    let (alpha, beta) = (1.5, -0.5);
+
+    let mut rust = [0.5; 6];
+    let mut reference = rust;
+    symm(
+        alpha,
+        matrix(&a[..4], 2, 2),
+        matrix(&b, 2, 3),
+        Side::Left,
+        Triangle::Lower,
+        beta,
+        output(&mut rust, 2, 3),
+    )
+    .unwrap();
+    unsafe {
+        cblas_dsymm(
+            ROW_MAJOR,
+            LEFT,
+            LOWER,
+            2,
+            3,
+            alpha,
+            a.as_ptr(),
+            2,
+            b.as_ptr(),
+            3,
+            beta,
+            reference.as_mut_ptr(),
+            3,
+        );
+    }
+    close(&rust, &reference);
+
+    let mut rust = [0.5; 4];
+    let mut reference = rust;
+    syrk(
+        alpha,
+        matrix(&a, 3, 2),
+        T,
+        Triangle::Upper,
+        beta,
+        output(&mut rust, 2, 2),
+    )
+    .unwrap();
+    unsafe {
+        cblas_dsyrk(
+            ROW_MAJOR,
+            UPPER,
+            TRANS,
+            2,
+            3,
+            alpha,
+            a.as_ptr(),
+            2,
+            beta,
+            reference.as_mut_ptr(),
+            2,
+        );
+    }
+    close(&rust, &reference);
+
+    syr2k(
+        alpha,
+        matrix(&a, 2, 3),
+        matrix(&b, 2, 3),
+        N,
+        Triangle::Lower,
+        beta,
+        output(&mut rust, 2, 2),
+    )
+    .unwrap();
+    unsafe {
+        cblas_dsyr2k(
+            ROW_MAJOR,
+            LOWER,
+            NO_TRANS,
+            2,
+            3,
+            alpha,
+            a.as_ptr(),
+            3,
+            b.as_ptr(),
+            3,
+            beta,
+            reference.as_mut_ptr(),
+            2,
+        );
+    }
+    close(&rust, &reference);
+
+    let za: Vec<_> = a
+        .iter()
+        .zip(&b)
+        .map(|(&x, &y)| Complex64::new(x, y))
+        .collect();
+    let zb: Vec<_> = b
+        .iter()
+        .zip(&a)
+        .map(|(&x, &y)| Complex64::new(x, y))
+        .collect();
+    let az = Complex64::new(alpha, 0.8);
+    let bz = Complex64::new(beta, -0.4);
+
+    let close_complex = |l: &[Complex64], r: &[Complex64]| {
+        for (a, b) in l.iter().zip(r) {
+            close(&[a.re, a.im], &[b.re, b.im]);
+        }
+    };
+
+    let mut rust = [Complex64::new(0.5, -0.5); 6];
+    let mut reference = rust;
+    hemm(
+        az,
+        matrix(&za[..4], 2, 2),
+        matrix(&zb, 3, 2),
+        Side::Right,
+        Triangle::Upper,
+        bz,
+        output(&mut rust, 3, 2),
+    )
+    .unwrap();
+    unsafe {
+        cblas_zhemm(
+            ROW_MAJOR,
+            RIGHT,
+            UPPER,
+            3,
+            2,
+            &az,
+            za.as_ptr(),
+            2,
+            zb.as_ptr(),
+            2,
+            &bz,
+            reference.as_mut_ptr(),
+            2,
+        );
+    }
+    close_complex(&rust, &reference);
+
+    let mut rust = [Complex64::new(0.5, -0.5); 4];
+    let mut reference = rust;
+    herk(
+        alpha,
+        matrix(&za, 3, 2),
+        H,
+        Triangle::Upper,
+        beta,
+        output(&mut rust, 2, 2),
+    )
+    .unwrap();
+    unsafe {
+        cblas_zherk(
+            ROW_MAJOR,
+            UPPER,
+            CONJ_TRANS,
+            2,
+            3,
+            alpha,
+            za.as_ptr(),
+            2,
+            beta,
+            reference.as_mut_ptr(),
+            2,
+        );
+    }
+    close_complex(&rust, &reference);
+
+    her2k(
+        az,
+        matrix(&za, 3, 2),
+        matrix(&zb, 3, 2),
+        H,
+        Triangle::Lower,
+        beta,
+        output(&mut rust, 2, 2),
+    )
+    .unwrap();
+    unsafe {
+        cblas_zher2k(
+            ROW_MAJOR,
+            LOWER,
+            CONJ_TRANS,
+            2,
+            3,
+            &az,
+            za.as_ptr(),
+            2,
+            zb.as_ptr(),
+            2,
+            beta,
+            reference.as_mut_ptr(),
+            2,
+        );
+    }
+    close_complex(&rust, &reference);
+}
+
+#[test]
+fn gemm_conjugated_rhs_packing_handles_row_and_inner_tails() {
+    // Both dimensions exceed a scratch tile and have a nonzero remainder.
+    let (m, k, n) = (17, 131, 3);
+    let make = |i| Complex64::new((i % 7) as f64 - 3.0, (i % 13) as f64 - 6.0);
+    let a = (0..m * k).map(make).collect::<Vec<_>>();
+    let b = (0..n * k).map(|i| make(i + 3)).collect::<Vec<_>>();
+    let z = Complex64::new;
+    let mut c = vec![z(f64::NAN, f64::NAN); m * n];
+    gemm(
+        z(1.0, 0.0),
+        matrix(&a, m, k),
+        N,
+        matrix(&b, n, k),
+        H,
+        z(0.0, 0.0),
+        output(&mut c, m, n),
+    )
+    .unwrap();
+    for i in 0..m {
+        for j in 0..n {
+            let mut r = 0.0;
+            let mut im = 0.0;
+            for p in 0..k {
+                let x = a[i * k + p];
+                let y = b[j * k + p];
+                r += x.re * y.re + x.im * y.im;
+                im += x.im * y.re - x.re * y.im;
+            }
+            assert_eq!(c[i * n + j], z(r, im));
+        }
+    }
+}
+
+#[test]
+fn both_transposed_gemm_handles_rectangular_tiles_and_conjugation() {
+    let (m, n, k) = (67, 11, 13);
+    let a: Vec<_> = (0..k * m)
+        .map(|i| Complex64::new((i % 7) as f64 - 3.0, (i % 5) as f64))
+        .collect();
+    let b: Vec<_> = (0..n * k)
+        .map(|i| Complex64::new((i % 9) as f64, (i % 11) as f64 - 5.0))
+        .collect();
+    let pad = Complex64::new(7.0, -2.0);
+    for ta in [T, H] {
+        for tb in [T, H] {
+            let mut c = vec![pad; m * (n + 1)];
+            gemm(
+                Complex64::new(2.0, -1.0),
+                matrix(&a, k, m),
+                ta,
+                matrix(&b, n, k),
+                tb,
+                Complex64::new(-1.0, 0.0),
+                MatrixMut::with_stride(&mut c, m, n, n + 1).unwrap(),
+            )
+            .unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    let sum = (0..k).fold(Complex64::new(0.0, 0.0), |sum, p| {
+                        let av = a[p * m + i];
+                        let bv = b[j * k + p];
+                        sum + (if ta == H { av.conj() } else { av })
+                            * (if tb == H { bv.conj() } else { bv })
+                    });
+                    assert_eq!(c[i * (n + 1) + j], Complex64::new(2.0, -1.0) * sum - pad);
+                }
+                assert_eq!(c[i * (n + 1) + n], pad);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
+    macro_rules! check {
+        ($ty:ty) => {{
+            let (m, n, k, ldc) = (67, 69, 133, 72);
+            for (ta, tb) in [(N, N), (N, T), (T, N), (T, T), (H, H)] {
+                let (ar, ac) = if ta == N { (m, k) } else { (k, m) };
+                let (br, bc) = if tb == N { (k, n) } else { (n, k) };
+                let (lda, ldb) = (ac + 2, bc + 1);
+                let a: Vec<$ty> = (0..ar * lda).map(|i| (i % 11) as $ty - 5.0).collect();
+                let b: Vec<$ty> = (0..br * ldb).map(|i| (i % 13) as $ty - 6.0).collect();
+                let a = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
+                let b = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
+                for beta in [0.0, -0.5] {
+                    let initial = if beta == 0.0 { <$ty>::NAN } else { 3.0 };
+                    let mut c = vec![123.0; m * ldc];
+                    for row in c.chunks_exact_mut(ldc) {
+                        row[..n].fill(initial);
+                    }
+                    gemm(
+                        1.25,
+                        a,
+                        ta,
+                        b,
+                        tb,
+                        beta,
+                        MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                    )
+                    .unwrap();
+                    for i in 0..m {
+                        for j in 0..n {
+                            let sum = (0..k).fold(0.0, |sum, p| {
+                                let x = if ta == N { a[(i, p)] } else { a[(p, i)] };
+                                let y = if tb == N { b[(p, j)] } else { b[(j, p)] };
+                                sum + x * y
+                            });
+                            let expected =
+                                1.25 * sum + if beta == 0.0 { 0.0 } else { beta * initial };
+                            assert_eq!(c[i * ldc + j], expected);
+                        }
+                        assert_eq!(&c[i * ldc + n..(i + 1) * ldc], &[123.0; 3]);
+                    }
+                }
+            }
+        }};
+    }
+    check!(f32);
+    check!(f64);
+}

@@ -1,8 +1,7 @@
 # Rust BLAS
 
-A safe Rust BLAS implementation, beginning with Level 1 vector operations.
-The goal is to combine an ergonomic, bounds-checked API with performance
-competitive with optimized vendor BLAS libraries.
+A safe Rust implementation of BLAS vector, matrix–vector, and matrix–matrix
+operations. The default build does not link a native BLAS library.
 
 ## Quick start
 
@@ -56,6 +55,37 @@ differ. Reductions return zero on empty vectors, except `max_abs_index`, which
 returns `None`. Norms use scaled accumulation to avoid intermediate overflow
 and underflow. SIMD reductions can round differently from strided scalar paths.
 
+## Matrix operations
+
+Use `MatrixRef` and `MatrixMut` to borrow row-major slices. For padded rows,
+use `with_stride` to specify the distance in elements between row starts.
+The views validate dimensions, stride, and storage before a kernel runs.
+
+```rust
+use blas_rust::prelude::*;
+
+let a = MatrixRef::new(&[1.0_f64, 2.0, 3.0, 4.0], 2, 2)?;
+let b = MatrixRef::new(&[2.0, 0.0, 0.0, 3.0], 2, 2)?;
+
+assert_eq!(a.mul_vec(&[2.0, 1.0])?, [4.0, 10.0]);
+assert_eq!(a.mul_mat(b)?, [2.0, 6.0, 6.0, 12.0]);
+
+let mut output = [0.0; 4];
+a.mul_mat_into(b, MatrixMut::new(&mut output, 2, 2)?)?;
+assert_eq!(output, [2.0, 6.0, 6.0, 12.0]);
+# Ok::<(), blas_rust::MatrixError>(())
+```
+
+The `level2` and `level3` modules provide explicit BLAS operations for
+scaled products, transpose and conjugate-transpose, structured matrices,
+rank updates, and triangular multiply and solve. Both support `f32`,
+`f64`, `Complex32`, and `Complex64`. Routine docs describe the row-major
+banded and packed formats and which triangle is read or written. Level-2
+vector operands are slices except for `gemv_strided`, which accepts checked
+positive and negative strides.
+
+## Tests and benchmarks
+
 Run the test suite with `cargo test`. The basic Rust/scalar throughput
 benchmark is `cargo bench --bench level1`. For the complete comparison against
 optimized OpenBLAS, build the vendored library and run:
@@ -67,11 +97,11 @@ DYLD_LIBRARY_PATH="$PWD/vendor/openblas" \
   cargo bench --bench openblas_level1 --features openblas-bench
 ```
 
-The benchmark compares every standard Level-1 routine in `s`, `d`, `c`, and
-`z`, plus mixed-precision dots, at 256, 16,384, 1,048,576, 2,097,152,
-4,194,304, 8,388,608, and 16,777,216 elements. It prints the OpenBLAS runtime configuration, pins OpenBLAS
-to one thread, and
-reports median timings and Rust/OpenBLAS ratios after warm-up. These are
+The benchmark compares the standard Level-1 routines in single and double
+precision, real and complex, plus mixed-precision dots. It uses seven vector
+sizes from 256 to 16,777,216 elements, prints the OpenBLAS runtime configuration,
+pins OpenBLAS to one thread, and reports median timings and Rust/OpenBLAS
+ratios after warm-up. These are
 machine- and build-specific microbenchmark results, not performance guarantees.
 
 The OpenBLAS comparison also runs sustained single-precision `iamax` and
@@ -79,14 +109,31 @@ The OpenBLAS comparison also runs sustained single-precision `iamax` and
 with three five-second samples per implementation. It reports every sample's
 call count and time per element, plus the median for each implementation.
 
+Matrix benchmarks run without any native library:
+
+```sh
+cargo bench --bench level2
+cargo bench --bench level3
+```
+
+To compare against the same single-threaded OpenBLAS build, use
+`--features openblas-bench` and the library search paths above. On Linux, use
+`LD_LIBRARY_PATH` in place of `DYLD_LIBRARY_PATH`. Alternatively use
+`--features reference-blas` to compare against Reference-LAPACK. Run the
+benchmark targets separately to avoid competing for CPU time.
+
+Level 2 covers representative dense, banded, structured, and triangular
+matrix–vector operations and a rank update. Level 3 covers all nine matrix
+operation families, including rectangular GEMM. Results are medians of three
+samples. The timings are local measurements, not performance guarantees.
+
 ## Reference correctness and performance checks
 
 The optional `reference-blas` feature builds the vendored Reference-LAPACK
 Fortran BLAS and CBLAS wrappers. GNU Fortran (or another compatible compiler
 selected with `FC`), `clang` (overridable with `CC`), and `ar` are required.
-It enables comparisons of all implemented standard Level-1 routines,
-including rotations, complex routines, mixed-precision dots, and negative
-increments:
+It enables comparisons of the standard Level-1 routines, plus selected
+Level-2 and Level-3 operations with padded rows and transpose options:
 
 ```sh
 cargo test --release --features reference-blas

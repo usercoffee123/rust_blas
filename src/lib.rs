@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Safe BLAS Level-1 operations.
+//! Safe, pure Rust BLAS vector and matrix operations.
 //!
 //! Import the [`prelude`] to call methods like `norm`, `dot`, and `add_scaled`
 //! on slices and strided views. Contiguous kernels use portable SIMD where available.
@@ -16,6 +16,10 @@
 //! # Ok::<(), blas_rust::LengthMismatch>(())
 //! ```
 
+mod gemm;
+pub mod level2;
+pub mod level3;
+pub mod matrix;
 mod real;
 mod simd;
 mod strided;
@@ -25,6 +29,9 @@ use std::fmt;
 
 use complex::{c, z};
 pub use complex::{Complex32, Complex64};
+pub use matrix::{
+    Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle,
+};
 use real::{d, s};
 pub use strided::{StrideError, Strided, StridedMut, StridedMutIter};
 
@@ -65,7 +72,7 @@ pub use vector::{ComplexVector, ComplexVectorMut, PreciseDot, Vector, VectorMut}
 /// Import the vector methods and types used in typical applications.
 pub mod prelude {
     pub use crate::{
-        Complex32, Complex64, ComplexVector, ComplexVectorMut, PreciseDot, Strided, StridedMut,
-        Vector, VectorMut,
+        Complex32, Complex64, ComplexVector, ComplexVectorMut, Diagonal, MatrixMut, MatrixRef,
+        PreciseDot, Side, Strided, StridedMut, Transpose, Triangle, Vector, VectorMut,
     };
 }

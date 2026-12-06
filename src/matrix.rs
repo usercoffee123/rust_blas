@@ -1,0 +1,453 @@
+//! Checked row-major matrix views and shared matrix-operation options.
+
+use crate::{Complex32, Complex64};
+use std::{
+    fmt,
+    ops::{Add, Div, Index, IndexMut, Mul, Neg, Sub},
+};
+
+/// Why a matrix view or operation could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixError {
+    /// The operand dimensions are incompatible.
+    ShapeMismatch,
+    /// A vector or packed storage has the wrong length.
+    LengthMismatch,
+    /// The required matrix storage length cannot be represented.
+    SizeOverflow,
+    /// A row stride or backing slice cannot describe the given matrix.
+    InvalidLayout,
+    /// The triangular matrix has a zero on its non-unit diagonal.
+    Singular {
+        /// The zero-based diagonal position.
+        index: usize,
+    },
+}
+
+impl fmt::Display for MatrixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShapeMismatch => f.write_str("matrix shapes are incompatible"),
+            Self::LengthMismatch => {
+                f.write_str("vector or packed storage has an incompatible length")
+            }
+            Self::SizeOverflow => f.write_str("matrix storage length overflows usize"),
+            Self::InvalidLayout => {
+                f.write_str("matrix dimensions and row stride do not fit the backing slice")
+            }
+            Self::Singular { index } => {
+                write!(f, "triangular matrix has a zero diagonal at index {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MatrixError {}
+
+/// How to read a matrix operand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transpose {
+    /// Read the original matrix.
+    #[default]
+    None,
+    /// Swap rows and columns.
+    Transpose,
+    /// Swap rows and columns and conjugate each element.
+    ConjugateTranspose,
+}
+
+/// Which triangle contains the stored values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Triangle {
+    /// Stored values lie on and above the diagonal.
+    Upper,
+    /// Stored values lie on and below the diagonal.
+    Lower,
+}
+
+/// Whether triangular operations read the diagonal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Diagonal {
+    /// Treat the diagonal as all ones without reading it.
+    Unit,
+    /// Read the stored diagonal.
+    NonUnit,
+}
+
+/// Where a structured matrix enters a matrix-matrix operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The structured matrix is on the left.
+    Left,
+    /// The structured matrix is on the right.
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    rows: usize,
+    cols: usize,
+    stride: usize,
+}
+
+impl Layout {
+    fn new(len: usize, rows: usize, cols: usize, stride: usize) -> Result<Self, MatrixError> {
+        if cols != 0 && rows != 0 {
+            if stride < cols {
+                return Err(MatrixError::InvalidLayout);
+            }
+            let required = (rows - 1)
+                .checked_mul(stride)
+                .and_then(|last| last.checked_add(cols))
+                .ok_or(MatrixError::SizeOverflow)?;
+            if required > len {
+                return Err(MatrixError::InvalidLayout);
+            }
+        }
+        Ok(Self { rows, cols, stride })
+    }
+
+    #[inline]
+    fn row(self, index: usize) -> std::ops::Range<usize> {
+        assert!(index < self.rows, "matrix row index out of bounds");
+        // A zero-width matrix does not address backing storage, even with padding.
+        let start = if self.cols == 0 {
+            0
+        } else {
+            index * self.stride
+        };
+        start..start + self.cols
+    }
+}
+
+/// A borrowed row-major matrix. Rows may have padding.
+#[derive(Debug)]
+pub struct MatrixRef<'a, T> {
+    data: &'a [T],
+    layout: Layout,
+}
+
+impl<T> Copy for MatrixRef<'_, T> {}
+impl<T> Clone for MatrixRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// A mutably borrowed row-major matrix. Matrix operations do not modify row padding.
+#[derive(Debug)]
+pub struct MatrixMut<'a, T> {
+    data: &'a mut [T],
+    layout: Layout,
+}
+
+macro_rules! view {
+    ($view:ident, $slice:ty) => {
+        impl<'a, T> $view<'a, T> {
+            /// Views the first `rows * cols` elements as contiguous row-major storage.
+            pub fn new(data: $slice, rows: usize, cols: usize) -> Result<Self, MatrixError> {
+                Self::with_stride(data, rows, cols, cols)
+            }
+
+            /// Views a row-major matrix with the given distance, in elements, between row starts.
+            /// The last row does not need trailing padding.
+            pub fn with_stride(
+                data: $slice,
+                rows: usize,
+                cols: usize,
+                row_stride: usize,
+            ) -> Result<Self, MatrixError> {
+                let layout = Layout::new(data.len(), rows, cols, row_stride)?;
+                Ok(Self { data, layout })
+            }
+
+            /// Number of rows.
+            #[inline]
+            pub fn rows(&self) -> usize {
+                self.layout.rows
+            }
+
+            /// Number of columns.
+            #[inline]
+            pub fn cols(&self) -> usize {
+                self.layout.cols
+            }
+
+            /// Distance in elements between the starts of successive rows.
+            #[inline]
+            pub fn row_stride(&self) -> usize {
+                self.layout.stride
+            }
+
+            /// Returns a logical row without padding. Panics if `index` is out of bounds.
+            #[inline]
+            pub fn row(&self, index: usize) -> &[T] {
+                &self.data[self.layout.row(index)]
+            }
+        }
+
+        impl<T> Index<(usize, usize)> for $view<'_, T> {
+            type Output = T;
+            #[inline]
+            fn index(&self, (row, col): (usize, usize)) -> &T {
+                &self.row(row)[col]
+            }
+        }
+    };
+}
+
+view!(MatrixRef, &'a [T]);
+view!(MatrixMut, &'a mut [T]);
+
+impl<T> MatrixMut<'_, T> {
+    /// Borrows the matrix for read-only use.
+    #[inline]
+    pub fn as_ref(&self) -> MatrixRef<'_, T> {
+        MatrixRef {
+            data: self.data,
+            layout: self.layout,
+        }
+    }
+
+    /// Returns a mutable logical row without padding. Panics if `index` is out of bounds.
+    #[inline]
+    pub fn row_mut(&mut self, index: usize) -> &mut [T] {
+        &mut self.data[self.layout.row(index)]
+    }
+}
+
+impl<T> IndexMut<(usize, usize)> for MatrixMut<'_, T> {
+    #[inline]
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut T {
+        &mut self.row_mut(row)[col]
+    }
+}
+
+mod private {
+    use crate::{gemm, simd, Complex32, Complex64, MatrixMut, MatrixRef, Transpose};
+
+    pub trait Scalar: Sized {
+        fn matrix_dot(x: &[Self], y: &[Self]) -> Self;
+        fn packed_gemm(
+            _alpha: Self,
+            _a: MatrixRef<'_, Self>,
+            _ta: Transpose,
+            _b: MatrixRef<'_, Self>,
+            _tb: Transpose,
+            _beta: Self,
+            _c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            false
+        }
+    }
+
+    impl Scalar for f32 {
+        #[inline]
+        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+            simd::dot_f32(x, y)
+        }
+        fn packed_gemm(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            ta: Transpose,
+            b: MatrixRef<'_, Self>,
+            tb: Transpose,
+            beta: Self,
+            c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            gemm::gemm_f32(alpha, a, ta, b, tb, beta, c)
+        }
+    }
+
+    impl Scalar for f64 {
+        #[inline]
+        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+            simd::dot_f64(x, y)
+        }
+        fn packed_gemm(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            ta: Transpose,
+            b: MatrixRef<'_, Self>,
+            tb: Transpose,
+            beta: Self,
+            c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            gemm::gemm_f64(alpha, a, ta, b, tb, beta, c)
+        }
+    }
+
+    impl Scalar for Complex32 {
+        #[inline]
+        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+            simd::complex_dot_f32(x, y, false)
+        }
+    }
+
+    impl Scalar for Complex64 {
+        #[inline]
+        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+            simd::complex_dot_f64(x, y, false)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn matrix_dot<T: MatrixScalar>(x: &[T], y: &[T]) -> T {
+    debug_assert_eq!(x.len(), y.len());
+    T::matrix_dot(x, y)
+}
+
+pub(crate) fn try_packed_gemm<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    ta: Transpose,
+    b: MatrixRef<'_, T>,
+    tb: Transpose,
+    beta: T,
+    c: &mut MatrixMut<'_, T>,
+) -> bool {
+    T::packed_gemm(alpha, a, ta, b, tb, beta, c)
+}
+
+/// Scalar types supported by matrix operations.
+/// Implemented for `f32`, `f64`, [`Complex32`] and [`Complex64`].
+pub trait MatrixScalar:
+    private::Scalar
+    + Copy
+    + PartialEq
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    /// Real component type.
+    type Real: MatrixScalar<Real = Self::Real>;
+
+    /// Additive identity.
+    fn zero() -> Self;
+    /// Multiplicative identity.
+    fn one() -> Self;
+    /// Complex conjugate (identity for real values).
+    fn conj(self) -> Self;
+    /// Real component.
+    fn real(self) -> Self::Real;
+    /// Forms a scalar with a zero imaginary component.
+    fn from_real(value: Self::Real) -> Self;
+}
+
+macro_rules! real_scalar {
+    ($ty:ty) => {
+        impl MatrixScalar for $ty {
+            type Real = Self;
+            #[inline]
+            fn zero() -> Self {
+                0.0
+            }
+            #[inline]
+            fn one() -> Self {
+                1.0
+            }
+            #[inline]
+            fn conj(self) -> Self {
+                self
+            }
+            #[inline]
+            fn real(self) -> Self {
+                self
+            }
+            #[inline]
+            fn from_real(value: Self) -> Self {
+                value
+            }
+        }
+    };
+}
+real_scalar!(f32);
+real_scalar!(f64);
+
+macro_rules! complex_scalar {
+    ($ty:ident, $real:ty) => {
+        impl MatrixScalar for $ty {
+            type Real = $real;
+            #[inline]
+            fn zero() -> Self {
+                Self::new(0.0, 0.0)
+            }
+            #[inline]
+            fn one() -> Self {
+                Self::new(1.0, 0.0)
+            }
+            #[inline]
+            fn conj(self) -> Self {
+                $ty::conj(self)
+            }
+            #[inline]
+            fn real(self) -> $real {
+                self.re
+            }
+            #[inline]
+            fn from_real(value: $real) -> Self {
+                Self::new(value, 0.0)
+            }
+        }
+
+        impl Add for $ty {
+            type Output = Self;
+            #[inline]
+            fn add(self, rhs: Self) -> Self {
+                Self::new(self.re + rhs.re, self.im + rhs.im)
+            }
+        }
+        impl Sub for $ty {
+            type Output = Self;
+            #[inline]
+            fn sub(self, rhs: Self) -> Self {
+                Self::new(self.re - rhs.re, self.im - rhs.im)
+            }
+        }
+        impl Mul for $ty {
+            type Output = Self;
+            #[inline]
+            fn mul(self, rhs: Self) -> Self {
+                Self::new(
+                    self.re * rhs.re - self.im * rhs.im,
+                    self.re * rhs.im + self.im * rhs.re,
+                )
+            }
+        }
+        impl Neg for $ty {
+            type Output = Self;
+            #[inline]
+            fn neg(self) -> Self {
+                Self::new(-self.re, -self.im)
+            }
+        }
+        impl Div for $ty {
+            type Output = Self;
+            #[inline]
+            fn div(self, rhs: Self) -> Self {
+                // Normalize before squaring. Scale the numerator early when
+                // that is safe, so tiny components are not rounded away.
+                let scale = rhs.re.abs().max(rhs.im.abs());
+                let c = rhs.re / scale;
+                let d = rhs.im / scale;
+                let denom = c * c + d * d;
+                let (c, d) = (c / denom, d / denom);
+                if scale >= 1.0 || self.re.abs().max(self.im.abs()) <= <$real>::MAX * scale / 4.0 {
+                    let a = self.re / scale;
+                    let b = self.im / scale;
+                    Self::new(a * c + b * d, b * c - a * d)
+                } else {
+                    Self::new(
+                        (self.re * c + self.im * d) / scale,
+                        (self.im * c - self.re * d) / scale,
+                    )
+                }
+            }
+        }
+    };
+}
+complex_scalar!(Complex32, f32);
+complex_scalar!(Complex64, f64);

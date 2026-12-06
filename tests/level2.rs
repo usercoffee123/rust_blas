@@ -1,0 +1,461 @@
+use blas_rust::level2::*;
+use blas_rust::{Complex64, Diagonal, MatrixError, MatrixMut, MatrixRef, Transpose, Triangle};
+
+const N: Transpose = Transpose::None;
+const T: Transpose = Transpose::Transpose;
+const H: Transpose = Transpose::ConjugateTranspose;
+const U: Triangle = Triangle::Upper;
+const L: Triangle = Triangle::Lower;
+const D: Diagonal = Diagonal::NonUnit;
+
+fn c(re: f64, im: f64) -> Complex64 {
+    Complex64::new(re, im)
+}
+
+fn close(xs: &[f64], ys: &[f64]) {
+    assert_eq!(xs.len(), ys.len());
+    for (x, y) in xs.iter().zip(ys) {
+        assert!(
+            (x - y).abs() <= 1e-13 * (1.0 + x.abs().max(y.abs())),
+            "{x} != {y}"
+        );
+    }
+}
+
+#[test]
+fn rectangular_gemv_supports_transpose_scale_and_padded_rows() {
+    let a = MatrixRef::with_stride(&[1.0_f64, 2.0, 3.0, f64::NAN, 4.0, 5.0, 6.0], 2, 3, 4).unwrap();
+    assert_eq!(a.mul_vec(&[1.0, -1.0, 2.0]).unwrap(), [5.0, 11.0]);
+    let mut y = [f64::NAN; 2];
+    a.mul_vec_into(&[1.0, -1.0, 2.0], &mut y).unwrap();
+    assert_eq!(y, [5.0, 11.0]);
+    let mut y = [2.0, 4.0, 6.0];
+    gemv(T, 2.0, a, &[3.0, -2.0], 0.5, &mut y).unwrap();
+    assert_eq!(y, [-9.0, -6.0, -3.0]);
+    assert!(matches!(
+        gemv(N, 1.0, a, &[0.0], 0.0, &mut y),
+        Err(MatrixError::LengthMismatch)
+    ));
+    assert_eq!(y, [-9.0, -6.0, -3.0]);
+}
+
+#[test]
+fn gemv_complex_conjugates_only_for_adjoint() {
+    let data = [c(1., 2.), c(3., -1.)];
+    let a = MatrixRef::new(&data, 1, 2).unwrap();
+    let mut y = [c(f64::NAN, f64::NAN); 2];
+    gemv(H, c(1., 0.), a, &[c(2., 1.)], c(0., 0.), &mut y).unwrap();
+    assert_eq!(y, [c(4., -3.), c(5., 5.)]);
+    gemv(T, c(1., 0.), a, &[c(2., 1.)], c(0., 0.), &mut y).unwrap();
+    assert_eq!(y, [c(0., 5.), c(7., 1.)]);
+}
+
+#[test]
+fn zero_coefficients_skip_unneeded_values() {
+    let a = MatrixRef::new(&[f64::NAN], 1, 1).unwrap();
+    let mut y = [f64::NAN];
+    gemv(N, 0.0, a, &[f64::NAN], 0.0, &mut y).unwrap();
+    assert_eq!(y, [0.0]);
+    let a = MatrixRef::new(&[] as &[f64], 1, 0).unwrap();
+    y[0] = 4.0;
+    gemv(N, 3.0, a, &[], 2.0, &mut y).unwrap();
+    assert_eq!(y, [4.0]); // BLAS quick return.
+    a.mul_vec_into(&[], &mut y).unwrap();
+    assert_eq!(y, [0.0]); // Plain matrix-vector product.
+}
+
+#[test]
+fn gbmv_matches_dense_in_both_orientations() {
+    let q = f64::NAN;
+    let band = [q, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.];
+    let a = [1., 2., 3., 0., 0., 4., 5., 6., 7., 0., 0., 8., 9., 10., 11.];
+    let band = MatrixRef::new(&band, 3, 4).unwrap();
+    let full = MatrixRef::new(&a, 3, 5).unwrap();
+    for trans in [N, T] {
+        let x = [1., -2., 4., 3., -1.];
+        let mut actual = [2.; 5];
+        let mut expected = actual;
+        let (x, size) = if trans == N {
+            (&x[..], 3)
+        } else {
+            (&x[..3], 5)
+        };
+        gbmv(trans, 0.5, band, 5, 1, 2, x, 0.25, &mut actual[..size]).unwrap();
+        gemv(trans, 0.5, full, x, 0.25, &mut expected[..size]).unwrap();
+        close(&actual, &expected);
+    }
+}
+
+#[test]
+fn symmetric_and_hermitian_formats_match_expected_products() {
+    let nan = f64::NAN;
+    let x = [1.0, -2.0, 3.0];
+    let upper = [2., 1., 0., nan, 3., 4., nan, nan, 5.];
+    let lower = [2., nan, nan, 1., 3., nan, 0., 4., 5.];
+    let expected = [0., 7., 7.];
+    for (triangle, dense, band, packed) in [
+        (
+            U,
+            upper,
+            [2., 1., 3., 4., 5., nan],
+            [2., 1., 0., 3., 4., 5.],
+        ),
+        (
+            L,
+            lower,
+            [nan, 2., 1., 3., 4., 5.],
+            [2., 1., 3., 0., 4., 5.],
+        ),
+    ] {
+        let mut y = [nan; 3];
+        symv(
+            triangle,
+            1.0,
+            MatrixRef::new(&dense, 3, 3).unwrap(),
+            &x,
+            0.0,
+            &mut y,
+        )
+        .unwrap();
+        assert_eq!(y, expected);
+        sbmv(
+            triangle,
+            1.0,
+            MatrixRef::new(&band, 3, 2).unwrap(),
+            1,
+            &x,
+            0.0,
+            &mut y,
+        )
+        .unwrap();
+        assert_eq!(y, expected);
+        spmv(triangle, 1.0, &packed, 3, &x, 0.0, &mut y).unwrap();
+        assert_eq!(y, expected);
+    }
+    let dense = [c(2., nan), c(3., 2.), c(nan, nan), c(4., nan)];
+    let packed = [dense[0], dense[1], dense[3]];
+    let band = [dense[0], dense[1], dense[3], dense[2]];
+    let x = [c(1., 0.), c(0., 1.)];
+    let expected = [c(0., 3.), c(3., 2.)];
+    let mut y = [c(nan, nan); 2];
+    hemv(
+        U,
+        c(1., 0.),
+        MatrixRef::new(&dense, 2, 2).unwrap(),
+        &x,
+        c(0., 0.),
+        &mut y,
+    )
+    .unwrap();
+    assert_eq!(y, expected);
+    hbmv(
+        U,
+        c(1., 0.),
+        MatrixRef::new(&band, 2, 2).unwrap(),
+        1,
+        &x,
+        c(0., 0.),
+        &mut y,
+    )
+    .unwrap();
+    assert_eq!(y, expected);
+    hpmv(U, c(1., 0.), &packed, 2, &x, c(0., 0.), &mut y).unwrap();
+    assert_eq!(y, expected);
+}
+
+#[test]
+fn triangular_formats_multiply_and_solve_in_place() {
+    let nan = f64::NAN;
+    for (triangle, dense, band, packed) in [
+        (
+            U,
+            [2., 3., 0., nan, 4., 1., nan, nan, 5.],
+            [2., 3., 4., 1., 5., nan],
+            [2., 3., 0., 4., 1., 5.],
+        ),
+        (
+            L,
+            [2., nan, nan, 3., 4., nan, 0., 1., 5.],
+            [nan, 2., 3., 4., 1., 5.],
+            [2., 3., 4., 0., 1., 5.],
+        ),
+    ] {
+        for trans in [N, T, H] {
+            let full = MatrixRef::new(&dense, 3, 3).unwrap();
+            let bands = MatrixRef::new(&band, 3, 2).unwrap();
+            let original = [1., -2., 3.];
+            let mut u = original;
+            let mut v = original;
+            let mut w = original;
+            trmv(triangle, trans, D, full, &mut u).unwrap();
+            tbmv(triangle, trans, D, bands, 1, &mut v).unwrap();
+            tpmv(triangle, trans, D, &packed, 3, &mut w).unwrap();
+            if (triangle == U) == (trans == N) {
+                assert_eq!(u, [-4., -5., 15.]);
+            } else {
+                assert_eq!(u, [2., -5., 13.]);
+            }
+            assert_eq!(u, v);
+            assert_eq!(u, w);
+            trsv(triangle, trans, D, full, &mut u).unwrap();
+            tbsv(triangle, trans, D, bands, 1, &mut v).unwrap();
+            tpsv(triangle, trans, D, &packed, 3, &mut w).unwrap();
+            assert_eq!(u, original);
+            assert_eq!(v, original);
+            assert_eq!(w, original);
+        }
+    }
+
+    let data = [c(nan, nan), c(2., 3.), c(nan, nan), c(nan, nan)];
+    let a = MatrixRef::new(&data, 2, 2).unwrap();
+    let mut x = [c(1., 0.), c(3., 0.)];
+    trmv(U, H, Diagonal::Unit, a, &mut x).unwrap();
+    assert_eq!(x, [c(1., 0.), c(5., -3.)]);
+    trsv(U, H, Diagonal::Unit, a, &mut x).unwrap();
+    assert_eq!(x, [c(1., 0.), c(3., 0.)]);
+}
+
+#[test]
+fn rank_updates_change_only_selected_outputs() {
+    let x = [2., -1.];
+    let y = [1., 3., -2.];
+    let mut a = [1., 1., 1., 91., 1., 1., 1.];
+    ger(
+        0.5,
+        &x,
+        &y,
+        MatrixMut::with_stride(&mut a, 2, 3, 4).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(a, [2., 4., -1., 91., 0.5, -0.5, 2.]);
+
+    let mut a = [c(0., 0.)];
+    let x = [c(1., 2.)];
+    let y = [c(3., 4.)];
+    geru(c(1., 0.), &x, &y, MatrixMut::new(&mut a, 1, 1).unwrap()).unwrap();
+    assert_eq!(a, [c(-5., 10.)]);
+    gerc(c(1., 0.), &x, &y, MatrixMut::new(&mut a, 1, 1).unwrap()).unwrap();
+    assert_eq!(a, [c(6., 12.)]);
+
+    let (x, y) = ([1.0, 2.0], [3.0, 4.0]);
+    let mut a = [1., 2., 99., 3.];
+    let mut p = [1., 2., 3.];
+    syr(U, 2.0, &x, MatrixMut::new(&mut a, 2, 2).unwrap()).unwrap();
+    spr(U, 2.0, &x, &mut p, 2).unwrap();
+    assert_eq!(a, [3., 6., 99., 11.]);
+    assert_eq!(p, [3., 6., 11.]);
+    syr2(U, 0.5, &x, &y, MatrixMut::new(&mut a, 2, 2).unwrap()).unwrap();
+    spr2(U, 0.5, &x, &y, &mut p, 2).unwrap();
+    assert_eq!(a, [6., 11., 99., 19.]);
+    assert_eq!(p, [6., 11., 19.]);
+
+    let (x, y) = ([c(1., 1.), c(2., -1.)], [c(0., 1.), c(-1., 2.)]);
+    let mut a = [c(1., 99.), c(99., 99.), c(0., 0.), c(2., f64::NAN)];
+    let mut p = [a[0], a[2], a[3]];
+    her(L, 2.0, &x, MatrixMut::new(&mut a, 2, 2).unwrap()).unwrap();
+    hpr(L, 2.0, &x, &mut p, 2).unwrap();
+    assert_eq!(a, [c(5., 0.), c(99., 99.), c(2., -6.), c(12., 0.)]);
+    assert_eq!(p, [a[0], a[2], a[3]]);
+    her2(L, c(1., 2.), &x, &y, MatrixMut::new(&mut a, 2, 2).unwrap()).unwrap();
+    hpr2(L, c(1., 2.), &x, &y, &mut p, 2).unwrap();
+    assert_eq!(a, [c(11., 0.), c(99., 99.), c(12., -9.), c(16., 0.)]);
+    assert_eq!(p, [a[0], a[2], a[3]]);
+}
+
+#[test]
+fn bad_storage_and_singular_solves_do_not_write() {
+    let mut x = [3., 4.];
+    let a = MatrixRef::new(&[1., 1., 0., 0.], 2, 2).unwrap();
+    assert!(matches!(
+        trsv(U, N, D, a, &mut x),
+        Err(MatrixError::Singular { index: 1 })
+    ));
+    assert!(matches!(
+        tpsv(U, N, D, &[1., 1.], 2, &mut x),
+        Err(MatrixError::InvalidLayout)
+    ));
+    assert!(matches!(
+        tpsv(U, N, D, &[], usize::MAX, &mut x),
+        Err(MatrixError::SizeOverflow)
+    ));
+    assert_eq!(x, [3., 4.]);
+}
+
+#[test]
+fn strided_gemv_respects_reverse_orders_and_gaps() {
+    use blas_rust::{Strided, StridedMut};
+    let a = MatrixRef::new(&[1., 2., 3., 4., 5., 6.], 2, 3).unwrap();
+    let x = [2., 99., -1., 99., 1.];
+    let mut y = [f64::NAN, 99., f64::NAN];
+    gemv_strided(
+        N,
+        1.,
+        a,
+        Strided::new(&x, 4, -2, 3).unwrap(),
+        0.,
+        StridedMut::new(&mut y, 2, -2, 2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(y, [11., 99., 5.]);
+    let mut z = [1., 99., 2., 99., 3.];
+    gemv_strided(
+        T,
+        0.5,
+        a,
+        Strided::new(&y, 2, -2, 2).unwrap(),
+        1.,
+        StridedMut::new(&mut z, 0, 2, 3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(z, [25.5, 99., 34.5, 99., 43.5]);
+}
+
+#[test]
+fn allocating_matvec_reports_capacity_overflow() {
+    let a = MatrixRef::<f64>::new(&[], usize::MAX, 0).unwrap();
+    assert!(matches!(a.mul_vec(&[]), Err(MatrixError::SizeOverflow)));
+}
+
+#[cfg(feature = "reference-blas")]
+#[test]
+fn compact_row_major_layouts_match_reference_cblas() {
+    use std::ffi::c_int;
+
+    const ROW_MAJOR: c_int = 101;
+    const NO_TRANS: c_int = 111;
+    const TRANS: c_int = 112;
+    const UPPER: c_int = 121;
+    const LOWER: c_int = 122;
+
+    extern "C" {
+        fn cblas_dgbmv(
+            layout: c_int,
+            trans: c_int,
+            m: c_int,
+            n: c_int,
+            kl: c_int,
+            ku: c_int,
+            alpha: f64,
+            a: *const f64,
+            lda: c_int,
+            x: *const f64,
+            inc_x: c_int,
+            beta: f64,
+            y: *mut f64,
+            inc_y: c_int,
+        );
+        fn cblas_dspmv(
+            layout: c_int,
+            triangle: c_int,
+            n: c_int,
+            alpha: f64,
+            a: *const f64,
+            x: *const f64,
+            inc_x: c_int,
+            beta: f64,
+            y: *mut f64,
+            inc_y: c_int,
+        );
+        fn cblas_zhpmv(
+            layout: c_int,
+            triangle: c_int,
+            n: c_int,
+            alpha: *const Complex64,
+            a: *const Complex64,
+            x: *const Complex64,
+            inc_x: c_int,
+            beta: *const Complex64,
+            y: *mut Complex64,
+            inc_y: c_int,
+        );
+    }
+
+    let storage = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.];
+    let a = MatrixRef::new(&storage, 3, 4).unwrap();
+    for (trans, mode) in [(N, NO_TRANS), (T, TRANS)] {
+        let x = [1., -2., 4., 3., -1.];
+        let (x, n) = if trans == N {
+            (&x[..], 3)
+        } else {
+            (&x[..3], 5)
+        };
+        let mut y1 = [1.; 5];
+        let mut y2 = y1;
+        gbmv(trans, 0.75, a, 5, 1, 2, x, -0.25, &mut y1[..n]).unwrap();
+        // All arrays meet the documented CBLAS row-major dimensions above.
+        unsafe {
+            cblas_dgbmv(
+                ROW_MAJOR,
+                mode,
+                3,
+                5,
+                1,
+                2,
+                0.75,
+                storage.as_ptr(),
+                4,
+                x.as_ptr(),
+                1,
+                -0.25,
+                y2.as_mut_ptr(),
+                1,
+            );
+        }
+        close(&y1, &y2);
+    }
+
+    for (triangle, mode, a) in [
+        (U, UPPER, [2., 1., 0., 3., 4., 5.]),
+        (L, LOWER, [2., 1., 3., 0., 4., 5.]),
+    ] {
+        let x = [1., -2., 4.];
+        let mut y1 = [1.; 3];
+        let mut y2 = y1;
+        spmv(triangle, 0.75, &a, 3, &x, -0.25, &mut y1).unwrap();
+        // Six packed entries represent a 3x3 triangular half.
+        unsafe {
+            cblas_dspmv(
+                ROW_MAJOR,
+                mode,
+                3,
+                0.75,
+                a.as_ptr(),
+                x.as_ptr(),
+                1,
+                -0.25,
+                y2.as_mut_ptr(),
+                1,
+            );
+        }
+        close(&y1, &y2);
+    }
+
+    for (triangle, mode, a) in [
+        (U, UPPER, [c(2., 99.), c(1., 2.), c(3., 99.)]),
+        (L, LOWER, [c(2., 99.), c(1., -2.), c(3., 99.)]),
+    ] {
+        let x = [c(1., 1.), c(3., 2.)];
+        let mut y1 = [c(1., -1.); 2];
+        let mut y2 = y1;
+        let (alpha, beta) = (c(0.75, -0.25), c(-0.25, 0.5));
+        hpmv(triangle, alpha, &a, 2, &x, beta, &mut y1).unwrap();
+        // Three packed entries represent a 2x2 triangular half.
+        unsafe {
+            cblas_zhpmv(
+                ROW_MAJOR,
+                mode,
+                2,
+                &alpha,
+                a.as_ptr(),
+                x.as_ptr(),
+                1,
+                &beta,
+                y2.as_mut_ptr(),
+                1,
+            );
+        }
+        for (a, b) in y1.iter().zip(y2) {
+            close(&[a.re, a.im], &[b.re, b.im]);
+        }
+    }
+}

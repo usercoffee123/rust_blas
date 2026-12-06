@@ -1,0 +1,804 @@
+//! Matrix–vector operations and rank updates (BLAS Level 2).
+//!
+//! Dense matrices are row-major borrowed views. Compact banded and packed
+//! routines take row-major BLAS storage, as described on each routine.
+
+use crate::{
+    Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Strided, StridedMut, Transpose,
+    Triangle,
+};
+
+type Result<T> = std::result::Result<T, MatrixError>;
+
+fn lengths(x: usize, y: usize, want_x: usize, want_y: usize) -> Result<()> {
+    if (x, y) == (want_x, want_y) {
+        Ok(())
+    } else {
+        Err(MatrixError::LengthMismatch)
+    }
+}
+
+fn square<T>(a: &MatrixRef<'_, T>) -> Result<usize> {
+    if a.rows() == a.cols() {
+        Ok(a.rows())
+    } else {
+        Err(MatrixError::ShapeMismatch)
+    }
+}
+
+#[inline]
+fn upper(t: Triangle) -> bool {
+    matches!(t, Triangle::Upper)
+}
+
+#[inline]
+fn transposed(t: Transpose) -> bool {
+    !matches!(t, Transpose::None)
+}
+
+#[inline]
+fn op<T: MatrixScalar>(value: T, trans: Transpose) -> T {
+    if matches!(trans, Transpose::ConjugateTranspose) {
+        value.conj()
+    } else {
+        value
+    }
+}
+
+#[inline]
+fn update_y<T: MatrixScalar>(y: &mut T, value: T, beta: T) {
+    *y = if beta == T::zero() {
+        value
+    } else if beta == T::one() {
+        *y + value
+    } else {
+        beta * *y + value
+    };
+}
+
+#[inline]
+fn scale_y<T: MatrixScalar>(y: &mut [T], beta: T) {
+    if beta == T::zero() {
+        y.fill(T::zero());
+    } else if beta != T::one() {
+        for value in y {
+            *value = beta * *value;
+        }
+    }
+}
+
+impl<T: MatrixScalar> MatrixRef<'_, T> {
+    /// Multiplies this matrix by `x`, returning a new vector.
+    pub fn mul_vec(self, x: &[T]) -> Result<Vec<T>> {
+        if x.len() != self.cols() {
+            return Err(MatrixError::LengthMismatch);
+        }
+        let mut y = Vec::new();
+        y.try_reserve_exact(self.rows())
+            .map_err(|_| MatrixError::SizeOverflow)?;
+        y.resize(self.rows(), T::zero());
+        self.mul_vec_into(x, &mut y)?;
+        Ok(y)
+    }
+
+    /// Writes `self * x` into an existing output vector.
+    pub fn mul_vec_into(self, x: &[T], y: &mut [T]) -> Result<()> {
+        lengths(x.len(), y.len(), self.cols(), self.rows())?;
+        if self.cols() == 0 {
+            y.fill(T::zero());
+            return Ok(());
+        }
+        gemv(Transpose::None, T::one(), self, x, T::zero(), y)
+    }
+}
+
+/// Computes `y = alpha * op(a) * x + beta * y`.
+///
+/// Like BLAS, a matrix with either dimension zero leaves `y` unchanged.
+/// If `beta` is zero, the original values in `y` are not read.
+pub fn gemv<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: &[T],
+    beta: T,
+    y: &mut [T],
+) -> Result<()> {
+    let (m, n) = (a.rows(), a.cols());
+    if transposed(trans) {
+        lengths(x.len(), y.len(), m, n)?;
+    } else {
+        lengths(x.len(), y.len(), n, m)?;
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if alpha == T::zero() {
+        scale_y(y, beta);
+        return Ok(());
+    }
+
+    if transposed(trans) {
+        scale_y(y, beta);
+        for (i, &xi) in x.iter().enumerate() {
+            let ax = alpha * xi;
+            for (yi, &aij) in y.iter_mut().zip(a.row(i)) {
+                *yi = *yi + op(aij, trans) * ax;
+            }
+        }
+    } else {
+        for (i, yi) in y.iter_mut().enumerate() {
+            let sum = crate::matrix::matrix_dot(a.row(i), x);
+            update_y(yi, alpha * sum, beta);
+        }
+    }
+    Ok(())
+}
+
+/// Strided version of [`gemv`] for checked positive or negative vector strides.
+///
+/// Matrix storage is still row-major, and no temporary vector is allocated.
+pub fn gemv_strided<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: Strided<'_, T>,
+    beta: T,
+    mut y: StridedMut<'_, T>,
+) -> Result<()> {
+    let (m, n) = (a.rows(), a.cols());
+    if transposed(trans) {
+        lengths(x.len(), y.len(), m, n)?;
+    } else {
+        lengths(x.len(), y.len(), n, m)?;
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if alpha == T::zero() || transposed(trans) {
+        if beta != T::one() {
+            for yi in y.iter_mut() {
+                *yi = if beta == T::zero() {
+                    T::zero()
+                } else {
+                    beta * *yi
+                };
+            }
+        }
+        if alpha == T::zero() {
+            return Ok(());
+        }
+    }
+
+    if transposed(trans) {
+        for (i, &xi) in x.iter().enumerate() {
+            let ax = alpha * xi;
+            for (yi, &aij) in y.iter_mut().zip(a.row(i)) {
+                *yi = *yi + op(aij, trans) * ax;
+            }
+        }
+    } else {
+        for (i, yi) in y.iter_mut().enumerate() {
+            let mut sum = T::zero();
+            for (&aij, &xj) in a.row(i).iter().zip(x.iter()) {
+                sum = sum + aij * xj;
+            }
+            update_y(yi, alpha * sum, beta);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn band_bounds(i: usize, lower: usize, upper: usize, n: usize) -> std::ops::Range<usize> {
+    i.saturating_sub(lower).min(n)..i.saturating_add(upper).saturating_add(1).min(n)
+}
+
+#[inline]
+fn band_index(i: usize, j: usize, lower: usize) -> usize {
+    if j >= i {
+        lower + (j - i)
+    } else {
+        lower - (i - j)
+    }
+}
+
+/// General banded counterpart of [`gemv`].
+///
+/// The storage view has at least `lower + upper + 1` columns.
+/// The entry at logical column `j` in row `i` is stored at column
+/// `lower + j - i` in storage row `i`; `cols` is the logical column count.
+#[allow(clippy::too_many_arguments)]
+pub fn gbmv<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    band: MatrixRef<'_, T>,
+    cols: usize,
+    lower: usize,
+    upper: usize,
+    x: &[T],
+    beta: T,
+    y: &mut [T],
+) -> Result<()> {
+    let width = lower
+        .checked_add(upper)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(MatrixError::SizeOverflow)?;
+    if band.cols() < width {
+        return Err(MatrixError::InvalidLayout);
+    }
+    let rows = band.rows();
+    if transposed(trans) {
+        lengths(x.len(), y.len(), rows, cols)?;
+    } else {
+        lengths(x.len(), y.len(), cols, rows)?;
+    }
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if alpha == T::zero() {
+        scale_y(y, beta);
+        return Ok(());
+    }
+    if transposed(trans) {
+        scale_y(y, beta);
+        for (i, &xi) in x.iter().enumerate() {
+            for j in band_bounds(i, lower, upper, cols) {
+                y[j] = y[j] + alpha * xi * op(band[(i, band_index(i, j, lower))], trans);
+            }
+        }
+    } else {
+        for (i, yi) in y.iter_mut().enumerate() {
+            let mut sum = T::zero();
+            for j in band_bounds(i, lower, upper, cols) {
+                sum = sum + band[(i, band_index(i, j, lower))] * x[j];
+            }
+            update_y(yi, alpha * sum, beta);
+        }
+    }
+    Ok(())
+}
+
+fn packed_len(n: usize) -> Result<usize> {
+    let after = n.checked_add(1).ok_or(MatrixError::SizeOverflow)?;
+    if n % 2 == 0 {
+        (n / 2).checked_mul(after)
+    } else {
+        n.checked_mul(after / 2)
+    }
+    .ok_or(MatrixError::SizeOverflow)
+}
+
+#[inline]
+fn packed_index(i: usize, j: usize, n: usize, total: usize, triangle: Triangle) -> usize {
+    if upper(triangle) {
+        total - packed_len(n - i).expect("validated compact layout") + (j - i)
+    } else {
+        packed_len(i).expect("validated compact layout") + j
+    }
+}
+
+enum Stored<'a, T> {
+    Dense(MatrixRef<'a, T>),
+    Banded {
+        data: MatrixRef<'a, T>,
+        bandwidth: usize,
+    },
+    Packed {
+        data: &'a [T],
+        n: usize,
+        total: usize,
+    },
+}
+
+impl<'a, T> Stored<'a, T> {
+    fn dense(data: MatrixRef<'a, T>) -> Result<Self> {
+        square(&data)?;
+        Ok(Self::Dense(data))
+    }
+
+    fn banded(data: MatrixRef<'a, T>, bandwidth: usize) -> Result<Self> {
+        let width = bandwidth.checked_add(1).ok_or(MatrixError::SizeOverflow)?;
+        if data.cols() < width {
+            return Err(MatrixError::InvalidLayout);
+        }
+        Ok(Self::Banded { data, bandwidth })
+    }
+
+    fn packed(data: &'a [T], n: usize) -> Result<Self> {
+        let total = packed_len(n)?;
+        if data.len() < total {
+            return Err(MatrixError::InvalidLayout);
+        }
+        Ok(Self::Packed { data, n, total })
+    }
+
+    #[inline]
+    fn n(&self) -> usize {
+        match self {
+            Self::Dense(data) | Self::Banded { data, .. } => data.rows(),
+            Self::Packed { n, .. } => *n,
+        }
+    }
+
+    #[inline]
+    fn bandwidth(&self) -> usize {
+        match self {
+            Self::Banded { bandwidth, .. } => *bandwidth,
+            _ => self.n().saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    fn at(&self, i: usize, j: usize, triangle: Triangle) -> T
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Dense(data) => data[(i, j)],
+            Self::Banded { data, bandwidth } => {
+                let lower = if upper(triangle) { 0 } else { *bandwidth };
+                data[(i, band_index(i, j, lower))]
+            }
+            Self::Packed { data, n, total } => data[packed_index(i, j, *n, *total, triangle)],
+        }
+    }
+}
+
+fn mirrored_dense<T: MatrixScalar>(
+    triangle: Triangle,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: &[T],
+    y: &mut [T],
+    hermitian: bool,
+) {
+    let n = x.len();
+    for (i, &xi) in x.iter().enumerate() {
+        let row = a.row(i);
+        let diag = if hermitian {
+            T::from_real(row[i].real())
+        } else {
+            row[i]
+        };
+        let range = if upper(triangle) { i + 1..n } else { 0..i };
+        let stored = &row[range.clone()];
+        let sum = diag * xi + crate::matrix::matrix_dot(stored, &x[range.clone()]);
+        let ax = alpha * xi;
+        for (yj, &aij) in y[range].iter_mut().zip(stored) {
+            let aji = if hermitian { aij.conj() } else { aij };
+            *yj = *yj + ax * aji;
+        }
+        y[i] = y[i] + alpha * sum;
+    }
+}
+
+fn mirrored_mv<T: MatrixScalar>(
+    triangle: Triangle,
+    alpha: T,
+    a: Stored<'_, T>,
+    x: &[T],
+    beta: T,
+    y: &mut [T],
+    hermitian: bool,
+) -> Result<()> {
+    let n = a.n();
+    lengths(x.len(), y.len(), n, n)?;
+    if alpha == T::zero() {
+        scale_y(y, beta);
+        return Ok(());
+    }
+    scale_y(y, beta);
+    if let Stored::Dense(dense) = a {
+        mirrored_dense(triangle, alpha, dense, x, y, hermitian);
+        return Ok(());
+    }
+    let k = a.bandwidth();
+    for i in 0..n {
+        let stored = a.at(i, i, triangle);
+        let diag = if hermitian {
+            T::from_real(stored.real())
+        } else {
+            stored
+        };
+        let mut sum = diag * x[i];
+        let bounds = if upper(triangle) {
+            i + 1..i.saturating_add(k).saturating_add(1).min(n)
+        } else {
+            i.saturating_sub(k)..i
+        };
+        for j in bounds {
+            let aij = a.at(i, j, triangle);
+            let aji = if hermitian { aij.conj() } else { aij };
+            sum = sum + aij * x[j];
+            y[j] = y[j] + alpha * aji * x[i];
+        }
+        y[i] = y[i] + alpha * sum;
+    }
+    Ok(())
+}
+
+macro_rules! mirror_mv {
+    ($dense:ident, $band:ident, $packed:ident, $hermitian:literal, $kind:literal) => {
+        #[doc = concat!("Computes `y = alpha * A * x + beta * y` for a dense ", $kind, " matrix.")]
+        ///
+        /// Only the specified triangle is read. Hermitian diagonal entries are real.
+        pub fn $dense<T: MatrixScalar>(
+            triangle: Triangle,
+            alpha: T,
+            a: MatrixRef<'_, T>,
+            x: &[T],
+            beta: T,
+            y: &mut [T],
+        ) -> Result<()> {
+            mirrored_mv(triangle, alpha, Stored::dense(a)?, x, beta, y, $hermitian)
+        }
+
+        #[doc = concat!("Multiplies by a banded ", $kind, " matrix.")]
+        ///
+        /// Each storage row has at least `bandwidth + 1` columns. The diagonal
+        /// is at column 0 for upper storage and at column `bandwidth` for lower storage.
+        pub fn $band<T: MatrixScalar>(
+            triangle: Triangle,
+            alpha: T,
+            a: MatrixRef<'_, T>,
+            bandwidth: usize,
+            x: &[T],
+            beta: T,
+            y: &mut [T],
+        ) -> Result<()> {
+            mirrored_mv(
+                triangle,
+                alpha,
+                Stored::banded(a, bandwidth)?,
+                x,
+                beta,
+                y,
+                $hermitian,
+            )
+        }
+
+        #[doc = concat!("Multiplies by a packed ", $kind, " matrix.")]
+        ///
+        /// Store the selected triangle in row order, including the diagonal.
+        pub fn $packed<T: MatrixScalar>(
+            triangle: Triangle,
+            alpha: T,
+            packed: &[T],
+            n: usize,
+            x: &[T],
+            beta: T,
+            y: &mut [T],
+        ) -> Result<()> {
+            mirrored_mv(
+                triangle,
+                alpha,
+                Stored::packed(packed, n)?,
+                x,
+                beta,
+                y,
+                $hermitian,
+            )
+        }
+    };
+}
+
+mirror_mv!(symv, sbmv, spmv, false, "symmetric");
+mirror_mv!(hemv, hbmv, hpmv, true, "Hermitian");
+
+fn triangular_dense<T: MatrixScalar>(
+    triangle: Triangle,
+    trans: Transpose,
+    unit: bool,
+    a: MatrixRef<'_, T>,
+    x: &mut [T],
+    solve: bool,
+) {
+    let n = x.len();
+    let flipped = transposed(trans);
+    let forward = upper(triangle) ^ flipped ^ solve;
+    for index in 0..n {
+        let i = if forward { index } else { n - 1 - index };
+        let row = a.row(i);
+        let range = if upper(triangle) { i + 1..n } else { 0..i };
+        if flipped {
+            // A transposed matrix row contributes to the matching output column range.
+            // The loop direction ensures multiplication uses the original xi, while
+            // a solve uses xi after contributions from already solved entries.
+            let xi = x[i];
+            let mut update = xi;
+            if solve {
+                if !unit {
+                    update = update / op(row[i], trans);
+                }
+                x[i] = update;
+                update = -update;
+            } else if !unit {
+                x[i] = op(row[i], trans) * xi;
+            }
+            for (xj, &aij) in x[range.clone()].iter_mut().zip(&row[range]) {
+                *xj = *xj + op(aij, trans) * update;
+            }
+        } else {
+            let sum = crate::matrix::matrix_dot(&row[range.clone()], &x[range]);
+            x[i] = if solve {
+                let residual = x[i] - sum;
+                if unit {
+                    residual
+                } else {
+                    residual / row[i]
+                }
+            } else {
+                let diag = if unit { x[i] } else { row[i] * x[i] };
+                diag + sum
+            };
+        }
+    }
+}
+
+fn triangular<T: MatrixScalar>(
+    triangle: Triangle,
+    trans: Transpose,
+    diag: Diagonal,
+    a: Stored<'_, T>,
+    x: &mut [T],
+    solve: bool,
+) -> Result<()> {
+    let n = a.n();
+    if x.len() != n {
+        return Err(MatrixError::LengthMismatch);
+    }
+    let unit = matches!(diag, Diagonal::Unit);
+    if solve && !unit {
+        for i in 0..n {
+            if a.at(i, i, triangle) == T::zero() {
+                return Err(MatrixError::Singular { index: i });
+            }
+        }
+    }
+    if let Stored::Dense(dense) = a {
+        triangular_dense(triangle, trans, unit, dense, x, solve);
+        return Ok(());
+    }
+    let flipped = transposed(trans);
+    let op_upper = upper(triangle) ^ flipped;
+    let forward = op_upper ^ solve;
+    let k = a.bandwidth();
+    for index in 0..n {
+        let i = if forward { index } else { n - 1 - index };
+        let mut result = x[i];
+        let bounds = if op_upper {
+            i + 1..i.saturating_add(k).saturating_add(1).min(n)
+        } else {
+            i.saturating_sub(k)..i
+        };
+        if !solve && !unit {
+            result = op(a.at(i, i, triangle), trans) * result;
+        }
+        for j in bounds {
+            let entry = if flipped {
+                a.at(j, i, triangle)
+            } else {
+                a.at(i, j, triangle)
+            };
+            let term = op(entry, trans) * x[j];
+            result = if solve { result - term } else { result + term };
+        }
+        if solve && !unit {
+            result = result / op(a.at(i, i, triangle), trans);
+        }
+        x[i] = result;
+    }
+    Ok(())
+}
+
+macro_rules! triangles {
+    ($dense:ident, $band:ident, $packed:ident, $solve:literal, $operation:literal) => {
+        #[doc = concat!($operation, " using a dense triangular matrix.")]
+        ///
+        /// The output overwrites `x`. A unit diagonal is not read from storage.
+        /// Solves reject an exactly zero non-unit diagonal before writing.
+        pub fn $dense<T: MatrixScalar>(
+            triangle: Triangle,
+            trans: Transpose,
+            diag: Diagonal,
+            a: MatrixRef<'_, T>,
+            x: &mut [T],
+        ) -> Result<()> {
+            triangular(triangle, trans, diag, Stored::dense(a)?, x, $solve)
+        }
+
+        #[doc = concat!($operation, " using a banded triangular matrix.")]
+        ///
+        /// Each row has at least `bandwidth + 1` columns. The diagonal is at
+        /// column 0 for upper storage and at column `bandwidth` for lower storage.
+        pub fn $band<T: MatrixScalar>(
+            triangle: Triangle,
+            trans: Transpose,
+            diag: Diagonal,
+            a: MatrixRef<'_, T>,
+            bandwidth: usize,
+            x: &mut [T],
+        ) -> Result<()> {
+            triangular(
+                triangle,
+                trans,
+                diag,
+                Stored::banded(a, bandwidth)?,
+                x,
+                $solve,
+            )
+        }
+
+        #[doc = concat!($operation, " using a packed triangular matrix.")]
+        ///
+        /// Store the selected triangle in row order, including the diagonal.
+        pub fn $packed<T: MatrixScalar>(
+            triangle: Triangle,
+            trans: Transpose,
+            diag: Diagonal,
+            packed: &[T],
+            n: usize,
+            x: &mut [T],
+        ) -> Result<()> {
+            triangular(triangle, trans, diag, Stored::packed(packed, n)?, x, $solve)
+        }
+    };
+}
+
+triangles!(trmv, tbmv, tpmv, false, "Multiplies a vector in place");
+triangles!(trsv, tbsv, tpsv, true, "Solves a system in place");
+
+fn ger_impl<T: MatrixScalar>(
+    alpha: T,
+    x: &[T],
+    y: &[T],
+    mut a: MatrixMut<'_, T>,
+    conjugate: bool,
+) -> Result<()> {
+    lengths(x.len(), y.len(), a.rows(), a.cols())?;
+    if alpha != T::zero() {
+        for (i, &xi) in x.iter().enumerate() {
+            let ax = alpha * xi;
+            for (aij, &yj) in a.row_mut(i).iter_mut().zip(y) {
+                *aij = *aij + ax * if conjugate { yj.conj() } else { yj };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds the outer product `alpha * x * yᵀ` to a dense matrix.
+pub fn ger<T: MatrixScalar>(alpha: T, x: &[T], y: &[T], a: MatrixMut<'_, T>) -> Result<()> {
+    ger_impl(alpha, x, y, a, false)
+}
+
+/// Adds `alpha * x * yᵀ` without conjugation, the complex BLAS name for [`ger`].
+pub use ger as geru;
+
+/// Adds the conjugated outer product `alpha * x * yᴴ` to a dense matrix.
+pub fn gerc<T: MatrixScalar>(alpha: T, x: &[T], y: &[T], a: MatrixMut<'_, T>) -> Result<()> {
+    ger_impl(alpha, x, y, a, true)
+}
+
+enum Update<'a, T> {
+    Dense(MatrixMut<'a, T>),
+    Packed {
+        data: &'a mut [T],
+        n: usize,
+        total: usize,
+    },
+}
+
+impl<'a, T> Update<'a, T> {
+    fn dense(data: MatrixMut<'a, T>) -> Result<Self> {
+        square(&data.as_ref())?;
+        Ok(Self::Dense(data))
+    }
+
+    fn packed(data: &'a mut [T], n: usize) -> Result<Self> {
+        let total = packed_len(n)?;
+        if data.len() < total {
+            return Err(MatrixError::InvalidLayout);
+        }
+        Ok(Self::Packed { data, n, total })
+    }
+
+    fn n(&self) -> usize {
+        match self {
+            Self::Dense(data) => data.rows(),
+            Self::Packed { n, .. } => *n,
+        }
+    }
+
+    #[inline]
+    fn at_mut(&mut self, i: usize, j: usize, triangle: Triangle) -> &mut T {
+        match self {
+            Self::Dense(data) => &mut data[(i, j)],
+            Self::Packed { data, n, total } => &mut data[packed_index(i, j, *n, *total, triangle)],
+        }
+    }
+}
+
+fn rank_update<T: MatrixScalar>(
+    triangle: Triangle,
+    alpha: T,
+    x: &[T],
+    y: Option<&[T]>,
+    mut a: Update<'_, T>,
+    hermitian: bool,
+) -> Result<()> {
+    let n = a.n();
+    if x.len() != n || y.is_some_and(|vec| vec.len() != n) {
+        return Err(MatrixError::LengthMismatch);
+    }
+    if alpha == T::zero() {
+        return Ok(());
+    }
+    for i in 0..n {
+        let bounds = if upper(triangle) { i..n } else { 0..i + 1 };
+        for j in bounds {
+            let conj = |v: T| if hermitian { v.conj() } else { v };
+            let update = if let Some(y) = y {
+                alpha * x[i] * conj(y[j]) + conj(alpha) * y[i] * conj(x[j])
+            } else {
+                alpha * x[i] * conj(x[j])
+            };
+            let aij = a.at_mut(i, j, triangle);
+            *aij = if hermitian && i == j {
+                T::from_real(aij.real() + update.real())
+            } else {
+                *aij + update
+            };
+        }
+    }
+    Ok(())
+}
+
+macro_rules! symmetric_updates {
+    ($r1:ident, $p1:ident, $r2:ident, $p2:ident, $herm:literal, $kind:literal, $alpha:ty, $convert:expr) => {
+        #[doc = concat!("Applies a rank-one update to the selected triangle of a dense ", $kind, " matrix.")]
+        pub fn $r1<T: MatrixScalar>(
+            triangle: Triangle, alpha: $alpha, x: &[T], a: MatrixMut<'_, T>,
+        ) -> Result<()> {
+            rank_update(triangle, ($convert)(alpha), x, None, Update::dense(a)?, $herm)
+        }
+
+        #[doc = concat!("Applies a rank-one update to a packed ", $kind, " matrix.")]
+        ///
+        /// Store the selected triangle in row order, including the diagonal.
+        pub fn $p1<T: MatrixScalar>(
+            triangle: Triangle, alpha: $alpha, x: &[T], packed: &mut [T], n: usize,
+        ) -> Result<()> {
+            rank_update(triangle, ($convert)(alpha), x, None, Update::packed(packed, n)?, $herm)
+        }
+
+        #[doc = concat!("Applies a rank-two update to the selected triangle of a dense ", $kind, " matrix.")]
+        pub fn $r2<T: MatrixScalar>(
+            triangle: Triangle, alpha: T, x: &[T], y: &[T], a: MatrixMut<'_, T>,
+        ) -> Result<()> {
+            rank_update(triangle, alpha, x, Some(y), Update::dense(a)?, $herm)
+        }
+
+        #[doc = concat!("Applies a rank-two update to a packed ", $kind, " matrix.")]
+        ///
+        /// Store the selected triangle in row order, including the diagonal.
+        pub fn $p2<T: MatrixScalar>(
+            triangle: Triangle, alpha: T, x: &[T], y: &[T], packed: &mut [T], n: usize,
+        ) -> Result<()> {
+            rank_update(triangle, alpha, x, Some(y), Update::packed(packed, n)?, $herm)
+        }
+    }
+}
+
+symmetric_updates!(syr, spr, syr2, spr2, false, "symmetric", T, |x| x);
+symmetric_updates!(
+    her,
+    hpr,
+    her2,
+    hpr2,
+    true,
+    "Hermitian",
+    T::Real,
+    T::from_real
+);
