@@ -320,3 +320,12 @@ fn strided_views_can_be_reused_and_accept_shorter_lived_sources() {
     assert_eq!(Strided::every(&y[..0], 2).unwrap().len(), 0);
     assert_eq!(Strided::every(&y[..3], 2).unwrap().len(), 2);
 }
+
+#[test]
+fn complex_single_dot_cancels_large_products_before_they_overflow_the_sum() {
+    let x = [Complex32::new(1.0e19, 1.0e19); 64];
+    let y = [Complex32::new(1.0e19, -1.0e19); 64];
+    let dot = x.dot(&y).unwrap();
+    assert_eq!(dot.re, 0.0);
+    assert!(dot.im.is_infinite() && dot.im < 0.0);
+}

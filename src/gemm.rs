@@ -37,7 +37,7 @@ macro_rules! packed_gemm {
             const NR: usize = 2 * $lanes;
             const M_TILES: usize = 8;
             const N_TILES: usize = 64 / NR;
-            const KC: usize = 128;
+            const KC: usize = 256;
             let (m, n) = (c.rows(), c.cols());
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
             let k = if ta { a.rows() } else { a.cols() };
@@ -74,23 +74,32 @@ macro_rules! packed_gemm {
                                 }
                             }
                         }
-                        for (v, panel) in pb.iter_mut().enumerate() {
-                            let col = j + v * NR;
-                            let active = (n - col).min(NR);
-                            for (q, values) in panel[..depth].iter_mut().enumerate() {
-                                let mut lanes = [0.0; NR];
-                                if tb {
-                                    for (s, lane) in lanes[..active].iter_mut().enumerate() {
-                                        *lane = b.row(col + s)[p + q];
+                        // A single depth panel still holds the packed RHS
+                        // from the first output-row block. With multiple
+                        // panels, this bounded buffer is overwritten.
+                        if k > KC || i == 0 {
+                            for (v, panel) in pb.iter_mut().enumerate() {
+                                let col = j + v * NR;
+                                let active = (n - col).min(NR);
+                                for (q, values) in panel[..depth].iter_mut().enumerate() {
+                                    let mut lanes = [0.0; NR];
+                                    if tb {
+                                        for (s, lane) in lanes[..active].iter_mut().enumerate() {
+                                            *lane = b.row(col + s)[p + q];
+                                        }
+                                    } else {
+                                        lanes[..active]
+                                            .copy_from_slice(&b.row(p + q)[col..col + active]);
                                     }
-                                } else {
-                                    lanes[..active]
-                                        .copy_from_slice(&b.row(p + q)[col..col + active]);
+                                    *values = [
+                                        <$vec>::new(
+                                            lanes[..$lanes].try_into().expect("fixed lanes"),
+                                        ),
+                                        <$vec>::new(
+                                            lanes[$lanes..].try_into().expect("fixed lanes"),
+                                        ),
+                                    ];
                                 }
-                                *values = [
-                                    <$vec>::new(lanes[..$lanes].try_into().expect("fixed lanes")),
-                                    <$vec>::new(lanes[$lanes..].try_into().expect("fixed lanes")),
-                                ];
                             }
                         }
                         for (a, acc_row) in pa.iter().zip(&mut tile) {

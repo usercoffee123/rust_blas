@@ -618,7 +618,7 @@ fn both_transposed_gemm_handles_rectangular_tiles_and_conjugation() {
 fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
     macro_rules! check {
         ($ty:ty) => {{
-            let (m, n, k, ldc) = (67, 69, 133, 72);
+            let (m, n, k, ldc) = (67, 69, 261, 72);
             for (ta, tb) in [(N, N), (N, T), (T, N), (T, T), (H, H)] {
                 let (ar, ac) = if ta == N { (m, k) } else { (k, m) };
                 let (br, bc) = if tb == N { (k, n) } else { (n, k) };
@@ -662,4 +662,34 @@ fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
     }
     check!(f32);
     check!(f64);
+}
+
+#[test]
+fn contiguous_rank_updates_use_the_correct_conjugation_and_triangle() {
+    let (n, k) = (5, 19);
+    let a: Vec<_> = (0..n * k)
+        .map(|i| Complex64::new((i % 7) as f64 - 3.0, (i % 5) as f64 - 2.0))
+        .collect();
+    let b: Vec<_> = (0..n * k)
+        .map(|i| Complex64::new((i % 11) as f64 - 5.0, (i % 13) as f64 - 6.0))
+        .collect();
+    let (a, b) = (matrix(&a, n, k), matrix(&b, n, k));
+    let alpha = Complex64::new(2.0, -1.0);
+    let sentinel = Complex64::new(18.0, 2.0);
+    let mut c = vec![sentinel; n * n];
+    her2k(alpha, a, b, N, Triangle::Lower, 0.5, output(&mut c, n, n)).unwrap();
+    for i in 0..n {
+        for j in 0..n {
+            let expected = if i < j {
+                sentinel
+            } else {
+                let sum = (0..k).fold(Complex64::new(0.0, 0.0), |sum, p| {
+                    sum + alpha * a[(i, p)] * b[(j, p)].conj()
+                        + alpha.conj() * b[(i, p)] * a[(j, p)].conj()
+                });
+                sum + Complex64::new(9.0, if i == j { 0.0 } else { 1.0 })
+            };
+            assert_eq!(c[i * n + j], expected);
+        }
+    }
 }

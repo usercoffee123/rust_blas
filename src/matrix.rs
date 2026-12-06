@@ -227,7 +227,10 @@ mod private {
     use crate::{gemm, simd, Complex32, Complex64, MatrixMut, MatrixRef, Transpose};
 
     pub trait Scalar: Sized {
-        fn matrix_dot(x: &[Self], y: &[Self]) -> Self;
+        fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
+        fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
+            None
+        }
         fn packed_gemm(
             _alpha: Self,
             _a: MatrixRef<'_, Self>,
@@ -243,7 +246,7 @@ mod private {
 
     impl Scalar for f32 {
         #[inline]
-        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+        fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f32(x, y)
         }
         fn packed_gemm(
@@ -261,7 +264,7 @@ mod private {
 
     impl Scalar for f64 {
         #[inline]
-        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
+        fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f64(x, y)
         }
         fn packed_gemm(
@@ -275,19 +278,23 @@ mod private {
         ) -> bool {
             gemm::gemm_f64(alpha, a, ta, b, tb, beta, c)
         }
+        #[inline]
+        fn four_row_dot(rows: [&[Self]; 4], x: &[Self]) -> Option<[Self; 4]> {
+            Some(simd::four_row_dot_f64(rows, x))
+        }
     }
 
     impl Scalar for Complex32 {
         #[inline]
-        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
-            simd::complex_dot_f32(x, y, false)
+        fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
+            simd::complex_dot_f32(x, y, _conjugate)
         }
     }
 
     impl Scalar for Complex64 {
         #[inline]
-        fn matrix_dot(x: &[Self], y: &[Self]) -> Self {
-            simd::complex_dot_f64(x, y, false)
+        fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
+            simd::complex_dot_f64(x, y, _conjugate)
         }
     }
 }
@@ -295,7 +302,18 @@ mod private {
 #[inline]
 pub(crate) fn matrix_dot<T: MatrixScalar>(x: &[T], y: &[T]) -> T {
     debug_assert_eq!(x.len(), y.len());
-    T::matrix_dot(x, y)
+    T::matrix_dot(x, y, false)
+}
+
+#[inline]
+pub(crate) fn matrix_dot_adjoint<T: MatrixScalar>(x: &[T], y: &[T]) -> T {
+    debug_assert_eq!(x.len(), y.len());
+    T::matrix_dot(x, y, true).conj()
+}
+
+#[inline]
+pub(crate) fn four_row_dot<T: MatrixScalar>(rows: [&[T]; 4], x: &[T]) -> Option<[T; 4]> {
+    T::four_row_dot(rows, x)
 }
 
 pub(crate) fn try_packed_gemm<T: MatrixScalar>(

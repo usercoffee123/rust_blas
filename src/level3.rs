@@ -4,7 +4,7 @@
 //! before writing. For rank updates, only the requested output triangle is
 //! written. Matrix views may use padded rows.
 
-use crate::matrix::{matrix_dot, try_packed_gemm};
+use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm};
 use crate::{Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
 
 impl<T: MatrixScalar> MatrixRef<'_, T> {
@@ -349,10 +349,23 @@ fn rank_update<T: MatrixScalar>(
         return Ok(());
     }
     let adjoint = |v: T| if hermitian { v.conj() } else { v };
+    let row_dot = if hermitian {
+        matrix_dot_adjoint::<T>
+    } else {
+        matrix_dot::<T>
+    };
+    let contiguous = op == Transpose::None;
     for i in 0..n {
         for j in triangle_columns(triangle, i, n) {
             let mut value = T::zero();
-            if k != 0 && alpha != T::zero() {
+            if k != 0 && alpha != T::zero() && contiguous {
+                value = if let Some(ref b) = b {
+                    alpha * row_dot(a.row(i), b.row(j))
+                        + adjoint(alpha) * row_dot(b.row(i), a.row(j))
+                } else {
+                    alpha * row_dot(a.row(i), a.row(j))
+                };
+            } else if k != 0 && alpha != T::zero() {
                 let mut ab = T::zero();
                 if let Some(ref b) = b {
                     let mut ba = T::zero();

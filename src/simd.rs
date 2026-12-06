@@ -426,7 +426,7 @@ macro_rules! complex_reductions {
 }
 complex_reductions!(
     complex_asum_f32,
-    complex_dot_f32,
+    complex_dot_f32_deinterleaved,
     Complex32,
     f32,
     f32x4,
@@ -467,4 +467,69 @@ pub(crate) fn mixed_dot(initial: f64, x: &[f32], y: &[f32]) -> f64 {
         sum += f64::from(x) * f64::from(y);
     }
     sum
+}
+
+#[inline]
+pub(crate) fn four_row_dot_f64(rows: [&[f64]; 4], x: &[f64]) -> [f64; 4] {
+    let mut lo = [f64x2::ZERO; 4];
+    let mut hi = [f64x2::ZERO; 4];
+    let end = x.len() / 4 * 4;
+    for (i, values) in x[..end].chunks_exact(4).enumerate() {
+        let p = i * 4;
+        let (xl, xh) = (load_f64(values), load_f64(&values[2..]));
+        for r in 0..4 {
+            lo[r] += load_f64(&rows[r][p..]) * xl;
+            hi[r] += load_f64(&rows[r][p + 2..]) * xh;
+        }
+    }
+    std::array::from_fn(|r| {
+        rows[r][end..]
+            .iter()
+            .zip(&x[end..])
+            .fold((lo[r] + hi[r]).reduce_add(), |sum, (&a, &b)| sum + a * b)
+    })
+}
+
+#[inline]
+pub(crate) fn complex_dot_f32(x: &[Complex32], y: &[Complex32], conjugate: bool) -> Complex32 {
+    let mut straight = [f32x4::ZERO; 4];
+    let mut crossed = [f32x4::ZERO; 4];
+    let end = x.len() / 8 * 8;
+    for (a, b) in x[..end].chunks_exact(8).zip(y[..end].chunks_exact(8)) {
+        for j in 0..4 {
+            let (x0, x1) = (a[2 * j], a[2 * j + 1]);
+            let (y0, y1) = (b[2 * j], b[2 * j + 1]);
+            let xl = f32x4::new([x0.re, x0.im, x1.re, x1.im]);
+            straight[j] += xl * f32x4::new([y0.re, y0.im, y1.re, y1.im]);
+            crossed[j] += xl * f32x4::new([y0.im, y0.re, y1.im, y1.re]);
+        }
+    }
+    let s = ((straight[0] + straight[1]) + (straight[2] + straight[3])).to_array();
+    let c = ((crossed[0] + crossed[1]) + (crossed[2] + crossed[3])).to_array();
+    let (mut r, mut i) = if conjugate {
+        ((s[0] + s[1]) + (s[2] + s[3]), (c[0] - c[1]) + (c[2] - c[3]))
+    } else {
+        ((s[0] - s[1]) + (s[2] - s[3]), (c[0] + c[1]) + (c[2] + c[3]))
+    };
+    // Separate component streams can lose a small residual to cancellation
+    // or overflow before opposite terms meet. Keep the per-term kernel for
+    // these cases instead of returning the poorly conditioned SIMD sum.
+    let max_abs = |lanes: [f32; 4]| lanes.into_iter().map(f32::abs).fold(0.0, f32::max);
+    if !r.is_finite()
+        || !i.is_finite()
+        || r.abs() < 0.0001 * max_abs(s)
+        || i.abs() < 0.0001 * max_abs(c)
+    {
+        return complex_dot_f32_deinterleaved(x, y, conjugate);
+    }
+    for (x, y) in x[end..].iter().zip(&y[end..]) {
+        if conjugate {
+            r += x.re * y.re + x.im * y.im;
+            i += x.re * y.im - x.im * y.re;
+        } else {
+            r += x.re * y.re - x.im * y.im;
+            i += x.re * y.im + x.im * y.re;
+        }
+    }
+    Complex32::new(r, i)
 }

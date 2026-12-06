@@ -127,8 +127,21 @@ pub fn gemv<T: MatrixScalar>(
             }
         }
     } else {
-        for (i, yi) in y.iter_mut().enumerate() {
-            let sum = crate::matrix::matrix_dot(a.row(i), x);
+        let mut first = 0;
+        if n >= 256 {
+            for block in y.chunks_exact_mut(4) {
+                let rows = std::array::from_fn(|r| a.row(first + r));
+                let Some(sums) = crate::matrix::four_row_dot(rows, x) else {
+                    break;
+                };
+                for (yi, sum) in block.iter_mut().zip(sums) {
+                    update_y(yi, alpha * sum, beta);
+                }
+                first += 4;
+            }
+        }
+        for (i, yi) in y[first..].iter_mut().enumerate() {
+            let sum = crate::matrix::matrix_dot(a.row(first + i), x);
             update_y(yi, alpha * sum, beta);
         }
     }

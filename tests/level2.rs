@@ -459,3 +459,17 @@ fn compact_row_major_layouts_match_reference_cblas() {
         }
     }
 }
+
+#[test]
+fn dense_gemv_handles_batched_rows_and_vector_tails() {
+    let (rows, cols, stride) = (9, 259, 262);
+    let data: Vec<f64> = (0..rows * stride).map(|i| (i % 13) as f64 - 6.0).collect();
+    let x: Vec<f64> = (0..cols).map(|i| (i % 7) as f64 - 3.0).collect();
+    let a = MatrixRef::with_stride(&data, rows, cols, stride).unwrap();
+    let mut y = [3.0; 9];
+    gemv(N, 2.0, a, &x, -0.5, &mut y).unwrap();
+    for (i, got) in y.into_iter().enumerate() {
+        let dot: f64 = a.row(i).iter().zip(&x).map(|(a, x)| a * x).sum();
+        assert_eq!(got, 2.0 * dot - 1.5);
+    }
+}

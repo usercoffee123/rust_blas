@@ -455,11 +455,16 @@ fn main() {
     #[cfg(all(feature = "reference-blas", not(feature = "openblas-bench")))]
     println!("CBLAS baseline: vendored Reference-LAPACK");
     println!("Level 3 medians of three samples. Triangular timings include RHS reset.");
-    for (m, k, n) in [(32, 32, 32), (127, 65, 129), (256, 256, 256)] {
+    for (m, k, n) in [
+        (32, 32, 32),
+        (127, 65, 129),
+        (256, 256, 256),
+        (512, 512, 512),
+    ] {
         let iterations = (8_000_000 / (m * k * n)).clamp(3, 128);
         println!("\nm={m}, k={k}, n={n}, iterations={iterations}");
         general(m, k, n, iterations);
-        if m == n && n == k {
+        if m == n && n == k && n <= 256 {
             structured(n, iterations);
         }
     }
