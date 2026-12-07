@@ -473,3 +473,32 @@ fn dense_gemv_handles_batched_rows_and_vector_tails() {
         assert_eq!(got, 2.0 * dot - 1.5);
     }
 }
+
+#[test]
+fn transposed_f64_tiles_match_row_order_with_padded_rows_and_tails() {
+    let (m, n, stride) = (11, 67, 72);
+    let mut storage = vec![f64::NAN; m * stride];
+    for i in 0..m {
+        for j in 0..n {
+            storage[i * stride + j] = ((i * 11 + j * 7) % 19) as f64 / 17. - 0.5;
+        }
+    }
+    let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+    let x: Vec<_> = (0..m).map(|i| i as f64 / 19. - 0.3).collect();
+    for op in [Transpose::Transpose, Transpose::ConjugateTranspose] {
+        for beta in [0., -0.3, 1.] {
+            let initial = if beta == 0. { f64::NAN } else { 0.37 };
+            let mut y = vec![initial; n];
+            let mut expected = vec![if beta == 0. { 0. } else { beta * initial }; n];
+            let alpha = 0.83;
+            for (i, &xi) in x.iter().enumerate() {
+                let ax = alpha * xi;
+                for (yi, &aij) in expected.iter_mut().zip(a.row(i)) {
+                    *yi += aij * ax;
+                }
+            }
+            gemv(op, alpha, a, &x, beta, &mut y).unwrap();
+            assert_eq!(y, expected);
+        }
+    }
+}

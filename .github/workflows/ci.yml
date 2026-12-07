@@ -16,7 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
-      - run: cargo test --locked --features sme
+      - run: cargo test --locked --features sme2-gemv
 
   reference-blas:
     name: Reference BLAS tests

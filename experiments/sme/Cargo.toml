@@ -10,3 +10,11 @@ path = "bench.rs"
 
 [dependencies]
 blas-rust = { path = "../..", features = ["sme"] }
+
+[features]
+sme2-gemv = ["blas-rust/sme2-gemv"]
+
+[[bin]]
+name = "blas-sme-gemv-experiment"
+path = "gemv.rs"
+required-features = ["sme2-gemv"]

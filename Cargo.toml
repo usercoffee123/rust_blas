@@ -15,6 +15,7 @@ blas-rust-sme = { path = "backends/sme", optional = true }
 
 [features]
 sme = ["dep:blas-rust-sme"]
+sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 openblas-bench = []
 reference-blas = []
 

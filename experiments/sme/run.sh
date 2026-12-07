@@ -10,8 +10,15 @@ openblas="${OPENBLAS_LIB:-$PWD/vendor/openblas/libopenblas.0.dylib}"
 [[ -f "$openblas" ]] || { echo "Build vendored OpenBLAS or set OPENBLAS_LIB" >&2; exit 1; }
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
+bin=blas-sme-experiment
+build_options=(--bin "$bin")
+if [[ "${1:-}" == --gemv ]]; then
+    bin=blas-sme-gemv-experiment
+    build_options=(--bin "$bin" --features sme2-gemv)
+    shift
+fi
 OPENBLAS_NUM_THREADS=1 DYLD_LIBRARY_PATH="$(dirname "$openblas")" \
     cargo rustc --offline --release --manifest-path experiments/sme/Cargo.toml \
-    --target-dir "$out/cargo" -- -C "link-arg=$openblas"
+    --target-dir "$out/cargo" "${build_options[@]}" -- -C "link-arg=$openblas"
 OPENBLAS_NUM_THREADS=1 DYLD_LIBRARY_PATH="$(dirname "$openblas")" \
-    "$out/cargo/release/blas-sme-experiment" "$@"
+    "$out/cargo/release/$bin" "$@"

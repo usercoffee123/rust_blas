@@ -120,6 +120,9 @@ pub fn gemv<T: MatrixScalar>(
 
     if transposed(trans) {
         scale_y(y, beta);
+        if crate::matrix::try_gemv_transposed(alpha, a, x, y) {
+            return Ok(());
+        }
         for (i, &xi) in x.iter().enumerate() {
             let ax = alpha * xi;
             for (yi, &aij) in y.iter_mut().zip(a.row(i)) {

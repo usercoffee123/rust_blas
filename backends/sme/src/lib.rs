@@ -1,5 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
-//! Opt-in, checked access to the Arm SME FP32 GEMM kernel.
+//! Opt-in, checked access to Arm SME matrix kernels.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
@@ -27,13 +27,28 @@ extern "C" {
     );
 }
 
+#[cfg(all(feature = "sme2-gemv", target_os = "macos", target_arch = "aarch64"))]
+extern "C" {
+    fn blas_sme2_f64_gemv_available() -> std::ffi::c_int;
+    fn blas_sme2_f64_gemv(
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f64,
+        a: *const f64,
+        x: *const f64,
+        beta: f64,
+        y: *mut f64,
+    ) -> std::ffi::c_int;
+}
+
 /// An operand or scratch buffer does not match the requested dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShapeMismatch;
 
 impl std::fmt::Display for ShapeMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SME GEMM buffer lengths do not match dimensions")
+        f.write_str("SME buffer lengths do not match dimensions")
     }
 }
 impl std::error::Error for ShapeMismatch {}
@@ -46,6 +61,8 @@ const MAX_GROUP_COLUMNS: usize = 1024;
 /// A handle to the optional Arm SME backend.
 pub struct Sme {
     grouped: bool,
+    #[cfg(feature = "sme2-gemv")]
+    gemv_f64: bool,
 }
 
 impl Sme {
@@ -58,10 +75,90 @@ impl Sme {
             if unsafe { sme_f32_available() } != 0 {
                 // SAFETY: RD-SVL is available after the OS SME check.
                 let grouped = unsafe { sme_grouped_available() } != 0;
-                return Some(Self { grouped });
+                // SAFETY: This function only queries OS feature flags.
+                #[cfg(feature = "sme2-gemv")]
+                let gemv_f64 = unsafe { blas_sme2_f64_gemv_available() } != 0;
+                return Some(Self {
+                    grouped,
+                    #[cfg(feature = "sme2-gemv")]
+                    gemv_f64,
+                });
             }
         }
         None
+    }
+
+    /// Whether macOS reports the SME2 and FP64 ZA instructions for GEMV.
+    #[cfg(feature = "sme2-gemv")]
+    pub fn supports_f64_gemv(&self) -> bool {
+        self.gemv_f64
+    }
+
+    /// Tries y = alpha × Aᵀ × x + beta × y for a row-major f64 matrix.
+    ///
+    /// Returns false without writing if the shape or hardware does not use
+    /// the accelerated kernel. Stride is measured in elements and the last
+    /// row need not have trailing padding. Fusing accumulation can round
+    /// differently from the portable kernel.
+    #[cfg(feature = "sme2-gemv")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemv_transposed(
+        &self,
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f64,
+        a: &[f64],
+        x: &[f64],
+        beta: f64,
+        y: &mut [f64],
+    ) -> Result<bool, ShapeMismatch> {
+        if x.len() != m || y.len() != n {
+            return Err(ShapeMismatch);
+        }
+        if m == 0 || n == 0 {
+            return Ok(false);
+        }
+        let required = (m - 1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(n));
+        if stride < n || required.is_none_or(|len| len > a.len()) {
+            return Err(ShapeMismatch);
+        }
+        // Keep short calls and matrices above the measured 32 MiB
+        // crossover on the portable path rather than paying the streaming
+        // mode switch or striding across a large working set.
+        const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        if !self.gemv_f64
+            || alpha == 0.
+            || n < 16
+            || !(4096..=MAX_ELEMENTS).contains(&m.saturating_mul(n))
+        {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // SAFETY: The OS reported SME2 and FP64 ZA support. The checked
+            // lengths cover all rows, x, and y. Borrows keep y disjoint.
+            // The native kernel checks its streaming width before accessing y.
+            Ok(unsafe {
+                blas_sme2_f64_gemv(
+                    m,
+                    n,
+                    stride,
+                    alpha,
+                    a.as_ptr(),
+                    x.as_ptr(),
+                    beta,
+                    y.as_mut_ptr(),
+                )
+            } != 0)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = beta;
+            Ok(false)
+        }
     }
 
     /// Recommended number of f32 elements for reusable B scratch.

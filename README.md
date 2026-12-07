@@ -189,6 +189,37 @@ Unsupported targets and CPUs return `None` from `Sme::detect()`.
 The native call lives in an optional backend crate, so this library still
 forbids `unsafe`. See the [correctness and performance results](experiments/sme/README.md).
 
+## Opt in to transposed FP64 GEMV on SME2
+
+Enable the `sme2-gemv` Cargo feature (it includes `sme`). The
+`mul_vec_into_with_sme` method uses the same named options as
+`mul_vec_into_with` and reports which path ran. Detect SME once if
+you will make repeated calls.
+
+```rust
+use blas_rust::{sme::Sme, GemvOptions, MatrixRef, Transpose};
+
+let data = [1.0_f64; 64 * 64];
+let a = MatrixRef::new(&data, 64, 64)?;
+let x = [1.0; 64];
+let mut y = [0.0; 64];
+let sme = Sme::detect();
+a.mul_vec_into_with_sme(
+    &x, &mut y,
+    GemvOptions { op: Transpose::Transpose, ..Default::default() },
+    sme.as_ref(),
+)?;
+assert_eq!(y, [64.0; 64]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+On arm64 macOS this feature requires Clang with SME2 ACLE support.
+The acceleration requires OS-reported SME2 and FP64 ZA support.
+Nontransposed products, unsupported hosts, and shapes outside the tuned
+range use portable Rust. Standard GEMV calls do not dispatch to SME2.
+The native kernel uses fused arithmetic, so rounding may differ.
+See the [per-shape benchmark](experiments/sme/README.md#transposed-fp64-gemv).
+
 ## Tests and benchmarks
 
 Run the test suite with `cargo test`. The basic Rust/scalar throughput

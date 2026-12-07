@@ -3,3 +3,6 @@ name = "blas-rust-sme"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[features]
+sme2-gemv = []

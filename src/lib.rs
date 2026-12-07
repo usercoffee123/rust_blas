@@ -102,6 +102,8 @@ pub use complex::{Complex32, Complex64};
 pub use matrix::{
     Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle,
 };
+#[cfg(feature = "sme2-gemv")]
+pub use ops::GemvBackend;
 pub use ops::{GemmOptions, GemvOptions, OperationError};
 use real::{d, s};
 pub use strided::{StrideError, Strided, StridedMut, StridedMutIter};

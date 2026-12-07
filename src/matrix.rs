@@ -201,6 +201,11 @@ view!(MatrixMut, &'a mut [T]);
 
 #[cfg(feature = "sme")]
 impl<'a, T> MatrixRef<'a, T> {
+    #[cfg(feature = "sme2-gemv")]
+    pub(crate) fn backing_slice(&self) -> &'a [T] {
+        self.data
+    }
+
     pub(crate) fn contiguous_data(&self) -> Option<&'a [T]> {
         if self.layout.stride == self.layout.cols {
             self.data.get(..self.rows().checked_mul(self.cols())?)
@@ -254,6 +259,14 @@ mod private {
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
             None
         }
+        fn gemv_transposed(
+            _alpha: Self,
+            _a: MatrixRef<'_, Self>,
+            _x: &[Self],
+            _y: &mut [Self],
+        ) -> bool {
+            false
+        }
         fn packed_gemm(
             _alpha: Self,
             _a: MatrixRef<'_, Self>,
@@ -300,6 +313,24 @@ mod private {
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f64(x, y)
+        }
+        fn gemv_transposed(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            x: &[Self],
+            y: &mut [Self],
+        ) -> bool {
+            // The four-way stream helped through the 16 MiB working sets
+            // in the M4 sweep. Keep the single-row stream for larger inputs.
+            const MAX_TILED_ELEMENTS: usize = 2 * 1024 * 1024;
+            if a.rows() < 4
+                || a.cols() < 32
+                || a.rows().saturating_mul(a.cols()) > MAX_TILED_ELEMENTS
+            {
+                return false;
+            }
+            simd::gemv_transposed_f64(alpha, a, x, y);
+            true
         }
         fn packed_gemm(
             alpha: Self,
@@ -360,6 +391,15 @@ pub(crate) fn matrix_dot_adjoint<T: MatrixScalar>(x: &[T], y: &[T]) -> T {
 #[inline]
 pub(crate) fn four_row_dot<T: MatrixScalar>(rows: [&[T]; 4], x: &[T]) -> Option<[T; 4]> {
     T::four_row_dot(rows, x)
+}
+
+pub(crate) fn try_gemv_transposed<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: &[T],
+    y: &mut [T],
+) -> bool {
+    T::gemv_transposed(alpha, a, x, y)
 }
 
 pub(crate) fn try_packed_gemm<T: MatrixScalar>(

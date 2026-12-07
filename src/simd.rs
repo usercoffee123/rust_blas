@@ -1,4 +1,4 @@
-use crate::{Complex32, Complex64};
+use crate::{Complex32, Complex64, MatrixRef};
 use wide::{f32x4, f64x2};
 
 #[inline]
@@ -68,6 +68,51 @@ pub(crate) fn axpy_f64(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
     for (xi, yi) in x[vector_len..].iter().zip(&mut y[vector_len..]) {
         *yi += alpha_value * *xi;
+    }
+}
+
+// Transposed, row-major GEMV is a series of scaled row updates. Keep
+// each output tile in registers for four updates before writing it back.
+pub(crate) fn gemv_transposed_f64(alpha: f64, a: MatrixRef<'_, f64>, x: &[f64], y: &mut [f64]) {
+    let mut weights = x.chunks_exact(4);
+    for (group, w) in weights.by_ref().enumerate() {
+        let row = group * 4;
+        let [r0, r1, r2, r3] = [a.row(row), a.row(row + 1), a.row(row + 2), a.row(row + 3)];
+        let [w0, w1, w2, w3] = [alpha * w[0], alpha * w[1], alpha * w[2], alpha * w[3]];
+        let [v0, v1, v2, v3] = [w0, w1, w2, w3].map(f64x2::splat);
+        let mut tiles = y.chunks_exact_mut(8);
+        for ((((out, r0), r1), r2), r3) in tiles
+            .by_ref()
+            .zip(r0.chunks_exact(8))
+            .zip(r1.chunks_exact(8))
+            .zip(r2.chunks_exact(8))
+            .zip(r3.chunks_exact(8))
+        {
+            for j in [0, 2, 4, 6] {
+                let mut acc = load_f64(&out[j..]);
+                acc += load_f64(&r0[j..]) * v0;
+                acc += load_f64(&r1[j..]) * v1;
+                acc += load_f64(&r2[j..]) * v2;
+                acc += load_f64(&r3[j..]) * v3;
+                store_f64(acc, &mut out[j..]);
+            }
+        }
+        let tail = tiles.into_remainder();
+        let first = a.cols() - tail.len();
+        for (j, out) in (first..).zip(tail) {
+            *out += r0[j] * w0;
+            *out += r1[j] * w1;
+            *out += r2[j] * w2;
+            *out += r3[j] * w3;
+        }
+    }
+    let remainder = weights.remainder();
+    let first = x.len() - remainder.len();
+    for (i, &xi) in (first..).zip(remainder) {
+        let ax = alpha * xi;
+        for (yi, &aij) in y.iter_mut().zip(a.row(i)) {
+            *yi += aij * ax;
+        }
     }
 }
 

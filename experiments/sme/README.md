@@ -272,3 +272,41 @@ Across two runs, the workspace at 4096³ took 91.34–97.06 ms versus
 90.93–91.68 ms using explicit scratch and 83.36–88.13 ms for OpenBLAS.
 The measured workspace difference varied between runs, so it should
 not be treated as a fixed wrapper overhead.
+
+## Transposed FP64 GEMV
+
+Run `bash experiments/sme/run.sh --gemv` on supported hardware. This
+benchmark uses the `sme2-gemv` Cargo feature and explicitly requests
+the opted-in backend through a checked matrix view. It reuses buffers,
+times each backend with one thread, and compares all output elements
+against portable Rust. The native kernel fuses FP64 updates in ZA and
+requires both SME2 and the optional FP64 ZA instruction support.
+See the [Arm architecture supplement](https://documentation-service.arm.com/static/6526e1bd9e189a266cef8412#page=177).
+
+The dispatch keeps the portable path for shapes below 4096 elements,
+above 32 MiB of logical data, or with output narrower than 16 elements.
+It also uses portable Rust on unsupported hosts and for nontransposed
+products. The tuned size limits come from the Apple M4 measurements.
+
+Second of two runs on Apple M4, median microseconds per call.
+
+| Rows × columns | Safe Rust | Opt-in | OpenBLAS | Opt-in path |
+| --- | ---: | ---: | ---: | --- |
+| 16 × 16 | 0.075 | 0.078 | 0.049 | Portable |
+| 32 × 32 | 0.087 | 0.089 | 0.165 | Portable |
+| 64 × 64 | 0.285 | 0.143 | 0.231 | SME2 |
+| 128 × 128 | 1.105 | 0.278 | 0.388 | SME2 |
+| 256 × 256 | 5.884 | 0.790 | 1.931 | SME2 |
+| 512 × 512 | 24.121 | 2.645 | 4.164 | SME2 |
+| 256 × 1024 | 23.108 | 2.686 | 4.226 | SME2 |
+| 1024 × 256 | 23.269 | 2.847 | 4.452 | SME2 |
+| 1024 × 1024 | 93.414 | 10.450 | 13.397 | SME2 |
+| 1025 × 1027 | 102.054 | 13.557 | 16.582 | SME2 |
+| 1536 × 1536 | 293.913 | 185.186 | 187.375 | SME2 |
+| 2048 × 2048 | 520.176 | 511.649 | 509.981 | SME2 |
+| 4096 × 4096 | 2097.627 | 2088.343 | 2333.091 | Portable |
+
+At 1024 × 1024 the opt-in path took 10.45–11.04 µs, versus
+13.40–13.96 µs for OpenBLAS. At 2048 × 2048 the two native paths
+were effectively tied. At 4096 × 4096 the requested opt-in path used
+portable Rust, so that row is not evidence of an SME2 speedup.

@@ -138,3 +138,25 @@ run. A separate matched test of left/upper SYMM fell from 26.93 to 1.41 ms
 at 256³ and from 221.83 to 13.33 ms at 512³. At those sizes, ordinary Rust
 GEMM takes about as long as the new SYMM path, so the shared double
 microkernel is the next place to look for a large speedup.
+
+## Transposed double-precision GEMV
+
+The safe row-major transposed GEMV path now batches four input rows per
+SIMD output tile, preserving accumulation order and reducing repeated
+loads and stores of y. The measured dispatch keeps the original row loop
+when the matrix's logical data exceeds 16 MiB. On Apple M4, the final
+matched probe reduced 1024 × 1024 from 130.55 to 92.86 µs. OpenBLAS took
+16.39 µs, with its SME2 kernel confirmed in the sample profile. At
+32 × 32, Rust took 0.089 µs against OpenBLAS at 0.152 µs. The 32 and
+128 MiB cases kept the original path because forced four-row tiling
+regressed in the size sweep. Sampling and CPU counters showed where the
+kernels ran and a higher processing bottleneck for forced tiling at
+32 MiB, but did not establish cache- or TLB-miss counts.
+
+## Opt-in SME2 transposed FP64 GEMV
+
+The new feature bypasses portable SIMD only when explicitly requested,
+with matching CPU features and an eligible shape. In two single-threaded
+M4 runs, 1024 × 1024 took 10.45–11.04 µs with SME2, versus 13.40–13.96 µs
+for OpenBLAS and about 94 µs for safe Rust. At 4096 × 4096 the dispatch
+keeps the faster portable path. See the [per-shape results](experiments/sme/README.md#transposed-fp64-gemv).
