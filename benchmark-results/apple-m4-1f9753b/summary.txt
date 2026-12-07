@@ -1,0 +1,88 @@
+openblas_level1 350
+size=256 21 24 5 0.99
+size=16384 15 24 11 0.96
+size=1048576 11 25 14 0.955
+size=2097152 6 25 19 0.94
+size=4194304 5 19 26 0.97
+size=8388608 2 17 31 0.975
+size=16777216 2 16 32 0.97
+size=2097152 s rotmg 0.25
+size=8388608 s rotmg 0.25
+size=256 s rotmg 0.27
+size=1048576 s rotmg 0.27
+size=16777216 s rotmg 0.27
+size=16384 s rotmg 0.28
+size=16384 s rotg 0.3
+size=1048576 s rotg 0.3
+size=1048576 z rotg 2.98
+size=16777216 z rotg 2.98
+size=4194304 z rotg 2.02
+size=1048576 c rotg 1.98
+size=2097152 c rotg 1.98
+size=256 c swap 1.57
+size=4194304 c dotc 1.56
+size=8388608 z rotg 1.51
+level2 36
+size=32x32 3 6 0 0.94
+size=128x128 5 3 1 1.12
+size=512x512 8 1 0 1.64
+size=1024x1024 6 2 1 2.23
+size=32x32 dgemv-t 0.53
+size=128x128 dtrsv 0.56
+size=1024x1024 dgbmv 0.56
+size=512x512 dgbmv 0.6
+size=32x32 dtrmv 0.63
+size=128x128 dgbmv 0.64
+size=32x32 dgbmv 0.65
+size=1024x1024 zhemv 0.66
+size=1024x1024 dgemv-t 6.97
+size=128x128 dgemv 5.95
+size=512x512 dgemv-t 5.29
+size=1024x1024 sgemv 4.18
+size=1024x1024 dgemv 3.7
+size=32x32 dsymv 3.4
+size=512x512 dgemv 3.4
+size=512x512 sgemv 3.16
+level3 84
+m=32, k=32, n=32 24 2 0 6.245
+m=127, k=65, n=129 16 0 0 15.73
+m=256, k=256, n=256 26 0 0 19.41
+m=512, k=512, n=512 16 0 0 25.31
+m=32, k=32, n=32 dtrsm 0.51
+m=32, k=32, n=32 dtrmm 0.71
+m=32, k=32, n=32 zherk 1.57
+m=32, k=32, n=32 dtrsm right 1.98
+m=32, k=32, n=32 dsyrk 2.06
+m=32, k=32, n=32 zher2k 2.31
+m=32, k=32, n=32 dsyr2k 2.37
+m=32, k=32, n=32 dtrmm right 3.3
+m=32, k=32, n=32 dsymm 99.49
+m=256, k=256, n=256 zhemm 75.65
+m=512, k=512, n=512 sgemm NT 52.29
+m=512, k=512, n=512 sgemm NN 48.7
+m=512, k=512, n=512 sgemm TN 48.11
+m=256, k=256, n=256 sgemm TN 47.75
+m=512, k=512, n=512 cgemm TN 46.84
+m=512, k=512, n=512 cgemm TT 45.31
+backend win/tie/loss vs OpenBLAS: level1_sustained safe (1, 1, 0) native (0, 0, 0)
+backend win/tie/loss vs OpenBLAS: openblas_level1 safe (150, 138, 62) native (0, 0, 0)
+backend win/tie/loss vs OpenBLAS: level2 safe (12, 2, 22) native (0, 0, 0)
+backend win/tie/loss vs OpenBLAS: level3 safe (2, 0, 82) native (0, 0, 0)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_reused safe (0, 0, 15) native (1, 1, 13)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_fresh safe (0, 0, 15) native (0, 1, 14)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_prepacked_a safe (0, 0, 15) native (9, 3, 3)
+backend win/tie/loss vs OpenBLAS: sme_gemv safe (2, 1, 10) native (8, 2, 0)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_original safe (0, 0, 0) native (0, 0, 7)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_allocate_b safe (0, 0, 0) native (0, 0, 7)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_reuse_b safe (0, 0, 0) native (0, 2, 5)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_workspace safe (0, 0, 0) native (1, 0, 6)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_256_columns safe (0, 0, 0) native (0, 0, 5)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_512_columns safe (0, 0, 0) native (0, 1, 4)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_grouped_1024_columns safe (0, 0, 0) native (0, 1, 4)
+backend win/tie/loss vs OpenBLAS: level1_basic safe (12, 8, 8) native (0, 0, 0)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_four_b_repack safe (0, 0, 0) native (0, 0, 4)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_four_b_pack_once_per_four safe (0, 0, 0) native (0, 1, 3)
+backend win/tie/loss vs OpenBLAS: sme_sgemm_four_b_already_prepared safe (0, 0, 0) native (3, 0, 1)
+backend win/tie/loss vs OpenBLAS: experimental_complex_one_shot safe (0, 0, 0) native (7, 3, 2)
+backend win/tie/loss vs OpenBLAS: experimental_complex_already_prepared safe (0, 0, 0) native (11, 0, 1)
+backend win/tie/loss vs OpenBLAS: experimental_triangular safe (0, 0, 0) native (0, 1, 9)

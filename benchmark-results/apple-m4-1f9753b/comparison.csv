@@ -1,0 +1,648 @@
+suite,shape,routine,safe_rust,native_sme,openblas,unit,openblas_speedup_vs_safe_rust,openblas_speedup_vs_native_sme
+level1_sustained,size=16777216,s iamax,0.059,,0.057,ns/element,1.02,
+level1_sustained,size=16777216,s nrm2,0.683,,0.942,ns/element,0.73,
+openblas_level1,size=256,s axpy,0.066,,0.073,ns/element,0.91,
+openblas_level1,size=256,s copy,0.051,,0.078,ns/element,0.65,
+openblas_level1,size=256,s swap,0.080,,0.099,ns/element,0.81,
+openblas_level1,size=256,s scal,0.052,,0.045,ns/element,1.15,
+openblas_level1,size=256,s dot,0.052,,0.060,ns/element,0.85,
+openblas_level1,size=256,s asum,0.043,,0.038,ns/element,1.15,
+openblas_level1,size=256,s nrm2,0.777,,0.794,ns/element,0.98,
+openblas_level1,size=256,s iamax,0.063,,0.123,ns/element,0.51,
+openblas_level1,size=256,s rot,0.101,,0.077,ns/element,1.32,
+openblas_level1,size=256,s rotg,1.447,,4.353,ns/call,0.33,
+openblas_level1,size=256,s rotm,0.087,,0.073,ns/element,1.19,
+openblas_level1,size=256,s rotmg,1.312,,4.784,ns/call,0.27,
+openblas_level1,size=256,d axpy,0.112,,0.098,ns/element,1.14,
+openblas_level1,size=256,d copy,0.083,,0.148,ns/element,0.56,
+openblas_level1,size=256,d swap,0.139,,0.215,ns/element,0.65,
+openblas_level1,size=256,d scal,0.089,,0.073,ns/element,1.22,
+openblas_level1,size=256,d dot,0.096,,0.112,ns/element,0.86,
+openblas_level1,size=256,d asum,0.083,,0.060,ns/element,1.38,
+openblas_level1,size=256,d nrm2,0.788,,0.790,ns/element,1.0,
+openblas_level1,size=256,d iamax,0.092,,0.116,ns/element,0.79,
+openblas_level1,size=256,d rot,0.196,,0.159,ns/element,1.23,
+openblas_level1,size=256,d rotg,1.858,,4.054,ns/call,0.46,
+openblas_level1,size=256,d rotm,0.156,,0.137,ns/element,1.14,
+openblas_level1,size=256,d rotmg,1.866,,4.392,ns/call,0.42,
+openblas_level1,size=256,sdsdot,0.125,,0.142,ns/element,0.88,
+openblas_level1,size=256,dsdot,0.117,,0.131,ns/element,0.89,
+openblas_level1,size=256,c axpy,0.219,,0.197,ns/element,1.11,
+openblas_level1,size=256,c copy,0.081,,0.149,ns/element,0.54,
+openblas_level1,size=256,c swap,0.323,,0.206,ns/element,1.57,
+openblas_level1,size=256,c scal,0.155,,0.165,ns/element,0.94,
+openblas_level1,size=256,c real-scal,0.087,,0.157,ns/element,0.55,
+openblas_level1,size=256,c dotu,0.169,,0.153,ns/element,1.1,
+openblas_level1,size=256,c dotc,0.174,,0.157,ns/element,1.11,
+openblas_level1,size=256,c asum,0.065,,0.073,ns/element,0.9,
+openblas_level1,size=256,c nrm2,1.344,,1.520,ns/element,0.88,
+openblas_level1,size=256,c iamax,0.142,,0.115,ns/element,1.23,
+openblas_level1,size=256,c rot,0.201,,0.140,ns/element,1.43,
+openblas_level1,size=256,c rotg,4.243,,4.204,ns/call,1.01,
+openblas_level1,size=256,z axpy,0.440,,0.380,ns/element,1.16,
+openblas_level1,size=256,z copy,0.152,,0.276,ns/element,0.55,
+openblas_level1,size=256,z swap,0.268,,0.396,ns/element,0.68,
+openblas_level1,size=256,z scal,0.317,,0.315,ns/element,1.01,
+openblas_level1,size=256,z real-scal,0.139,,0.319,ns/element,0.44,
+openblas_level1,size=256,z dotu,0.379,,0.291,ns/element,1.3,
+openblas_level1,size=256,z dotc,0.386,,0.294,ns/element,1.31,
+openblas_level1,size=256,z asum,0.127,,0.126,ns/element,1.01,
+openblas_level1,size=256,z nrm2,1.349,,1.534,ns/element,0.88,
+openblas_level1,size=256,z iamax,0.198,,0.151,ns/element,1.31,
+openblas_level1,size=256,z rot,0.386,,0.267,ns/element,1.45,
+openblas_level1,size=256,z rotg,5.277,,4.164,ns/call,1.27,
+openblas_level1,size=16384,s axpy,0.053,,0.080,ns/element,0.67,
+openblas_level1,size=16384,s copy,0.031,,0.070,ns/element,0.44,
+openblas_level1,size=16384,s swap,0.064,,0.159,ns/element,0.4,
+openblas_level1,size=16384,s scal,0.042,,0.040,ns/element,1.05,
+openblas_level1,size=16384,s dot,0.048,,0.054,ns/element,0.89,
+openblas_level1,size=16384,s asum,0.043,,0.031,ns/element,1.39,
+openblas_level1,size=16384,s nrm2,0.741,,0.878,ns/element,0.84,
+openblas_level1,size=16384,s iamax,0.044,,0.035,ns/element,1.29,
+openblas_level1,size=16384,s rot,0.094,,0.072,ns/element,1.3,
+openblas_level1,size=16384,s rotg,1.455,,4.836,ns/call,0.3,
+openblas_level1,size=16384,s rotm,0.066,,0.065,ns/element,1.01,
+openblas_level1,size=16384,s rotmg,1.310,,4.711,ns/call,0.28,
+openblas_level1,size=16384,d axpy,0.165,,0.180,ns/element,0.92,
+openblas_level1,size=16384,d copy,0.065,,0.125,ns/element,0.52,
+openblas_level1,size=16384,d swap,0.211,,0.421,ns/element,0.5,
+openblas_level1,size=16384,d scal,0.084,,0.073,ns/element,1.14,
+openblas_level1,size=16384,d dot,0.133,,0.139,ns/element,0.96,
+openblas_level1,size=16384,d asum,0.086,,0.061,ns/element,1.4,
+openblas_level1,size=16384,d nrm2,0.723,,0.869,ns/element,0.83,
+openblas_level1,size=16384,d iamax,0.078,,0.069,ns/element,1.13,
+openblas_level1,size=16384,d rot,0.225,,0.272,ns/element,0.83,
+openblas_level1,size=16384,d rotg,1.857,,4.107,ns/call,0.45,
+openblas_level1,size=16384,d rotm,0.225,,0.223,ns/element,1.01,
+openblas_level1,size=16384,d rotmg,1.990,,4.380,ns/call,0.45,
+openblas_level1,size=16384,sdsdot,0.124,,0.168,ns/element,0.74,
+openblas_level1,size=16384,dsdot,0.123,,0.170,ns/element,0.72,
+openblas_level1,size=16384,c axpy,0.215,,0.201,ns/element,1.07,
+openblas_level1,size=16384,c copy,0.064,,0.123,ns/element,0.52,
+openblas_level1,size=16384,c swap,0.333,,0.374,ns/element,0.89,
+openblas_level1,size=16384,c scal,0.154,,0.157,ns/element,0.98,
+openblas_level1,size=16384,c real-scal,0.069,,0.156,ns/element,0.44,
+openblas_level1,size=16384,c dotu,0.155,,0.145,ns/element,1.07,
+openblas_level1,size=16384,c dotc,0.155,,0.144,ns/element,1.08,
+openblas_level1,size=16384,c asum,0.062,,0.062,ns/element,1.01,
+openblas_level1,size=16384,c nrm2,1.366,,1.708,ns/element,0.8,
+openblas_level1,size=16384,c iamax,0.076,,0.066,ns/element,1.16,
+openblas_level1,size=16384,c rot,0.216,,0.224,ns/element,0.96,
+openblas_level1,size=16384,c rotg,4.355,,4.270,ns/call,1.02,
+openblas_level1,size=16384,z axpy,0.437,,0.368,ns/element,1.19,
+openblas_level1,size=16384,z copy,0.180,,0.263,ns/element,0.68,
+openblas_level1,size=16384,z swap,0.441,,0.794,ns/element,0.56,
+openblas_level1,size=16384,z scal,0.312,,0.313,ns/element,1.0,
+openblas_level1,size=16384,z real-scal,0.222,,0.312,ns/element,0.71,
+openblas_level1,size=16384,z dotu,0.377,,0.290,ns/element,1.3,
+openblas_level1,size=16384,z dotc,0.376,,0.290,ns/element,1.3,
+openblas_level1,size=16384,z asum,0.137,,0.141,ns/element,0.97,
+openblas_level1,size=16384,z nrm2,1.390,,1.702,ns/element,0.82,
+openblas_level1,size=16384,z iamax,0.176,,0.142,ns/element,1.24,
+openblas_level1,size=16384,z rot,0.506,,0.510,ns/element,0.99,
+openblas_level1,size=16384,z rotg,6.148,,4.268,ns/call,1.44,
+openblas_level1,size=1048576,s axpy,0.094,,0.121,ns/element,0.77,
+openblas_level1,size=1048576,s copy,0.060,,0.077,ns/element,0.78,
+openblas_level1,size=1048576,s swap,0.137,,0.175,ns/element,0.78,
+openblas_level1,size=1048576,s scal,0.057,,0.065,ns/element,0.88,
+openblas_level1,size=1048576,s dot,0.067,,0.071,ns/element,0.94,
+openblas_level1,size=1048576,s asum,0.044,,0.035,ns/element,1.24,
+openblas_level1,size=1048576,s nrm2,0.728,,0.889,ns/element,0.82,
+openblas_level1,size=1048576,s iamax,0.046,,0.039,ns/element,1.16,
+openblas_level1,size=1048576,s rot,0.116,,0.117,ns/element,0.99,
+openblas_level1,size=1048576,s rotg,1.450,,4.821,ns/call,0.3,
+openblas_level1,size=1048576,s rotm,0.113,,0.113,ns/element,1.0,
+openblas_level1,size=1048576,s rotmg,1.311,,4.927,ns/call,0.27,
+openblas_level1,size=1048576,d axpy,0.164,,0.180,ns/element,0.91,
+openblas_level1,size=1048576,d copy,0.102,,0.123,ns/element,0.83,
+openblas_level1,size=1048576,d swap,0.221,,0.373,ns/element,0.59,
+openblas_level1,size=1048576,d scal,0.117,,0.121,ns/element,0.97,
+openblas_level1,size=1048576,d dot,0.133,,0.147,ns/element,0.9,
+openblas_level1,size=1048576,d asum,0.090,,0.070,ns/element,1.28,
+openblas_level1,size=1048576,d nrm2,0.745,,0.873,ns/element,0.85,
+openblas_level1,size=1048576,d iamax,0.079,,0.075,ns/element,1.05,
+openblas_level1,size=1048576,d rot,0.233,,0.269,ns/element,0.87,
+openblas_level1,size=1048576,d rotg,1.875,,3.910,ns/call,0.48,
+openblas_level1,size=1048576,d rotm,0.229,,0.228,ns/element,1.0,
+openblas_level1,size=1048576,d rotmg,1.990,,4.357,ns/call,0.46,
+openblas_level1,size=1048576,sdsdot,0.126,,0.174,ns/element,0.73,
+openblas_level1,size=1048576,dsdot,0.124,,0.171,ns/element,0.72,
+openblas_level1,size=1048576,c axpy,0.218,,0.215,ns/element,1.01,
+openblas_level1,size=1048576,c copy,0.106,,0.122,ns/element,0.86,
+openblas_level1,size=1048576,c swap,0.362,,0.372,ns/element,0.97,
+openblas_level1,size=1048576,c scal,0.157,,0.161,ns/element,0.97,
+openblas_level1,size=1048576,c real-scal,0.109,,0.158,ns/element,0.69,
+openblas_level1,size=1048576,c dotu,0.160,,0.176,ns/element,0.91,
+openblas_level1,size=1048576,c dotc,0.168,,0.171,ns/element,0.98,
+openblas_level1,size=1048576,c asum,0.077,,0.071,ns/element,1.09,
+openblas_level1,size=1048576,c nrm2,1.345,,1.716,ns/element,0.78,
+openblas_level1,size=1048576,c iamax,0.077,,0.075,ns/element,1.02,
+openblas_level1,size=1048576,c rot,0.233,,0.235,ns/element,0.99,
+openblas_level1,size=1048576,c rotg,10.375,,5.250,ns/call,1.98,
+openblas_level1,size=1048576,z axpy,0.452,,0.428,ns/element,1.06,
+openblas_level1,size=1048576,z copy,0.269,,0.272,ns/element,0.99,
+openblas_level1,size=1048576,z swap,0.532,,0.769,ns/element,0.69,
+openblas_level1,size=1048576,z scal,0.327,,0.324,ns/element,1.01,
+openblas_level1,size=1048576,z real-scal,0.233,,0.337,ns/element,0.69,
+openblas_level1,size=1048576,z dotu,0.385,,0.344,ns/element,1.12,
+openblas_level1,size=1048576,z dotc,0.383,,0.348,ns/element,1.1,
+openblas_level1,size=1048576,z asum,0.171,,0.157,ns/element,1.09,
+openblas_level1,size=1048576,z nrm2,1.487,,1.831,ns/element,0.81,
+openblas_level1,size=1048576,z iamax,0.178,,0.155,ns/element,1.14,
+openblas_level1,size=1048576,z rot,0.537,,0.518,ns/element,1.04,
+openblas_level1,size=1048576,z rotg,15.625,,5.250,ns/call,2.98,
+openblas_level1,size=2097152,s axpy,0.083,,0.105,ns/element,0.79,
+openblas_level1,size=2097152,s copy,0.052,,0.061,ns/element,0.84,
+openblas_level1,size=2097152,s swap,0.111,,0.179,ns/element,0.62,
+openblas_level1,size=2097152,s scal,0.058,,0.064,ns/element,0.91,
+openblas_level1,size=2097152,s dot,0.070,,0.078,ns/element,0.9,
+openblas_level1,size=2097152,s asum,0.045,,0.036,ns/element,1.25,
+openblas_level1,size=2097152,s nrm2,0.722,,0.878,ns/element,0.82,
+openblas_level1,size=2097152,s iamax,0.046,,0.039,ns/element,1.16,
+openblas_level1,size=2097152,s rot,0.118,,0.120,ns/element,0.99,
+openblas_level1,size=2097152,s rotg,1.449,,4.744,ns/call,0.31,
+openblas_level1,size=2097152,s rotm,0.111,,0.114,ns/element,0.98,
+openblas_level1,size=2097152,s rotmg,1.188,,4.785,ns/call,0.25,
+openblas_level1,size=2097152,d axpy,0.194,,0.216,ns/element,0.9,
+openblas_level1,size=2097152,d copy,0.140,,0.136,ns/element,1.03,
+openblas_level1,size=2097152,d swap,0.253,,0.383,ns/element,0.66,
+openblas_level1,size=2097152,d scal,0.125,,0.125,ns/element,0.99,
+openblas_level1,size=2097152,d dot,0.161,,0.158,ns/element,1.02,
+openblas_level1,size=2097152,d asum,0.094,,0.083,ns/element,1.14,
+openblas_level1,size=2097152,d nrm2,0.714,,0.885,ns/element,0.81,
+openblas_level1,size=2097152,d iamax,0.080,,0.082,ns/element,0.97,
+openblas_level1,size=2097152,d rot,0.260,,0.306,ns/element,0.85,
+openblas_level1,size=2097152,d rotg,1.921,,4.073,ns/call,0.47,
+openblas_level1,size=2097152,d rotm,0.270,,0.283,ns/element,0.95,
+openblas_level1,size=2097152,d rotmg,1.984,,4.461,ns/call,0.44,
+openblas_level1,size=2097152,sdsdot,0.124,,0.187,ns/element,0.67,
+openblas_level1,size=2097152,dsdot,0.125,,0.178,ns/element,0.7,
+openblas_level1,size=2097152,c axpy,0.240,,0.241,ns/element,0.99,
+openblas_level1,size=2097152,c copy,0.155,,0.142,ns/element,1.1,
+openblas_level1,size=2097152,c swap,0.371,,0.390,ns/element,0.95,
+openblas_level1,size=2097152,c scal,0.166,,0.167,ns/element,0.99,
+openblas_level1,size=2097152,c real-scal,0.115,,0.166,ns/element,0.7,
+openblas_level1,size=2097152,c dotu,0.163,,0.176,ns/element,0.93,
+openblas_level1,size=2097152,c dotc,0.160,,0.176,ns/element,0.91,
+openblas_level1,size=2097152,c asum,0.089,,0.078,ns/element,1.13,
+openblas_level1,size=2097152,c nrm2,1.421,,1.729,ns/element,0.82,
+openblas_level1,size=2097152,c iamax,0.081,,0.078,ns/element,1.03,
+openblas_level1,size=2097152,c rot,0.277,,0.268,ns/element,1.03,
+openblas_level1,size=2097152,c rotg,10.375,,5.250,ns/call,1.98,
+openblas_level1,size=2097152,z axpy,0.495,,0.475,ns/element,1.04,
+openblas_level1,size=2097152,z copy,0.344,,0.350,ns/element,0.98,
+openblas_level1,size=2097152,z swap,0.616,,0.758,ns/element,0.81,
+openblas_level1,size=2097152,z scal,0.355,,0.360,ns/element,0.98,
+openblas_level1,size=2097152,z real-scal,0.301,,0.354,ns/element,0.85,
+openblas_level1,size=2097152,z dotu,0.427,,0.421,ns/element,1.01,
+openblas_level1,size=2097152,z dotc,0.407,,0.397,ns/element,1.03,
+openblas_level1,size=2097152,z asum,0.200,,0.222,ns/element,0.9,
+openblas_level1,size=2097152,z nrm2,1.411,,1.743,ns/element,0.81,
+openblas_level1,size=2097152,z iamax,0.206,,0.222,ns/element,0.93,
+openblas_level1,size=2097152,z rot,0.595,,0.589,ns/element,1.01,
+openblas_level1,size=2097152,z rotg,5.250,,5.250,ns/call,1.0,
+openblas_level1,size=4194304,s axpy,0.100,,0.114,ns/element,0.87,
+openblas_level1,size=4194304,s copy,0.073,,0.075,ns/element,0.97,
+openblas_level1,size=4194304,s swap,0.136,,0.193,ns/element,0.7,
+openblas_level1,size=4194304,s scal,0.063,,0.075,ns/element,0.85,
+openblas_level1,size=4194304,s dot,0.088,,0.086,ns/element,1.03,
+openblas_level1,size=4194304,s asum,0.047,,0.040,ns/element,1.17,
+openblas_level1,size=4194304,s nrm2,0.756,,0.891,ns/element,0.85,
+openblas_level1,size=4194304,s iamax,0.047,,0.041,ns/element,1.13,
+openblas_level1,size=4194304,s rot,0.135,,0.134,ns/element,1.01,
+openblas_level1,size=4194304,s rotg,1.448,,4.864,ns/call,0.3,
+openblas_level1,size=4194304,s rotm,0.130,,0.133,ns/element,0.97,
+openblas_level1,size=4194304,s rotmg,1.188,,4.009,ns/call,0.3,
+openblas_level1,size=4194304,d axpy,0.221,,0.225,ns/element,0.98,
+openblas_level1,size=4194304,d copy,0.161,,0.167,ns/element,0.97,
+openblas_level1,size=4194304,d swap,0.286,,0.376,ns/element,0.76,
+openblas_level1,size=4194304,d scal,0.139,,0.140,ns/element,0.99,
+openblas_level1,size=4194304,d dot,0.214,,0.212,ns/element,1.01,
+openblas_level1,size=4194304,d asum,0.099,,0.108,ns/element,0.92,
+openblas_level1,size=4194304,d nrm2,0.734,,0.885,ns/element,0.83,
+openblas_level1,size=4194304,d iamax,0.111,,0.110,ns/element,1.01,
+openblas_level1,size=4194304,d rot,0.303,,0.303,ns/element,1.0,
+openblas_level1,size=4194304,d rotg,1.858,,4.283,ns/call,0.43,
+openblas_level1,size=4194304,d rotm,0.296,,0.310,ns/element,0.96,
+openblas_level1,size=4194304,d rotmg,1.850,,4.416,ns/call,0.42,
+openblas_level1,size=4194304,sdsdot,0.128,,0.198,ns/element,0.65,
+openblas_level1,size=4194304,dsdot,0.132,,0.186,ns/element,0.71,
+openblas_level1,size=4194304,c axpy,0.245,,0.247,ns/element,0.99,
+openblas_level1,size=4194304,c copy,0.173,,0.166,ns/element,1.04,
+openblas_level1,size=4194304,c swap,0.357,,0.378,ns/element,0.95,
+openblas_level1,size=4194304,c scal,0.172,,0.171,ns/element,1.01,
+openblas_level1,size=4194304,c real-scal,0.142,,0.174,ns/element,0.82,
+openblas_level1,size=4194304,c dotu,0.205,,0.197,ns/element,1.04,
+openblas_level1,size=4194304,c dotc,0.306,,0.197,ns/element,1.56,
+openblas_level1,size=4194304,c asum,0.095,,0.109,ns/element,0.87,
+openblas_level1,size=4194304,c nrm2,1.401,,1.751,ns/element,0.8,
+openblas_level1,size=4194304,c iamax,0.096,,0.107,ns/element,0.9,
+openblas_level1,size=4194304,c rot,0.302,,0.310,ns/element,0.97,
+openblas_level1,size=4194304,c rotg,10.375,,10.375,ns/call,1.0,
+openblas_level1,size=4194304,z axpy,0.521,,0.491,ns/element,1.06,
+openblas_level1,size=4194304,z copy,0.351,,0.371,ns/element,0.95,
+openblas_level1,size=4194304,z swap,0.678,,0.768,ns/element,0.88,
+openblas_level1,size=4194304,z scal,0.363,,0.373,ns/element,0.97,
+openblas_level1,size=4194304,z real-scal,0.373,,0.389,ns/element,0.96,
+openblas_level1,size=4194304,z dotu,0.471,,0.485,ns/element,0.97,
+openblas_level1,size=4194304,z dotc,0.466,,0.477,ns/element,0.98,
+openblas_level1,size=4194304,z asum,0.243,,0.239,ns/element,1.01,
+openblas_level1,size=4194304,z nrm2,1.423,,1.777,ns/element,0.8,
+openblas_level1,size=4194304,z iamax,0.226,,0.233,ns/element,0.97,
+openblas_level1,size=4194304,z rot,0.622,,0.641,ns/element,0.97,
+openblas_level1,size=4194304,z rotg,10.375,,5.125,ns/call,2.02,
+openblas_level1,size=8388608,s axpy,0.127,,0.127,ns/element,1.0,
+openblas_level1,size=8388608,s copy,0.091,,0.087,ns/element,1.04,
+openblas_level1,size=8388608,s swap,0.149,,0.196,ns/element,0.76,
+openblas_level1,size=8388608,s scal,0.074,,0.077,ns/element,0.96,
+openblas_level1,size=8388608,s dot,0.112,,0.109,ns/element,1.03,
+openblas_level1,size=8388608,s asum,0.055,,0.058,ns/element,0.95,
+openblas_level1,size=8388608,s nrm2,0.754,,0.906,ns/element,0.83,
+openblas_level1,size=8388608,s iamax,0.051,,0.053,ns/element,0.97,
+openblas_level1,size=8388608,s rot,0.147,,0.146,ns/element,1.0,
+openblas_level1,size=8388608,s rotg,1.450,,4.733,ns/call,0.31,
+openblas_level1,size=8388608,s rotm,0.148,,0.152,ns/element,0.97,
+openblas_level1,size=8388608,s rotmg,1.316,,5.269,ns/call,0.25,
+openblas_level1,size=8388608,d axpy,0.252,,0.256,ns/element,0.99,
+openblas_level1,size=8388608,d copy,0.175,,0.179,ns/element,0.98,
+openblas_level1,size=8388608,d swap,0.318,,0.381,ns/element,0.84,
+openblas_level1,size=8388608,d scal,0.170,,0.171,ns/element,0.99,
+openblas_level1,size=8388608,d dot,0.221,,0.221,ns/element,1.0,
+openblas_level1,size=8388608,d asum,0.113,,0.113,ns/element,1.0,
+openblas_level1,size=8388608,d nrm2,0.737,,0.901,ns/element,0.82,
+openblas_level1,size=8388608,d iamax,0.113,,0.114,ns/element,0.99,
+openblas_level1,size=8388608,d rot,0.332,,0.333,ns/element,0.99,
+openblas_level1,size=8388608,d rotg,1.859,,4.442,ns/call,0.42,
+openblas_level1,size=8388608,d rotm,0.403,,0.382,ns/element,1.06,
+openblas_level1,size=8388608,d rotmg,1.986,,4.353,ns/call,0.46,
+openblas_level1,size=8388608,sdsdot,0.128,,0.186,ns/element,0.69,
+openblas_level1,size=8388608,dsdot,0.125,,0.183,ns/element,0.68,
+openblas_level1,size=8388608,c axpy,0.253,,0.258,ns/element,0.98,
+openblas_level1,size=8388608,c copy,0.176,,0.189,ns/element,0.93,
+openblas_level1,size=8388608,c swap,0.369,,0.387,ns/element,0.96,
+openblas_level1,size=8388608,c scal,0.184,,0.183,ns/element,1.01,
+openblas_level1,size=8388608,c real-scal,0.172,,0.192,ns/element,0.89,
+openblas_level1,size=8388608,c dotu,0.225,,0.226,ns/element,1.0,
+openblas_level1,size=8388608,c dotc,0.224,,0.224,ns/element,1.0,
+openblas_level1,size=8388608,c asum,0.114,,0.120,ns/element,0.95,
+openblas_level1,size=8388608,c nrm2,1.412,,1.746,ns/element,0.81,
+openblas_level1,size=8388608,c iamax,0.111,,0.112,ns/element,0.99,
+openblas_level1,size=8388608,c rot,0.311,,0.320,ns/element,0.97,
+openblas_level1,size=8388608,c rotg,10.375,,10.375,ns/call,1.0,
+openblas_level1,size=8388608,z axpy,0.522,,0.504,ns/element,1.04,
+openblas_level1,size=8388608,z copy,0.355,,0.375,ns/element,0.95,
+openblas_level1,size=8388608,z swap,0.749,,0.794,ns/element,0.94,
+openblas_level1,size=8388608,z scal,0.384,,0.383,ns/element,1.0,
+openblas_level1,size=8388608,z real-scal,0.364,,0.389,ns/element,0.94,
+openblas_level1,size=8388608,z dotu,0.491,,0.491,ns/element,1.0,
+openblas_level1,size=8388608,z dotc,0.457,,0.441,ns/element,1.04,
+openblas_level1,size=8388608,z asum,0.230,,0.250,ns/element,0.92,
+openblas_level1,size=8388608,z nrm2,1.467,,1.785,ns/element,0.82,
+openblas_level1,size=8388608,z iamax,0.229,,0.233,ns/element,0.98,
+openblas_level1,size=8388608,z rot,0.669,,0.656,ns/element,1.02,
+openblas_level1,size=8388608,z rotg,15.625,,10.375,ns/call,1.51,
+openblas_level1,size=16777216,s axpy,0.125,,0.130,ns/element,0.97,
+openblas_level1,size=16777216,s copy,0.087,,0.089,ns/element,0.97,
+openblas_level1,size=16777216,s swap,0.156,,0.190,ns/element,0.82,
+openblas_level1,size=16777216,s scal,0.082,,0.085,ns/element,0.97,
+openblas_level1,size=16777216,s dot,0.111,,0.115,ns/element,0.97,
+openblas_level1,size=16777216,s asum,0.060,,0.061,ns/element,0.99,
+openblas_level1,size=16777216,s nrm2,0.769,,0.929,ns/element,0.83,
+openblas_level1,size=16777216,s iamax,0.057,,0.058,ns/element,0.99,
+openblas_level1,size=16777216,s rot,0.157,,0.157,ns/element,1.0,
+openblas_level1,size=16777216,s rotg,1.448,,4.760,ns/call,0.3,
+openblas_level1,size=16777216,s rotm,0.161,,0.155,ns/element,1.04,
+openblas_level1,size=16777216,s rotmg,1.313,,4.824,ns/call,0.27,
+openblas_level1,size=16777216,d axpy,0.258,,0.279,ns/element,0.92,
+openblas_level1,size=16777216,d copy,0.185,,0.191,ns/element,0.97,
+openblas_level1,size=16777216,d swap,0.353,,0.389,ns/element,0.91,
+openblas_level1,size=16777216,d scal,0.207,,0.197,ns/element,1.05,
+openblas_level1,size=16777216,d dot,0.233,,0.235,ns/element,0.99,
+openblas_level1,size=16777216,d asum,0.122,,0.123,ns/element,0.99,
+openblas_level1,size=16777216,d nrm2,0.748,,0.936,ns/element,0.8,
+openblas_level1,size=16777216,d iamax,0.130,,0.131,ns/element,1.0,
+openblas_level1,size=16777216,d rot,0.321,,0.315,ns/element,1.02,
+openblas_level1,size=16777216,d rotg,1.858,,4.274,ns/call,0.43,
+openblas_level1,size=16777216,d rotm,0.320,,0.329,ns/element,0.97,
+openblas_level1,size=16777216,d rotmg,1.993,,4.538,ns/call,0.44,
+openblas_level1,size=16777216,sdsdot,0.125,,0.185,ns/element,0.68,
+openblas_level1,size=16777216,dsdot,0.124,,0.180,ns/element,0.69,
+openblas_level1,size=16777216,c axpy,0.257,,0.254,ns/element,1.01,
+openblas_level1,size=16777216,c copy,0.174,,0.179,ns/element,0.97,
+openblas_level1,size=16777216,c swap,0.360,,0.381,ns/element,0.94,
+openblas_level1,size=16777216,c scal,0.186,,0.185,ns/element,1.01,
+openblas_level1,size=16777216,c real-scal,0.180,,0.187,ns/element,0.96,
+openblas_level1,size=16777216,c dotu,0.222,,0.221,ns/element,1.0,
+openblas_level1,size=16777216,c dotc,0.221,,0.222,ns/element,1.0,
+openblas_level1,size=16777216,c asum,0.115,,0.116,ns/element,1.0,
+openblas_level1,size=16777216,c nrm2,1.447,,1.755,ns/element,0.82,
+openblas_level1,size=16777216,c iamax,0.115,,0.116,ns/element,0.99,
+openblas_level1,size=16777216,c rot,0.326,,0.325,ns/element,1.0,
+openblas_level1,size=16777216,c rotg,5.250,,5.125,ns/call,1.02,
+openblas_level1,size=16777216,z axpy,0.649,,0.549,ns/element,1.18,
+openblas_level1,size=16777216,z copy,0.364,,0.432,ns/element,0.84,
+openblas_level1,size=16777216,z swap,0.743,,0.793,ns/element,0.94,
+openblas_level1,size=16777216,z scal,0.384,,0.379,ns/element,1.01,
+openblas_level1,size=16777216,z real-scal,0.366,,0.378,ns/element,0.97,
+openblas_level1,size=16777216,z dotu,0.461,,0.445,ns/element,1.04,
+openblas_level1,size=16777216,z dotc,0.444,,0.451,ns/element,0.98,
+openblas_level1,size=16777216,z asum,0.242,,0.236,ns/element,1.03,
+openblas_level1,size=16777216,z nrm2,1.487,,1.814,ns/element,0.82,
+openblas_level1,size=16777216,z iamax,0.232,,0.238,ns/element,0.97,
+openblas_level1,size=16777216,z rot,0.669,,0.669,ns/element,1.0,
+openblas_level1,size=16777216,z rotg,15.625,,5.250,ns/call,2.98,
+level2,size=32x32,sgemv,107.3,,64.1,ns/call,1.67,
+level2,size=32x32,dgemv,239.9,,92.8,ns/call,2.58,
+level2,size=32x32,dgemv-t,97.6,,184.6,ns/call,0.53,
+level2,size=32x32,dgbmv,128.9,,197.8,ns/call,0.65,
+level2,size=32x32,dsymv,264.4,,77.8,ns/call,3.4,
+level2,size=32x32,zhemv,516.3,,550.5,ns/call,0.94,
+level2,size=32x32,dtrmv,151.4,,239.2,ns/call,0.63,
+level2,size=32x32,dtrsv,390.0,,546.6,ns/call,0.71,
+level2,size=32x32,dger,98.8,,105.1,ns/call,0.94,
+level2,size=128x128,sgemv,902.8,,422.6,ns/call,2.14,
+level2,size=128x128,dgemv,2424.6,,407.4,ns/call,5.95,
+level2,size=128x128,dgemv-t,1063.7,,439.6,ns/call,2.42,
+level2,size=128x128,dgbmv,409.2,,639.7,ns/call,0.64,
+level2,size=128x128,dsymv,2150.4,,778.6,ns/call,2.76,
+level2,size=128x128,zhemv,7309.9,,6549.0,ns/call,1.12,
+level2,size=128x128,dtrmv,1428.4,,2023.6,ns/call,0.71,
+level2,size=128x128,dtrsv,2219.2,,3947.6,ns/call,0.56,
+level2,size=128x128,dger,1493.3,,1492.2,ns/call,1.0,
+level2,size=512x512,sgemv,13356.9,,4222.2,ns/call,3.16,
+level2,size=512x512,dgemv,23883.3,,7022.2,ns/call,3.4,
+level2,size=512x512,dgemv-t,22095.8,,4179.2,ns/call,5.29,
+level2,size=512x512,dgbmv,1434.7,,2400.0,ns/call,0.6,
+level2,size=512x512,dsymv,37279.2,,14709.7,ns/call,2.53,
+level2,size=512x512,zhemv,118830.5,,103372.2,ns/call,1.15,
+level2,size=512x512,dtrmv,21601.4,,13170.8,ns/call,1.64,
+level2,size=512x512,dtrsv,22872.2,,20113.9,ns/call,1.14,
+level2,size=512x512,dger,39301.4,,36409.7,ns/call,1.08,
+level2,size=1024x1024,sgemv,54192.8,,12974.0,ns/call,4.18,
+level2,size=1024x1024,dgemv,92744.9,,25088.6,ns/call,3.7,
+level2,size=1024x1024,dgemv-t,92447.9,,13260.4,ns/call,6.97,
+level2,size=1024x1024,dgbmv,3140.6,,5598.9,ns/call,0.56,
+level2,size=1024x1024,dsymv,135406.2,,57833.2,ns/call,2.34,
+level2,size=1024x1024,zhemv,478427.0,,724843.8,ns/call,0.66,
+level2,size=1024x1024,dtrmv,82416.6,,36947.9,ns/call,2.23,
+level2,size=1024x1024,dtrsv,84713.5,,50484.4,ns/call,1.68,
+level2,size=1024x1024,dger,159182.4,,151395.8,ns/call,1.05,
+level3,"m=32, k=32, n=32",sgemm NN,22.08,,377.73,GFLOP/s,17.11,
+level3,"m=32, k=32, n=32",sgemm NT,14.25,,245.22,GFLOP/s,17.21,
+level3,"m=32, k=32, n=32",sgemm TN,23.90,,330.04,GFLOP/s,13.81,
+level3,"m=32, k=32, n=32",sgemm TT,25.93,,279.62,GFLOP/s,10.78,
+level3,"m=32, k=32, n=32",dgemm NN,14.31,,157.90,GFLOP/s,11.03,
+level3,"m=32, k=32, n=32",dgemm NT,10.07,,135.67,GFLOP/s,13.47,
+level3,"m=32, k=32, n=32",dgemm TN,14.21,,214.18,GFLOP/s,15.07,
+level3,"m=32, k=32, n=32",dgemm TT,17.38,,168.90,GFLOP/s,9.72,
+level3,"m=32, k=32, n=32",cgemm NN,26.66,,192.56,GFLOP/s,7.22,
+level3,"m=32, k=32, n=32",cgemm NT,28.44,,177.54,GFLOP/s,6.24,
+level3,"m=32, k=32, n=32",cgemm TN,27.13,,140.57,GFLOP/s,5.18,
+level3,"m=32, k=32, n=32",cgemm TT,27.50,,141.46,GFLOP/s,5.14,
+level3,"m=32, k=32, n=32",zgemm NN,13.83,,89.66,GFLOP/s,6.48,
+level3,"m=32, k=32, n=32",zgemm NT,19.91,,84.90,GFLOP/s,4.26,
+level3,"m=32, k=32, n=32",zgemm TN,13.85,,86.64,GFLOP/s,6.25,
+level3,"m=32, k=32, n=32",zgemm TT,14.66,,84.30,GFLOP/s,5.75,
+level3,"m=32, k=32, n=32",dsymm,0.90,,89.48,GFLOP/s,99.49,
+level3,"m=32, k=32, n=32",zhemm,3.98,,85.58,GFLOP/s,21.52,
+level3,"m=32, k=32, n=32",dsyrk,9.13,,18.84,GFLOP/s,2.06,
+level3,"m=32, k=32, n=32",dsyr2k,9.65,,22.89,GFLOP/s,2.37,
+level3,"m=32, k=32, n=32",zherk,19.52,,30.64,GFLOP/s,1.57,
+level3,"m=32, k=32, n=32",zher2k,19.49,,45.04,GFLOP/s,2.31,
+level3,"m=32, k=32, n=32",dtrmm,28.64,,20.21,GFLOP/s,0.71,
+level3,"m=32, k=32, n=32",dtrmm right,6.34,,20.90,GFLOP/s,3.3,
+level3,"m=32, k=32, n=32",dtrsm,26.62,,13.56,GFLOP/s,0.51,
+level3,"m=32, k=32, n=32",dtrsm right,6.30,,12.47,GFLOP/s,1.98,
+level3,"m=127, k=65, n=129",sgemm NN,31.19,,1111.17,GFLOP/s,35.62,
+level3,"m=127, k=65, n=129",sgemm NT,30.74,,974.92,GFLOP/s,31.72,
+level3,"m=127, k=65, n=129",sgemm TN,30.17,,1301.15,GFLOP/s,43.13,
+level3,"m=127, k=65, n=129",sgemm TT,30.57,,1118.08,GFLOP/s,36.57,
+level3,"m=127, k=65, n=129",dgemm NN,19.10,,377.82,GFLOP/s,19.78,
+level3,"m=127, k=65, n=129",dgemm NT,19.44,,349.07,GFLOP/s,17.95,
+level3,"m=127, k=65, n=129",dgemm TN,18.88,,389.77,GFLOP/s,20.64,
+level3,"m=127, k=65, n=129",dgemm TT,18.96,,382.68,GFLOP/s,20.18,
+level3,"m=127, k=65, n=129",cgemm NN,57.08,,401.46,GFLOP/s,7.03,
+level3,"m=127, k=65, n=129",cgemm NT,36.09,,374.96,GFLOP/s,10.39,
+level3,"m=127, k=65, n=129",cgemm TN,28.22,,381.35,GFLOP/s,13.51,
+level3,"m=127, k=65, n=129",cgemm TT,29.13,,371.84,GFLOP/s,12.77,
+level3,"m=127, k=65, n=129",zgemm NN,29.96,,169.64,GFLOP/s,5.66,
+level3,"m=127, k=65, n=129",zgemm NT,20.35,,169.23,GFLOP/s,8.32,
+level3,"m=127, k=65, n=129",zgemm TN,14.59,,169.86,GFLOP/s,11.64,
+level3,"m=127, k=65, n=129",zgemm TT,15.21,,170.18,GFLOP/s,11.19,
+level3,"m=256, k=256, n=256",sgemm NN,43.31,,1785.60,GFLOP/s,41.22,
+level3,"m=256, k=256, n=256",sgemm NT,42.54,,1653.61,GFLOP/s,38.87,
+level3,"m=256, k=256, n=256",sgemm TN,38.10,,1819.19,GFLOP/s,47.75,
+level3,"m=256, k=256, n=256",sgemm TT,40.22,,1674.23,GFLOP/s,41.63,
+level3,"m=256, k=256, n=256",dgemm NN,24.51,,474.27,GFLOP/s,19.35,
+level3,"m=256, k=256, n=256",dgemm NT,24.51,,446.40,GFLOP/s,18.22,
+level3,"m=256, k=256, n=256",dgemm TN,24.05,,468.29,GFLOP/s,19.47,
+level3,"m=256, k=256, n=256",dgemm TT,24.21,,455.49,GFLOP/s,18.81,
+level3,"m=256, k=256, n=256",cgemm NN,63.06,,979.20,GFLOP/s,15.53,
+level3,"m=256, k=256, n=256",cgemm NT,46.91,,974.36,GFLOP/s,20.77,
+level3,"m=256, k=256, n=256",cgemm TN,29.17,,979.49,GFLOP/s,33.58,
+level3,"m=256, k=256, n=256",cgemm TT,30.20,,1022.29,GFLOP/s,33.86,
+level3,"m=256, k=256, n=256",zgemm NN,31.54,,319.69,GFLOP/s,10.14,
+level3,"m=256, k=256, n=256",zgemm NT,20.99,,321.69,GFLOP/s,15.32,
+level3,"m=256, k=256, n=256",zgemm TN,15.01,,313.75,GFLOP/s,20.9,
+level3,"m=256, k=256, n=256",zgemm TT,15.32,,318.73,GFLOP/s,20.8,
+level3,"m=256, k=256, n=256",dsymm,22.22,,298.89,GFLOP/s,13.45,
+level3,"m=256, k=256, n=256",zhemm,4.19,,316.73,GFLOP/s,75.65,
+level3,"m=256, k=256, n=256",dsyrk,13.36,,204.43,GFLOP/s,15.3,
+level3,"m=256, k=256, n=256",dsyr2k,13.65,,277.31,GFLOP/s,20.31,
+level3,"m=256, k=256, n=256",zherk,20.92,,281.64,GFLOP/s,13.46,
+level3,"m=256, k=256, n=256",zher2k,20.73,,311.98,GFLOP/s,15.05,
+level3,"m=256, k=256, n=256",dtrmm,22.71,,211.89,GFLOP/s,9.33,
+level3,"m=256, k=256, n=256",dtrmm right,8.12,,286.25,GFLOP/s,35.25,
+level3,"m=256, k=256, n=256",dtrsm,22.12,,141.50,GFLOP/s,6.4,
+level3,"m=256, k=256, n=256",dtrsm right,8.15,,133.74,GFLOP/s,16.4,
+level3,"m=512, k=512, n=512",sgemm NN,36.93,,1798.39,GFLOP/s,48.7,
+level3,"m=512, k=512, n=512",sgemm NT,33.30,,1741.20,GFLOP/s,52.29,
+level3,"m=512, k=512, n=512",sgemm TN,37.65,,1811.37,GFLOP/s,48.11,
+level3,"m=512, k=512, n=512",sgemm TT,41.10,,1723.35,GFLOP/s,41.93,
+level3,"m=512, k=512, n=512",dgemm NN,19.94,,471.01,GFLOP/s,23.62,
+level3,"m=512, k=512, n=512",dgemm NT,19.70,,474.51,GFLOP/s,24.08,
+level3,"m=512, k=512, n=512",dgemm TN,19.67,,483.40,GFLOP/s,24.57,
+level3,"m=512, k=512, n=512",dgemm TT,20.35,,473.37,GFLOP/s,23.26,
+level3,"m=512, k=512, n=512",cgemm NN,59.17,,1356.23,GFLOP/s,22.92,
+level3,"m=512, k=512, n=512",cgemm NT,48.89,,1357.52,GFLOP/s,27.77,
+level3,"m=512, k=512, n=512",cgemm TN,29.19,,1367.20,GFLOP/s,46.84,
+level3,"m=512, k=512, n=512",cgemm TT,30.00,,1359.48,GFLOP/s,45.31,
+level3,"m=512, k=512, n=512",zgemm NN,30.17,,396.67,GFLOP/s,13.15,
+level3,"m=512, k=512, n=512",zgemm NT,20.94,,387.88,GFLOP/s,18.52,
+level3,"m=512, k=512, n=512",zgemm TN,14.94,,378.03,GFLOP/s,25.31,
+level3,"m=512, k=512, n=512",zgemm TT,15.34,,388.35,GFLOP/s,25.31,
+sme_sgemm_reused,"m=4, k=4, n=4",sgemm,0.07,0.12,0.03,µs/call,2.333,4.0
+sme_sgemm_fresh,"m=4, k=4, n=4",sgemm,0.08,0.19,0.04,µs/call,2.0,4.75
+sme_sgemm_prepacked_a,"m=4, k=4, n=4",sgemm,0.07,0.06,0.03,µs/call,2.333,2.0
+sme_sgemm_reused,"m=8, k=8, n=8",sgemm,0.16,0.18,0.04,µs/call,4.0,4.5
+sme_sgemm_fresh,"m=8, k=8, n=8",sgemm,0.18,0.26,0.05,µs/call,3.6,5.2
+sme_sgemm_prepacked_a,"m=8, k=8, n=8",sgemm,0.16,0.08,0.04,µs/call,4.0,2.0
+sme_sgemm_reused,"m=16, k=16, n=16",sgemm,0.53,0.12,0.10,µs/call,5.3,1.2
+sme_sgemm_fresh,"m=16, k=16, n=16",sgemm,0.55,1.06,0.13,µs/call,4.231,8.154
+sme_sgemm_prepacked_a,"m=16, k=16, n=16",sgemm,0.53,0.05,0.10,µs/call,5.3,0.5
+sme_sgemm_reused,"m=8, k=64, n=128",sgemm,3.56,0.36,0.44,µs/call,8.091,0.818
+sme_sgemm_fresh,"m=8, k=64, n=128",sgemm,3.63,1.38,0.63,µs/call,5.762,2.19
+sme_sgemm_prepacked_a,"m=8, k=64, n=128",sgemm,3.56,0.25,0.44,µs/call,8.091,0.568
+sme_sgemm_reused,"m=128, k=64, n=8",sgemm,14.87,1.81,0.75,µs/call,19.827,2.413
+sme_sgemm_fresh,"m=128, k=64, n=8",sgemm,14.64,4.15,1.68,µs/call,8.714,2.47
+sme_sgemm_prepacked_a,"m=128, k=64, n=8",sgemm,14.87,0.27,0.75,µs/call,19.827,0.36
+sme_sgemm_reused,"m=24, k=64, n=40",sgemm,4.23,0.38,0.31,µs/call,13.645,1.226
+sme_sgemm_fresh,"m=24, k=64, n=40",sgemm,4.25,1.33,0.43,µs/call,9.884,3.093
+sme_sgemm_prepacked_a,"m=24, k=64, n=40",sgemm,4.23,0.16,0.31,µs/call,13.645,0.516
+sme_sgemm_reused,"m=40, k=64, n=24",sgemm,5.85,1.35,1.09,µs/call,5.367,1.239
+sme_sgemm_fresh,"m=40, k=64, n=24",sgemm,5.94,1.37,1.04,µs/call,5.712,1.317
+sme_sgemm_prepacked_a,"m=40, k=64, n=24",sgemm,5.85,0.16,1.09,µs/call,5.367,0.147
+sme_sgemm_reused,"m=63, k=67, n=65",sgemm,21.64,1.85,0.70,µs/call,30.914,2.643
+sme_sgemm_fresh,"m=63, k=67, n=65",sgemm,21.81,2.19,1.99,µs/call,10.96,1.101
+sme_sgemm_prepacked_a,"m=63, k=67, n=65",sgemm,21.64,0.54,0.70,µs/call,30.914,0.771
+sme_sgemm_reused,"m=128, k=128, n=128",sgemm,106.95,5.12,2.67,µs/call,40.056,1.918
+sme_sgemm_fresh,"m=128, k=128, n=128",sgemm,107.85,9.94,4.38,µs/call,24.623,2.269
+sme_sgemm_prepacked_a,"m=128, k=128, n=128",sgemm,106.95,2.27,2.67,µs/call,40.056,0.85
+sme_sgemm_reused,"m=256, k=256, n=256",sgemm,775.72,27.75,18.95,µs/call,40.935,1.464
+sme_sgemm_fresh,"m=256, k=256, n=256",sgemm,776.81,32.72,24.91,µs/call,31.185,1.314
+sme_sgemm_prepacked_a,"m=256, k=256, n=256",sgemm,775.72,17.52,18.95,µs/call,40.935,0.925
+sme_sgemm_reused,"m=384, k=256, n=640",sgemm,2891.62,78.72,66.50,µs/call,43.483,1.184
+sme_sgemm_fresh,"m=384, k=256, n=640",sgemm,2882.56,86.91,74.76,µs/call,38.558,1.163
+sme_sgemm_prepacked_a,"m=384, k=256, n=640",sgemm,2891.62,66.07,66.50,µs/call,43.483,0.994
+sme_sgemm_reused,"m=512, k=512, n=512",sgemm,7286.98,168.96,149.38,µs/call,48.781,1.131
+sme_sgemm_fresh,"m=512, k=512, n=512",sgemm,7286.65,182.46,157.39,µs/call,46.297,1.159
+sme_sgemm_prepacked_a,"m=512, k=512, n=512",sgemm,7286.98,141.57,149.38,µs/call,48.781,0.948
+sme_sgemm_reused,"m=1024, k=1024, n=1024",sgemm,57942.92,1412.51,1194.09,µs/call,48.525,1.183
+sme_sgemm_fresh,"m=1024, k=1024, n=1024",sgemm,58160.08,1468.59,1208.47,µs/call,48.127,1.215
+sme_sgemm_prepacked_a,"m=1024, k=1024, n=1024",sgemm,57942.92,1274.85,1194.09,µs/call,48.525,1.068
+sme_sgemm_reused,"m=2048, k=2048, n=2048",sgemm,466947.25,11875.82,10485.11,µs/call,44.534,1.133
+sme_sgemm_fresh,"m=2048, k=2048, n=2048",sgemm,467199.67,12262.97,10670.53,µs/call,43.784,1.149
+sme_sgemm_prepacked_a,"m=2048, k=2048, n=2048",sgemm,466947.25,10895.55,10485.11,µs/call,44.534,1.039
+sme_sgemm_reused,"m=4096, k=4096, n=4096",sgemm,3875992.12,90925.54,87063.21,µs/call,44.519,1.044
+sme_sgemm_fresh,"m=4096, k=4096, n=4096",sgemm,3880763.62,92188.00,87869.00,µs/call,44.165,1.049
+sme_sgemm_prepacked_a,"m=4096, k=4096, n=4096",sgemm,3875992.12,88098.17,87063.21,µs/call,44.519,1.012
+sme_gemv,16x16,dgemv-t,0.075,,0.049,µs/call,1.531,
+sme_gemv,32x32,dgemv-t,0.086,,0.162,µs/call,0.531,
+sme_gemv,64x64,dgemv-t,0.287,0.141,0.234,µs/call,1.226,0.603
+sme_gemv,128x128,dgemv-t,1.105,0.270,0.387,µs/call,2.855,0.698
+sme_gemv,256x256,dgemv-t,5.862,0.785,1.941,µs/call,3.02,0.404
+sme_gemv,512x512,dgemv-t,23.401,2.741,4.191,µs/call,5.584,0.654
+sme_gemv,256x1024,dgemv-t,22.547,2.715,4.237,µs/call,5.321,0.641
+sme_gemv,1024x256,dgemv-t,22.491,2.849,4.458,µs/call,5.045,0.639
+sme_gemv,1024x1024,dgemv-t,93.290,10.557,13.429,µs/call,6.947,0.786
+sme_gemv,1025x1027,dgemv-t,101.984,12.227,15.020,µs/call,6.79,0.814
+sme_gemv,1536x1536,dgemv-t,294.309,195.593,200.017,µs/call,1.471,0.978
+sme_gemv,2048x2048,dgemv-t,534.297,507.969,510.848,µs/call,1.046,0.994
+sme_gemv,4096x4096,dgemv-t,2091.267,,2323.997,µs/call,0.9,
+sme_sgemm_grouped_original,"m=16, k=16, n=16",sgemm,,0.000125,0.000102,ms/call,,1.225
+sme_sgemm_grouped_allocate_b,"m=16, k=16, n=16",sgemm,,0.000128,0.000102,ms/call,,1.255
+sme_sgemm_grouped_reuse_b,"m=16, k=16, n=16",sgemm,,0.000126,0.000102,ms/call,,1.235
+sme_sgemm_grouped_workspace,"m=16, k=16, n=16",sgemm,,0.000095,0.000102,ms/call,,0.931
+sme_sgemm_grouped_original,"m=1024, k=1024, n=1024",sgemm,,1.418222,1.197100,ms/call,,1.185
+sme_sgemm_grouped_allocate_b,"m=1024, k=1024, n=1024",sgemm,,1.415460,1.197100,ms/call,,1.182
+sme_sgemm_grouped_reuse_b,"m=1024, k=1024, n=1024",sgemm,,1.411613,1.197100,ms/call,,1.179
+sme_sgemm_grouped_workspace,"m=1024, k=1024, n=1024",sgemm,,1.416075,1.197100,ms/call,,1.183
+sme_sgemm_grouped_original,"m=2048, k=2048, n=2048",sgemm,,26.878958,10.500260,ms/call,,2.56
+sme_sgemm_grouped_allocate_b,"m=2048, k=2048, n=2048",sgemm,,11.797139,10.500260,ms/call,,1.124
+sme_sgemm_grouped_reuse_b,"m=2048, k=2048, n=2048",sgemm,,11.592594,10.500260,ms/call,,1.104
+sme_sgemm_grouped_workspace,"m=2048, k=2048, n=2048",sgemm,,11.711458,10.500260,ms/call,,1.115
+sme_sgemm_grouped_256_columns,"m=2048, k=2048, n=2048",sgemm,,12.636945,10.500260,ms/call,,1.203
+sme_sgemm_grouped_512_columns,"m=2048, k=2048, n=2048",sgemm,,11.977139,10.500260,ms/call,,1.141
+sme_sgemm_grouped_1024_columns,"m=2048, k=2048, n=2048",sgemm,,11.593958,10.500260,ms/call,,1.104
+sme_sgemm_grouped_original,"m=1984, k=2053, n=2112",sgemm,,26.293667,10.297042,ms/call,,2.554
+sme_sgemm_grouped_allocate_b,"m=1984, k=2053, n=2112",sgemm,,12.436681,10.297042,ms/call,,1.208
+sme_sgemm_grouped_reuse_b,"m=1984, k=2053, n=2112",sgemm,,11.846944,10.297042,ms/call,,1.151
+sme_sgemm_grouped_workspace,"m=1984, k=2053, n=2112",sgemm,,12.021823,10.297042,ms/call,,1.168
+sme_sgemm_grouped_256_columns,"m=1984, k=2053, n=2112",sgemm,,13.286514,10.297042,ms/call,,1.29
+sme_sgemm_grouped_512_columns,"m=1984, k=2053, n=2112",sgemm,,12.002945,10.297042,ms/call,,1.166
+sme_sgemm_grouped_1024_columns,"m=1984, k=2053, n=2112",sgemm,,12.118458,10.297042,ms/call,,1.177
+sme_sgemm_grouped_original,"m=2048, k=2053, n=2051",sgemm,,21.454313,11.289114,ms/call,,1.9
+sme_sgemm_grouped_allocate_b,"m=2048, k=2053, n=2051",sgemm,,11.958931,11.289114,ms/call,,1.059
+sme_sgemm_grouped_reuse_b,"m=2048, k=2053, n=2051",sgemm,,11.726903,11.289114,ms/call,,1.039
+sme_sgemm_grouped_workspace,"m=2048, k=2053, n=2051",sgemm,,11.985778,11.289114,ms/call,,1.062
+sme_sgemm_grouped_256_columns,"m=2048, k=2053, n=2051",sgemm,,13.138458,11.289114,ms/call,,1.164
+sme_sgemm_grouped_512_columns,"m=2048, k=2053, n=2051",sgemm,,11.946847,11.289114,ms/call,,1.058
+sme_sgemm_grouped_1024_columns,"m=2048, k=2053, n=2051",sgemm,,11.504229,11.289114,ms/call,,1.019
+sme_sgemm_grouped_original,"m=4032, k=4097, n=4160",sgemm,,340.637959,82.007708,ms/call,,4.154
+sme_sgemm_grouped_allocate_b,"m=4032, k=4097, n=4160",sgemm,,93.568042,82.007708,ms/call,,1.141
+sme_sgemm_grouped_reuse_b,"m=4032, k=4097, n=4160",sgemm,,91.502250,82.007708,ms/call,,1.116
+sme_sgemm_grouped_workspace,"m=4032, k=4097, n=4160",sgemm,,91.718000,82.007708,ms/call,,1.118
+sme_sgemm_grouped_256_columns,"m=4032, k=4097, n=4160",sgemm,,98.490125,82.007708,ms/call,,1.201
+sme_sgemm_grouped_512_columns,"m=4032, k=4097, n=4160",sgemm,,92.195417,82.007708,ms/call,,1.124
+sme_sgemm_grouped_1024_columns,"m=4032, k=4097, n=4160",sgemm,,195.792916,82.007708,ms/call,,2.387
+sme_sgemm_grouped_original,"m=4096, k=4096, n=4096",sgemm,,344.908791,87.404459,ms/call,,3.946
+sme_sgemm_grouped_allocate_b,"m=4096, k=4096, n=4096",sgemm,,92.802541,87.404459,ms/call,,1.062
+sme_sgemm_grouped_reuse_b,"m=4096, k=4096, n=4096",sgemm,,91.356042,87.404459,ms/call,,1.045
+sme_sgemm_grouped_workspace,"m=4096, k=4096, n=4096",sgemm,,91.959583,87.404459,ms/call,,1.052
+sme_sgemm_grouped_256_columns,"m=4096, k=4096, n=4096",sgemm,,98.127625,87.404459,ms/call,,1.123
+sme_sgemm_grouped_512_columns,"m=4096, k=4096, n=4096",sgemm,,91.330833,87.404459,ms/call,,1.045
+sme_sgemm_grouped_1024_columns,"m=4096, k=4096, n=4096",sgemm,,192.212417,87.404459,ms/call,,2.199
+level1_basic,size=256,d axpy,0.124,,0.091,ns/element,1.363,
+level1_basic,size=256,d dot,0.104,,0.104,ns/element,1.0,
+level1_basic,size=256,d asum,0.088,,0.059,ns/element,1.492,
+level1_basic,size=256,d nrm2,0.840,,0.759,ns/element,1.107,
+level1_basic,size=16384,d axpy,0.151,,0.183,ns/element,0.825,
+level1_basic,size=16384,d dot,0.133,,0.157,ns/element,0.847,
+level1_basic,size=16384,d asum,0.090,,0.062,ns/element,1.452,
+level1_basic,size=16384,d nrm2,0.689,,0.899,ns/element,0.766,
+level1_basic,size=1048576,d axpy,0.163,,0.182,ns/element,0.896,
+level1_basic,size=1048576,d dot,0.134,,0.148,ns/element,0.905,
+level1_basic,size=1048576,d asum,0.090,,0.070,ns/element,1.286,
+level1_basic,size=1048576,d nrm2,0.678,,0.903,ns/element,0.751,
+level1_basic,size=2097152,d axpy,0.209,,0.226,ns/element,0.925,
+level1_basic,size=2097152,d dot,0.199,,0.204,ns/element,0.975,
+level1_basic,size=2097152,d asum,0.095,,0.083,ns/element,1.145,
+level1_basic,size=2097152,d nrm2,0.688,,0.884,ns/element,0.778,
+level1_basic,size=4194304,d axpy,0.218,,0.222,ns/element,0.982,
+level1_basic,size=4194304,d dot,0.215,,0.220,ns/element,0.977,
+level1_basic,size=4194304,d asum,0.096,,0.099,ns/element,0.97,
+level1_basic,size=4194304,d nrm2,0.698,,0.885,ns/element,0.789,
+level1_basic,size=8388608,d axpy,0.252,,0.252,ns/element,1.0,
+level1_basic,size=8388608,d dot,0.223,,0.223,ns/element,1.0,
+level1_basic,size=8388608,d asum,0.109,,0.110,ns/element,0.991,
+level1_basic,size=8388608,d nrm2,0.677,,0.913,ns/element,0.742,
+level1_basic,size=16777216,d axpy,0.258,,0.414,ns/element,0.623,
+level1_basic,size=16777216,d dot,0.296,,0.236,ns/element,1.254,
+level1_basic,size=16777216,d asum,0.157,,0.116,ns/element,1.353,
+level1_basic,size=16777216,d nrm2,0.708,,1.051,ns/element,0.674,
+sme_sgemm_four_b_repack,128^3,sgemm,,5.091,2.630,µs/call,,1.936
+sme_sgemm_four_b_pack_once_per_four,128^3,sgemm,,3.297,2.630,µs/call,,1.254
+sme_sgemm_four_b_already_prepared,128^3,sgemm,,2.261,2.630,µs/call,,0.86
+sme_sgemm_four_b_repack,256^3,sgemm,,27.791,19.041,µs/call,,1.46
+sme_sgemm_four_b_pack_once_per_four,256^3,sgemm,,20.113,19.041,µs/call,,1.056
+sme_sgemm_four_b_already_prepared,256^3,sgemm,,17.647,19.041,µs/call,,0.927
+sme_sgemm_four_b_repack,512^3,sgemm,,170.012,149.496,µs/call,,1.137
+sme_sgemm_four_b_pack_once_per_four,512^3,sgemm,,148.904,149.496,µs/call,,0.996
+sme_sgemm_four_b_already_prepared,512^3,sgemm,,141.924,149.496,µs/call,,0.949
+sme_sgemm_four_b_repack,1024^3,sgemm,,1556.037,1245.841,µs/call,,1.249
+sme_sgemm_four_b_pack_once_per_four,1024^3,sgemm,,1453.708,1245.841,µs/call,,1.167
+sme_sgemm_four_b_already_prepared,1024^3,sgemm,,1401.688,1245.841,µs/call,,1.125
+experimental_complex_one_shot,"m=32, k=32, n=32",cgemm NN,,0.928,1.803,µs/call,,0.515
+experimental_complex_already_prepared,"m=32, k=32, n=32",cgemm NN,,0.383,1.803,µs/call,,0.212
+experimental_complex_one_shot,"m=32, k=32, n=32",zgemm NN,,2.137,2.939,µs/call,,0.727
+experimental_complex_already_prepared,"m=32, k=32, n=32",zgemm NN,,0.870,2.939,µs/call,,0.296
+experimental_complex_one_shot,"m=127, k=65, n=129",cgemm NN,,13.804,21.661,µs/call,,0.637
+experimental_complex_already_prepared,"m=127, k=65, n=129",cgemm NN,,9.316,21.661,µs/call,,0.43
+experimental_complex_one_shot,"m=127, k=65, n=129",zgemm NN,,32.630,50.041,µs/call,,0.652
+experimental_complex_already_prepared,"m=127, k=65, n=129",zgemm NN,,24.373,50.041,µs/call,,0.487
+experimental_complex_one_shot,"m=128, k=128, n=128",cgemm NN,,27.129,26.983,µs/call,,1.005
+experimental_complex_already_prepared,"m=128, k=128, n=128",cgemm NN,,12.302,26.983,µs/call,,0.456
+experimental_complex_one_shot,"m=128, k=128, n=128",zgemm NN,,56.816,70.810,µs/call,,0.802
+experimental_complex_already_prepared,"m=128, k=128, n=128",zgemm NN,,40.271,70.810,µs/call,,0.569
+experimental_complex_one_shot,"m=256, k=256, n=256",cgemm NN,,138.563,135.195,µs/call,,1.025
+experimental_complex_already_prepared,"m=256, k=256, n=256",cgemm NN,,86.512,135.195,µs/call,,0.64
+experimental_complex_one_shot,"m=256, k=256, n=256",zgemm NN,,417.767,418.893,µs/call,,0.997
+experimental_complex_already_prepared,"m=256, k=256, n=256",zgemm NN,,367.914,418.893,µs/call,,0.878
+experimental_complex_one_shot,"m=512, k=512, n=512",cgemm NN,,921.725,795.543,µs/call,,1.159
+experimental_complex_already_prepared,"m=512, k=512, n=512",cgemm NN,,696.659,795.543,µs/call,,0.876
+experimental_complex_one_shot,"m=512, k=512, n=512",zgemm NN,,3419.858,2759.811,µs/call,,1.239
+experimental_complex_already_prepared,"m=512, k=512, n=512",zgemm NN,,3160.202,2759.811,µs/call,,1.145
+experimental_complex_one_shot,"m=65, k=259, n=131",cgemm NN,,21.991,30.838,µs/call,,0.713
+experimental_complex_already_prepared,"m=65, k=259, n=131",cgemm NN,,14.257,30.838,µs/call,,0.462
+experimental_complex_one_shot,"m=65, k=259, n=131",zgemm NN,,57.006,88.566,µs/call,,0.644
+experimental_complex_already_prepared,"m=65, k=259, n=131",zgemm NN,,43.899,88.566,µs/call,,0.496
+experimental_triangular,32x32,dtrmm,,3.039,1.606,µs/call,,1.892
+experimental_triangular,32x32,dtrsm,,2.697,2.576,µs/call,,1.047
+experimental_triangular,64x64,dtrmm,,11.097,3.998,µs/call,,2.776
+experimental_triangular,64x64,dtrsm,,11.769,7.686,µs/call,,1.531
+experimental_triangular,128x128,dtrmm,,51.895,16.519,µs/call,,3.142
+experimental_triangular,128x128,dtrsm,,58.427,29.199,µs/call,,2.001
+experimental_triangular,256x256,dtrmm,,272.764,78.525,µs/call,,3.474
+experimental_triangular,256x256,dtrsm,,407.705,122.653,µs/call,,3.324
+experimental_triangular,512x512,dtrmm,,1313.242,462.153,µs/call,,2.842
+experimental_triangular,512x512,dtrsm,,2403.179,602.230,µs/call,,3.99
