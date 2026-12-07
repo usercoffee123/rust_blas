@@ -199,6 +199,32 @@ macro_rules! view {
 view!(MatrixRef, &'a [T]);
 view!(MatrixMut, &'a mut [T]);
 
+impl<'a, T> MatrixRef<'a, T> {
+    pub(crate) fn submatrix(
+        &self,
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+    ) -> Self {
+        assert!(rows.end <= self.rows() && cols.end <= self.cols());
+        let stride = self.row_stride();
+        let data = if rows.is_empty() || cols.is_empty() {
+            &[]
+        } else {
+            let first = self.layout.row(rows.start).start + cols.start;
+            let last = self.layout.row(rows.end - 1).start + cols.end;
+            &self.data[first..last]
+        };
+        Self {
+            data,
+            layout: Layout {
+                rows: rows.len(),
+                cols: cols.len(),
+                stride,
+            },
+        }
+    }
+}
+
 #[cfg(feature = "sme")]
 impl<'a, T> MatrixRef<'a, T> {
     #[cfg(feature = "sme2-gemv")]
@@ -232,6 +258,75 @@ impl<T> MatrixMut<'_, T> {
             self.data.get_mut(..len)
         } else {
             None
+        }
+    }
+
+    pub(crate) fn split_rows(&mut self, row: usize) -> (MatrixMut<'_, T>, MatrixMut<'_, T>) {
+        let layout = self.layout;
+        assert!(row <= layout.rows);
+        let offset = if row == layout.rows {
+            self.data.len()
+        } else {
+            layout.row(row).start
+        };
+        let (first, second) = self.data.split_at_mut(offset);
+        (
+            MatrixMut {
+                data: first,
+                layout: Layout {
+                    rows: row,
+                    ..layout
+                },
+            },
+            MatrixMut {
+                data: second,
+                layout: Layout {
+                    rows: layout.rows - row,
+                    ..layout
+                },
+            },
+        )
+    }
+
+    // Borrows the destination and all its peers on one side of the row.
+    #[inline]
+    pub(crate) fn row_with_peers(
+        &mut self,
+        row: usize,
+        above: bool,
+    ) -> (&mut [T], MatrixRef<'_, T>) {
+        let layout = self.layout;
+        let range = layout.row(row);
+        if above {
+            let (peers, dst) = self.data.split_at_mut(range.start);
+            (
+                &mut dst[..layout.cols],
+                MatrixRef {
+                    data: peers,
+                    layout: Layout {
+                        rows: row,
+                        ..layout
+                    },
+                },
+            )
+        } else {
+            let count = layout.rows - row - 1;
+            let (dst, tail) = self.data.split_at_mut(range.end);
+            let peers = if count == 0 {
+                &[]
+            } else {
+                &tail[layout.stride - layout.cols..]
+            };
+            (
+                &mut dst[range],
+                MatrixRef {
+                    data: peers,
+                    layout: Layout {
+                        rows: count,
+                        ..layout
+                    },
+                },
+            )
         }
     }
 
@@ -270,6 +365,7 @@ mod private {
 
     pub trait Scalar: Sized {
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
+        const TILED_TRIANGULAR_LEFT: bool = false;
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
             None
         }
@@ -324,6 +420,7 @@ mod private {
     }
 
     impl Scalar for f64 {
+        const TILED_TRIANGULAR_LEFT: bool = true;
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f64(x, y)
@@ -343,7 +440,12 @@ mod private {
             {
                 return false;
             }
-            simd::gemv_transposed_f64(alpha, a, x, y);
+            let elements = a.rows().saturating_mul(a.cols());
+            if a.cols() >= 256 && (128 * 1024..=512 * 1024).contains(&elements) {
+                simd::gemv_transposed_f64_wide(alpha, a, x, y);
+            } else {
+                simd::gemv_transposed_f64(alpha, a, x, y);
+            }
             true
         }
         fn packed_gemm(
@@ -385,7 +487,13 @@ mod private {
             beta: Self,
             c: &mut MatrixMut<'_, Self>,
         ) -> bool {
-            ta == Transpose::None && tb == Transpose::None && gemm::gemm_c32(alpha, a, b, beta, c)
+            ta == Transpose::None
+                && tb == Transpose::None
+                && if a.cols() <= 256 {
+                    gemm::gemm_c32::<256>(alpha, a, b, beta, c)
+                } else {
+                    gemm::gemm_c32::<128>(alpha, a, b, beta, c)
+                }
         }
 
         #[inline]
@@ -404,7 +512,13 @@ mod private {
             beta: Self,
             c: &mut MatrixMut<'_, Self>,
         ) -> bool {
-            ta == Transpose::None && tb == Transpose::None && gemm::gemm_c64(alpha, a, b, beta, c)
+            ta == Transpose::None
+                && tb == Transpose::None
+                && if a.cols() <= 256 {
+                    gemm::gemm_c64::<256>(alpha, a, b, beta, c)
+                } else {
+                    gemm::gemm_c64::<128>(alpha, a, b, beta, c)
+                }
         }
 
         #[inline]
@@ -412,6 +526,10 @@ mod private {
             simd::complex_dot_f64(x, y, _conjugate)
         }
     }
+}
+
+pub(crate) const fn use_tiled_triangular_left<T: MatrixScalar>() -> bool {
+    T::TILED_TRIANGULAR_LEFT
 }
 
 #[inline]

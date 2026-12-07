@@ -348,6 +348,8 @@ fn main() {
     println!("Median µs/call      Reused buffers, SME repacks A         Fresh buffers per call              Diagnostics");
     println!("MxNxK                  Rust        SME    OpenBLAS         Rust        SME    OpenBLAS      Pack A  Prepacked SME");
     let standard = [
+        (4, 4, 4),
+        (8, 8, 8),
         (16, 16, 16),
         (8, 128, 64),
         (128, 8, 64),

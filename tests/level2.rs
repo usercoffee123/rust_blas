@@ -476,7 +476,12 @@ fn dense_gemv_handles_batched_rows_and_vector_tails() {
 
 #[test]
 fn transposed_f64_tiles_match_row_order_with_padded_rows_and_tails() {
-    let (m, n, stride) = (11, 67, 72);
+    for (m, n, stride) in [(11, 67, 72), (517, 259, 264)] {
+        check_transposed_f64_tiles(m, n, stride);
+    }
+}
+
+fn check_transposed_f64_tiles(m: usize, n: usize, stride: usize) {
     let mut storage = vec![f64::NAN; m * stride];
     for i in 0..m {
         for j in 0..n {

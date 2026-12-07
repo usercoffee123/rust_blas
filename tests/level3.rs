@@ -763,8 +763,8 @@ fn packed_symm_uses_only_stored_triangle_with_padded_and_partial_panels() {
 #[test]
 fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
     macro_rules! check {
-        ($complex:ident, $real:ty, $tol:expr) => {{
-            let (m, k, n) = (67, 131, 37);
+        ($complex:ident, $real:ty, $tol:expr, $k:expr) => {{
+            let (m, k, n) = (67, $k, 37);
             let (lda, ldb, ldc) = (k + 2, n + 3, n + 4);
             let pad = $complex::new(123.0, -456.0);
             let mut a = vec![pad; m * lda];
@@ -827,8 +827,10 @@ fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
             }
         }};
     }
-    check!(Complex32, f32, 1e-5);
-    check!(Complex64, f64, 1e-12);
+    for k in [131, 259] {
+        check!(Complex32, f32, 1e-5, k);
+        check!(Complex64, f64, 1e-12, k);
+    }
 }
 
 #[test]
@@ -879,4 +881,136 @@ fn left_triangular_adjoint_preserves_rhs_padding_and_ignores_unit_diagonal() {
     )
     .unwrap();
     assert_eq!(rhs, initial);
+}
+
+#[test]
+fn left_f64_triangular_tiles_preserve_rhs_padding_and_peer_order() {
+    for (rows, cols) in [(7, 35), (131, 73)] {
+        check_left_f64_triangular_tiles(rows, cols);
+    }
+}
+
+fn check_left_f64_triangular_tiles(rows: usize, cols: usize) {
+    let stride = cols + 3;
+    let pad = 123.0;
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        for diagonal in [Diagonal::Unit, Diagonal::NonUnit] {
+            let mut a = vec![f64::NAN; rows * rows];
+            for i in 0..rows {
+                for j in 0..rows {
+                    if i == j && diagonal == Diagonal::NonUnit {
+                        a[i * rows + j] = 2.0;
+                    } else if (i < j && triangle == Triangle::Upper)
+                        || (i > j && triangle == Triangle::Lower)
+                    {
+                        a[i * rows + j] = ((i + j + 1) % 7) as f64 / 512.0;
+                    }
+                }
+            }
+            let mut original = vec![pad; rows * stride];
+            for i in 0..rows {
+                for j in 0..cols {
+                    original[i * stride + j] = ((i * cols + j) % 37) as f64 / 8.0;
+                }
+            }
+            let view = matrix(&a, rows, rows);
+            let mut got = original.clone();
+            trmm(
+                0.5,
+                view,
+                Transpose::None,
+                Side::Left,
+                triangle,
+                diagonal,
+                MatrixMut::with_stride(&mut got, rows, cols, stride).unwrap(),
+            )
+            .unwrap();
+            let mut expected = original.clone();
+            for i in 0..rows {
+                let factor = if diagonal == Diagonal::Unit { 1.0 } else { 2.0 };
+                let peers = if triangle == Triangle::Upper {
+                    i + 1..rows
+                } else {
+                    0..i
+                };
+                for j in 0..cols {
+                    let mut v = factor * original[i * stride + j];
+                    for p in peers.clone() {
+                        v += a[i * rows + p] * original[p * stride + j];
+                    }
+                    expected[i * stride + j] = 0.5 * v;
+                }
+            }
+            assert_eq!(got, expected);
+            trsm(
+                2.0,
+                view,
+                Transpose::None,
+                Side::Left,
+                triangle,
+                diagonal,
+                MatrixMut::with_stride(&mut got, rows, cols, stride).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(got, original);
+        }
+    }
+}
+
+#[test]
+fn right_f64_triangular_rhs_transpose_handles_partial_panel() {
+    let (rows, n, stride) = (35, 33, 36);
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        let mut a = vec![f64::NAN; n * n];
+        for p in 0..n {
+            for j in 0..n {
+                if (p < j && triangle == Triangle::Upper) || (p > j && triangle == Triangle::Lower)
+                {
+                    a[p * n + j] = ((p + j + 1) % 5) as f64 / 128.;
+                }
+            }
+        }
+        let a = matrix(&a, n, n);
+        let mut original = vec![93.; rows * stride];
+        for (i, row) in original.chunks_exact_mut(stride).enumerate() {
+            for (j, v) in row[..n].iter_mut().enumerate() {
+                *v = ((i + j) % 17) as f64 / 16.;
+            }
+        }
+        let mut b = original.clone();
+        trmm(
+            0.5,
+            a,
+            N,
+            Side::Right,
+            triangle,
+            Diagonal::Unit,
+            MatrixMut::with_stride(&mut b, rows, n, stride).unwrap(),
+        )
+        .unwrap();
+        for i in 0..rows {
+            for j in 0..n {
+                let input = &original[i * stride..][..n];
+                let peers = if triangle == Triangle::Upper {
+                    0..j
+                } else {
+                    j + 1..n
+                };
+                let want = peers.fold(input[j], |acc, p| acc + input[p] * a[(p, j)]);
+                assert_eq!(b[i * stride + j], want * 0.5);
+            }
+            assert_eq!(&b[i * stride + n..(i + 1) * stride], &[93.; 3]);
+        }
+        trsm(
+            2.0,
+            a,
+            N,
+            Side::Right,
+            triangle,
+            Diagonal::Unit,
+            MatrixMut::with_stride(&mut b, rows, n, stride).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b, original);
+    }
 }

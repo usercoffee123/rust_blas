@@ -52,7 +52,14 @@ fn sme_panel_and_rectangular_edges() {
     let Some(sme) = Sme::detect() else {
         return;
     };
-    for (m, n, k) in [(8, 65, 11), (65, 8, 11), (33, 65, 35), (63, 65, 67)] {
+    for (m, n, k) in [
+        (4, 4, 4),
+        (8, 8, 8),
+        (8, 65, 11),
+        (65, 8, 11),
+        (33, 65, 35),
+        (63, 65, 67),
+    ] {
         let a: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.).collect();
         let b: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 - 3.).collect();
         let mut scratch = vec![f32::NAN; m * k];

@@ -523,6 +523,10 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
 ) {
+    if crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None && a.rows() >= 2 {
+        triangular_left_tiled::<T, SOLVE>(alpha, a, upper, diagonal, b);
+        return;
+    }
     let dim = a.rows();
     let unit = diagonal == Diagonal::Unit;
     for index in 0..dim {
@@ -561,6 +565,158 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
     }
 }
 
+fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) {
+    const TILE: usize = 16;
+    for index in 0..a.rows() {
+        let i = reverse_if(index, a.rows(), if SOLVE { upper } else { !upper });
+        let stored = a.row(i);
+        let unit = diagonal == Diagonal::Unit;
+        let diag = if unit { T::one() } else { stored[i] };
+        let factor = if SOLVE { alpha } else { diag };
+        let coefficients = if upper {
+            &stored[i + 1..]
+        } else {
+            &stored[..i]
+        };
+        let (dst, peer_rows) = b.row_with_peers(i, !upper);
+        let mut tiles = dst.chunks_exact_mut(TILE);
+        for (tile, dst) in tiles.by_ref().enumerate() {
+            let col = tile * TILE;
+            let mut v: [T; TILE] = std::array::from_fn(|lane| factor * dst[lane]);
+            for (p, &coefficient) in coefficients.iter().enumerate() {
+                let src = &peer_rows.row(p)[col..col + TILE];
+                for (v, &src) in v.iter_mut().zip(src) {
+                    let value = coefficient * src;
+                    *v = if SOLVE { *v - value } else { *v + value };
+                }
+            }
+            for (dst, v) in dst.iter_mut().zip(v) {
+                *dst = if SOLVE {
+                    if unit {
+                        v
+                    } else {
+                        v / diag
+                    }
+                } else {
+                    alpha * v
+                };
+            }
+        }
+        let tail_start = dst.len() / TILE * TILE;
+        for (j, dst) in dst[tail_start..].iter_mut().enumerate() {
+            let mut v = factor * *dst;
+            for (p, &coefficient) in coefficients.iter().enumerate() {
+                let value = coefficient * peer_rows.row(p)[tail_start + j];
+                v = if SOLVE { v - value } else { v + value };
+            }
+            *dst = if SOLVE {
+                if unit {
+                    v
+                } else {
+                    v / diag
+                }
+            } else {
+                alpha * v
+            };
+        }
+    }
+}
+
+// Use the register-tiled kernel for each diagonal block and GEMM for
+// rectangular updates. Only the non-transposed left f64 dispatch calls this.
+#[inline(never)]
+fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) -> Result<(), MatrixError> {
+    const BLOCK: usize = 64;
+    let dim = a.rows();
+    let forward = if SOLVE { !upper } else { upper };
+    if SOLVE && alpha != T::one() {
+        scale(b, alpha);
+    }
+    for index in 0..dim.div_ceil(BLOCK) {
+        let first = reverse_if(index, dim.div_ceil(BLOCK), !forward) * BLOCK;
+        let end = (first + BLOCK).min(dim);
+        let diag = a.submatrix(first..end, first..end);
+        let (mut before, mut tail) = b.split_rows(first);
+        let (mut block, mut after) = tail.split_rows(end - first);
+        triangular_left_tiled::<T, SOLVE>(T::one(), &diag, upper, diagonal, &mut block);
+        let (peers, range) = if forward {
+            (&mut after, end..dim)
+        } else {
+            (&mut before, 0..first)
+        };
+        if range.is_empty() {
+            continue;
+        }
+        if SOLVE {
+            let coefficients = a.submatrix(range, first..end);
+            let (_, update) = peers.split_rows(0);
+            gemm(
+                -T::one(),
+                coefficients,
+                Transpose::None,
+                block.as_ref(),
+                Transpose::None,
+                T::one(),
+                update,
+            )?;
+        } else {
+            let coefficients = a.submatrix(first..end, range);
+            gemm(
+                T::one(),
+                coefficients,
+                Transpose::None,
+                peers.as_ref(),
+                Transpose::None,
+                T::one(),
+                block,
+            )?;
+        }
+    }
+    if !SOLVE && alpha != T::one() {
+        scale(b, alpha);
+    }
+    Ok(())
+}
+
+fn triangular_right_via_transpose<T: MatrixScalar, const SOLVE: bool>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) {
+    const WIDTH: usize = 16;
+    let dim = a.rows();
+    let mut data = [T::zero(); 256 * WIDTH];
+    for first in (0..b.rows()).step_by(WIDTH) {
+        let width = (b.rows() - first).min(WIDTH);
+        let mut bt = MatrixMut::new(&mut data[..dim * width], dim, width).unwrap();
+        for c in 0..dim {
+            for (r, dst) in bt.row_mut(c).iter_mut().enumerate() {
+                *dst = b.row(first + r)[c];
+            }
+        }
+        triangular_left::<T, SOLVE>(alpha, a, Transpose::Transpose, !upper, diagonal, &mut bt);
+        for c in 0..dim {
+            for (r, &src) in bt.row(c).iter().enumerate() {
+                b.row_mut(first + r)[c] = src;
+            }
+        }
+    }
+}
+
 /// Multiplies a general matrix by a triangular matrix in place.
 ///
 /// Computes `B = alpha * op(A) * B` for the left side or
@@ -585,7 +741,23 @@ pub fn trmm<T: MatrixScalar>(
     }
     let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
     match side {
+        Side::Left
+            if crate::matrix::use_tiled_triangular_left::<T>()
+                && op == Transpose::None
+                && dim >= 128
+                && b.cols() >= 64 =>
+        {
+            return triangular_left_blocked::<T, false>(alpha, &a, upper, diagonal, &mut b);
+        }
         Side::Left => triangular_left::<T, false>(alpha, &a, op, upper, diagonal, &mut b),
+        Side::Right
+            if crate::matrix::use_tiled_triangular_left::<T>()
+                && op == Transpose::None
+                && (32..=256).contains(&dim)
+                && b.rows() >= 16 =>
+        {
+            triangular_right_via_transpose::<T, false>(alpha, &a, upper, diagonal, &mut b);
+        }
         Side::Right => {
             for index in 0..dim {
                 let j = reverse_if(index, dim, upper);
@@ -636,7 +808,23 @@ pub fn trsm<T: MatrixScalar>(
     }
     let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
     match side {
+        Side::Left
+            if crate::matrix::use_tiled_triangular_left::<T>()
+                && op == Transpose::None
+                && dim >= 128
+                && b.cols() >= 64 =>
+        {
+            return triangular_left_blocked::<T, true>(alpha, &a, upper, diagonal, &mut b);
+        }
         Side::Left => triangular_left::<T, true>(alpha, &a, op, upper, diagonal, &mut b),
+        Side::Right
+            if crate::matrix::use_tiled_triangular_left::<T>()
+                && op == Transpose::None
+                && (32..=256).contains(&dim)
+                && b.rows() >= 16 =>
+        {
+            triangular_right_via_transpose::<T, true>(alpha, &a, upper, diagonal, &mut b);
+        }
         Side::Right => {
             for index in 0..dim {
                 let j = reverse_if(index, dim, !upper);

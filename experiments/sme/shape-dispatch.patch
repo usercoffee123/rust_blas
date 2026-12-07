@@ -1,0 +1,177 @@
+diff --git a/backends/sme/kernel.c b/backends/sme/kernel.c
+index 655bdf5..2937ff8 100644
+--- a/backends/sme/kernel.c
++++ b/backends/sme/kernel.c
+@@ -53,9 +53,8 @@ void blas_rust_sme_pack_a(size_t m, size_t k, const float *a, float *packed) {
+ }
+
+ // A uses the panel layout above. B and C are row-major.
+-__arm_new("za") __arm_locally_streaming
+-void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
+-                const float *b, float *c, int edges_only) {
++static void sme_sgemm_inner(size_t m, size_t n, size_t k, const float *a,
++                const float *b, float *c, int edges_only) __arm_streaming __arm_inout("za") {
+     const size_t lanes = svcntsw();
+     const size_t block = 2 * lanes;
+     const size_t full_m = block == A_PANEL_ROWS ? m / block * block : 0;
+@@ -147,6 +146,60 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
+ #undef EDGE_TILES
+ }
+
++__arm_new("za") __arm_locally_streaming
++void sme_sgemm(size_t m,size_t n,size_t k,const float *a,const float *b,float *c,int edges) {
++    sme_sgemm_inner(m,n,k,a,b,c,edges);
++}
++
++__arm_new("za") __arm_locally_streaming int blas_rust_sme_sgemm_pack_a(
++    size_t m, size_t n, size_t k, const float *a, const float *b, float *c,
++    float *packed) {
++  // The caller proved that the panels are full. Recheck vector length
++  // on this thread before using the fixed 16-lane layout.
++  if (svcntsw() != 16)
++    return 0;
++  const svbool_t pg = svptrue_b32();
++  for (size_t i = 0; i < m; i += 32) {
++    for (size_t p = 0; p < k; p += 16) {
++      for (size_t r = 0; r < 16; ++r) {
++        svld1_hor_za32(0, r, pg, a + (i + r) * k + p);
++        svld1_hor_za32(1, r, pg, a + (i + 16 + r) * k + p);
++      }
++      for (size_t q = 0; q < 16; ++q) {
++        float *dst = packed + i * k + (p + q) * 32;
++        svst1_ver_za32(0, q, pg, dst);
++        svst1_ver_za32(1, q, pg, dst + 16);
++      }
++    }
++  }
++  sme_sgemm_inner(m, n, k, packed, b, c, 0);
++  return 1;
++}
++
++// Only the fixed tiny cases beat packing and streaming-mode setup.
++#define DIRECT_SQUARE(N) do {                                                 \
++    for (size_t i = 0; i < N; ++i) {                                           \
++        float32x4_t lo = vdupq_n_f32(0), hi = vdupq_n_f32(0);                   \
++        for (size_t k = 0; k < N; ++k) {                                       \
++            const float weight = a[i*N + k];                                  \
++            lo = vfmaq_n_f32(lo, vld1q_f32(b + k*N), weight);                   \
++            if (N == 8) hi = vfmaq_n_f32(hi, vld1q_f32(b + k*N + 4), weight);   \
++        }                                                                    \
++        vst1q_f32(c + i*N, lo);                                                \
++        if (N == 8) vst1q_f32(c + i*N + 4, hi);                                \
++    }                                                                        \
++} while (0)
++
++void blas_rust_sme_tiny_sgemm(size_t n, const float *a,
++                             const float *b, float *c) {
++    if (n == 4) {
++        DIRECT_SQUARE(4);
++    } else {
++        DIRECT_SQUARE(8);
++    }
++}
++#undef DIRECT_SQUARE
++
+ int sme_grouped_available(void) {
+     return svcntsw() == 16;
+ }
+diff --git a/backends/sme/src/lib.rs b/backends/sme/src/lib.rs
+index 5025baf..898bf25 100644
+--- a/backends/sme/src/lib.rs
++++ b/backends/sme/src/lib.rs
+@@ -3,6 +3,16 @@
+
+ #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+ extern "C" {
++    fn blas_rust_sme_tiny_sgemm(n: usize, a: *const f32, b: *const f32, c: *mut f32);
++    fn blas_rust_sme_sgemm_pack_a(
++        m: usize,
++        n: usize,
++        k: usize,
++        a: *const f32,
++        b: *const f32,
++        c: *mut f32,
++        packed: *mut f32,
++    ) -> std::ffi::c_int;
+     fn blas_rust_sme_pack_a(m: usize, k: usize, a: *const f32, packed: *mut f32);
+     fn sme_f32_available() -> std::ffi::c_int;
+     fn sme_grouped_available() -> std::ffi::c_int;
+@@ -161,17 +171,27 @@ impl Sme {
+         }
+     }
+
++    // The lower B-packing crossover has only been verified for this cube,
++    // with reusable scratch. Do not change general rectangular dispatch.
++    fn medium_grouped_shape(m: usize, n: usize, k: usize) -> bool {
++        (m, n, k) == (1024, 1024, 1024)
++    }
++
+     /// Recommended number of f32 elements for reusable B scratch.
+     ///
+     /// Returns zero for shapes that use the original kernel. The default
+     /// scratch requirement is capped at 8 MiB.
+     pub fn recommended_b_scratch_len(&self, m: usize, n: usize, k: usize) -> usize {
+-        let target = if k >= 3072 { 512 } else { 1024 };
++        let target = if k >= 3072 || Self::medium_grouped_shape(m, n, k) {
++            512
++        } else {
++            1024
++        };
+         self.group_columns(m, n, k, DEFAULT_B_SCRATCH).min(target) * k
+     }
+
+     fn group_columns(&self, m: usize, n: usize, k: usize, scratch_len: usize) -> usize {
+-        if !self.grouped || m.min(n).min(k) < GROUP_MIN {
++        if !self.grouped || (m.min(n).min(k) < GROUP_MIN && !Self::medium_grouped_shape(m, n, k)) {
+             return 0;
+         }
+         (scratch_len / k).min(n).min(MAX_GROUP_COLUMNS) / TILE * TILE
+@@ -239,6 +259,38 @@ impl Sme {
+         if m == 0 || n == 0 {
+             return Ok(());
+         }
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        if m == n && n == k && matches!(n, 4 | 8) && b_scratch.is_none() {
++            // SAFETY: Only the checked 4 and 8 squares enter this NEON path.
++            // Do not use it when a workspace reports the selected SME backend.
++            unsafe { blas_rust_sme_tiny_sgemm(n, a.as_ptr(), b.as_ptr(), c.as_mut_ptr()) };
++            return Ok(());
++        }
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        if self.grouped
++            && m == n
++            && n == k
++            && matches!(m, 128 | 256 | 512 | 1024)
++            && b_scratch.as_ref().is_none_or(|scratch| scratch.is_empty())
++        {
++            // SAFETY: Checked lengths and exclusive borrows cover all five
++            // buffers. The selected shapes have no panel tails, and the
++            // grouped capability checks for 16 streaming f32 lanes.
++            let used = unsafe {
++                blas_rust_sme_sgemm_pack_a(
++                    m,
++                    n,
++                    k,
++                    a.as_ptr(),
++                    b.as_ptr(),
++                    c.as_mut_ptr(),
++                    scratch.as_mut_ptr(),
++                )
++            } != 0;
++            if used {
++                return Ok(());
++            }
++        }
+         let packed = self.pack_a_checked(m, k, a, scratch);
+         self.mul_packed_checked(n, &packed, b, c, b_scratch);
+         Ok(())
+@@ -344,6 +396,9 @@ impl Sme {
+             let mut owned = Vec::new();
+             let scratch = match b_scratch {
+                 Some(scratch) => scratch,
++                // The medium crossover was measured with reused scratch.
++                // Do not add an allocation to the one-shot API at this size.
++                None if Self::medium_grouped_shape(m, n, k) => &mut [],
+                 None => {
+                     let len = self.recommended_b_scratch_len(m, n, k);
+                     if owned.try_reserve_exact(len).is_ok() {

@@ -35,7 +35,7 @@ fn pack_symmetric_row<T: Copy>(
 }
 
 macro_rules! packed_gemm {
-    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $only_nt:literal) => {
+    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $a_untransposed_only:literal) => {
         // Each of the four output rows has two independent SIMD accumulators.
         #[inline(always)]
         fn $kernel(a: &[[$scalar; 4]], b: &[[$vec; 2]], acc: &mut [[$vec; 2]; 4]) {
@@ -87,7 +87,7 @@ macro_rules! packed_gemm {
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
             let k = if ta { a.rows() } else { a.cols() };
             // Packing costs are not amortized for tiny or skinny products.
-            if m < 64 || n < 64 || k < 64 || ($only_nt && (ta || !tb)) {
+            if m < 64 || n < 64 || k < 64 || ($a_untransposed_only && ta) {
                 return false;
             }
 
@@ -197,8 +197,8 @@ macro_rules! packed_gemm {
     };
 }
 
-// On the measured ARM64 host the unpacked f32 paths already stream well
-// except when only B is transposed.
+// With transposed A the unpacked f32 paths already stream well on the
+// measured ARM64 host. Pack the large NN and NT cases.
 packed_gemm!(gemm_f32, packed_f32, kernel_f32, f32, f32x4, 4, true);
 packed_gemm!(gemm_f64, packed_f64, kernel_f64, f64, f64x2, 2, false);
 
@@ -222,7 +222,7 @@ pub(crate) fn symm_f64(
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
     ($name:ident, $complex:ident, $vec:ident, $lanes:literal) => {
-        pub(crate) fn $name(
+        pub(crate) fn $name<const KC: usize>(
             alpha: crate::$complex,
             a: MatrixRef<'_, crate::$complex>,
             b: MatrixRef<'_, crate::$complex>,
@@ -232,7 +232,6 @@ macro_rules! packed_complex_gemm {
             use crate::$complex;
             const MR: usize = 32;
             const NR: usize = 2 * $lanes;
-            const KC: usize = 128;
             let (m, k, n) = (a.rows(), a.cols(), b.cols());
             if m < 64 || k < 32 || n < 32 {
                 return false;
@@ -247,20 +246,33 @@ macro_rules! packed_complex_gemm {
                     for p in (0..k).step_by(KC) {
                         let depth = (k - p).min(KC);
                         let panel = &mut packed[..depth];
-                        for (q, out) in panel.iter_mut().enumerate() {
-                            let input = &b.row(p + q)[j..j + cols];
-                            let mut re = [0.0; NR];
-                            let mut im = [0.0; NR];
-                            for ((r, i), value) in re.iter_mut().zip(&mut im).zip(input) {
-                                *r = value.re;
-                                *i = value.im;
+                        // With one depth panel the packed RHS still
+                        // belongs to the current column tile on later row tiles.
+                        if k > KC || i == 0 {
+                            for (q, out) in panel.iter_mut().enumerate() {
+                                let input = &b.row(p + q)[j..j + cols];
+                                if cols == NR {
+                                    *out = [
+                                        $vec::from(std::array::from_fn(|x| input[x].re)),
+                                        $vec::from(std::array::from_fn(|x| input[x].im)),
+                                        $vec::from(std::array::from_fn(|x| input[x + $lanes].re)),
+                                        $vec::from(std::array::from_fn(|x| input[x + $lanes].im)),
+                                    ];
+                                    continue;
+                                }
+                                let mut re = [0.0; NR];
+                                let mut im = [0.0; NR];
+                                for ((r, i), value) in re.iter_mut().zip(&mut im).zip(input) {
+                                    *r = value.re;
+                                    *i = value.im;
+                                }
+                                *out = [
+                                    $vec::from(std::array::from_fn(|x| re[x])),
+                                    $vec::from(std::array::from_fn(|x| im[x])),
+                                    $vec::from(std::array::from_fn(|x| re[x + $lanes])),
+                                    $vec::from(std::array::from_fn(|x| im[x + $lanes])),
+                                ];
                             }
-                            *out = [
-                                $vec::from(std::array::from_fn(|x| re[x])),
-                                $vec::from(std::array::from_fn(|x| im[x])),
-                                $vec::from(std::array::from_fn(|x| re[x + $lanes])),
-                                $vec::from(std::array::from_fn(|x| im[x + $lanes])),
-                            ];
                         }
                         for (r, acc) in tile[..rows].iter_mut().enumerate() {
                             let lhs = &a.row(i + r)[p..p + depth];
@@ -279,17 +291,22 @@ macro_rules! packed_complex_gemm {
                     for (r, &[re0, im0, re1, im1]) in tile[..rows].iter().enumerate() {
                         let re = [re0.to_array(), re1.to_array()];
                         let im = [im0.to_array(), im1.to_array()];
-                        for (s, dest) in c.row_mut(i + r)[j..j + cols].iter_mut().enumerate() {
-                            let value = alpha
+                        let product = |s: usize| {
+                            alpha
                                 * $complex::new(
                                     re[s / $lanes][s % $lanes],
                                     im[s / $lanes][s % $lanes],
-                                );
-                            *dest = if beta == zero {
-                                value
-                            } else {
-                                value + beta * *dest
-                            };
+                                )
+                        };
+                        let row = &mut c.row_mut(i + r)[j..j + cols];
+                        if beta == zero {
+                            for (s, dest) in row.iter_mut().enumerate() {
+                                *dest = product(s);
+                            }
+                        } else {
+                            for (s, dest) in row.iter_mut().enumerate() {
+                                *dest = product(s) + beta * *dest;
+                            }
                         }
                     }
                 }

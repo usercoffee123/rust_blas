@@ -298,6 +298,38 @@ An alternative packing loop improved isolated packing for some shapes
 but produced little end-to-end benefit, so the production packer was
 left unchanged.
 
+## Experimental SGEMM shape dispatch
+
+The normal library does not select kernels by exact benchmark size. The
+patch [shape-dispatch.patch](shape-dispatch.patch) preserves three trials
+without changing the library build: fused A packing at selected cube sizes,
+grouped B at 1024³ with reusable scratch, and the 4³/8³ direct NEON path.
+
+Run `bash experiments/sme/run-shape-dispatch.sh` to apply the patch to a
+temporary copy of the current sources and run the standard sweep. Pass
+`--reuse-a` or `--grouped` to select those workloads. Compare against
+`bash experiments/sme/run.sh` with the same arguments for the normal
+library. The trial runner does not modify the working tree.
+
+## Experimental complex and triangular kernels
+
+On macOS arm64 with SME2 and FP64 ZA support, run the standalone
+`bash experiments/sme/run-native-complex.sh` and
+`bash experiments/sme/run-native-triangular.sh` comparisons. Both check
+their outputs against single-threaded OpenBLAS before timing.
+
+The complex prototype is row-major NN with alpha one and beta zero only.
+It uses four real ZA outer products, then combines the real and imaginary
+parts at store time. Both precisions handle rectangular fringes, but the
+separate reductions can change floating-point behavior. These finite-input
+checks are not a validation of the full complex BLAS contract.
+
+The triangular prototype compares FP64 left/upper/non-transposed,
+non-unit products and solves with alpha one. The sweep uses 32-aligned
+square fixtures. It combines a diagonal leaf with native ZA updates,
+and includes the RHS reset and A packing in the timed call. It does not
+replace the safe triangular dispatcher.
+
 ## Transposed FP64 GEMV
 
 Run `bash experiments/sme/run.sh --gemv` on supported hardware. This

@@ -116,6 +116,86 @@ pub(crate) fn gemv_transposed_f64(alpha: f64, a: MatrixRef<'_, f64>, x: &[f64], 
     }
 }
 
+// Transposed, row-major GEMV is a series of scaled row updates. Keep
+// each output tile in registers for 8 updates before writing it back.
+pub(crate) fn gemv_transposed_f64_wide(
+    alpha: f64,
+    a: MatrixRef<'_, f64>,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    let mut weights = x.chunks_exact(8);
+    for (group, w) in weights.by_ref().enumerate() {
+        let row = group * 8;
+        let [r0, r1, r2, r3, r4, r5, r6, r7] = [
+            a.row(row + 0),
+            a.row(row + 1),
+            a.row(row + 2),
+            a.row(row + 3),
+            a.row(row + 4),
+            a.row(row + 5),
+            a.row(row + 6),
+            a.row(row + 7),
+        ];
+        let [w0, w1, w2, w3, w4, w5, w6, w7] = [
+            alpha * w[0],
+            alpha * w[1],
+            alpha * w[2],
+            alpha * w[3],
+            alpha * w[4],
+            alpha * w[5],
+            alpha * w[6],
+            alpha * w[7],
+        ];
+        let [v0, v1, v2, v3, v4, v5, v6, v7] = [w0, w1, w2, w3, w4, w5, w6, w7].map(f64x2::splat);
+        let mut tiles = y.chunks_exact_mut(8);
+        for ((((((((out, r0), r1), r2), r3), r4), r5), r6), r7) in tiles
+            .by_ref()
+            .zip(r0.chunks_exact(8))
+            .zip(r1.chunks_exact(8))
+            .zip(r2.chunks_exact(8))
+            .zip(r3.chunks_exact(8))
+            .zip(r4.chunks_exact(8))
+            .zip(r5.chunks_exact(8))
+            .zip(r6.chunks_exact(8))
+            .zip(r7.chunks_exact(8))
+        {
+            for j in [0, 2, 4, 6] {
+                let mut acc = load_f64(&out[j..]);
+                acc += load_f64(&r0[j..]) * v0;
+                acc += load_f64(&r1[j..]) * v1;
+                acc += load_f64(&r2[j..]) * v2;
+                acc += load_f64(&r3[j..]) * v3;
+                acc += load_f64(&r4[j..]) * v4;
+                acc += load_f64(&r5[j..]) * v5;
+                acc += load_f64(&r6[j..]) * v6;
+                acc += load_f64(&r7[j..]) * v7;
+                store_f64(acc, &mut out[j..]);
+            }
+        }
+        let tail = tiles.into_remainder();
+        let first = a.cols() - tail.len();
+        for (j, out) in (first..).zip(tail) {
+            *out += r0[j] * w0;
+            *out += r1[j] * w1;
+            *out += r2[j] * w2;
+            *out += r3[j] * w3;
+            *out += r4[j] * w4;
+            *out += r5[j] * w5;
+            *out += r6[j] * w6;
+            *out += r7[j] * w7;
+        }
+    }
+    let remainder = weights.remainder();
+    let first = x.len() - remainder.len();
+    for (i, &xi) in (first..).zip(remainder) {
+        let ax = alpha * xi;
+        for (yi, &aij) in y.iter_mut().zip(a.row(i)) {
+            *yi += aij * ax;
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn scal_f32(alpha: f32, x: &mut [f32]) {
     let vector_len = x.len() / 16 * 16;

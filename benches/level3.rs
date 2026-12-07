@@ -398,9 +398,9 @@ fn structured(n: usize, iterations: usize) {
         }
     );
     macro_rules! tri_case {
-        ($rust:ident, $cblas:ident) => {
+        ($name:literal, $rust:ident, $cblas:ident, $side:ident, $ffi_side:ident) => {
             compare!(
-                stringify!($cblas).trim_start_matches("cblas_"),
+                $name,
                 cubic,
                 iterations,
                 || {
@@ -410,7 +410,7 @@ fn structured(n: usize, iterations: usize) {
                         1.0,
                         view(&triangular, n, n),
                         N,
-                        Side::Left,
+                        Side::$side,
                         UPPER,
                         Diagonal::NonUnit,
                         out(&mut c, n, n),
@@ -423,7 +423,7 @@ fn structured(n: usize, iterations: usize) {
                     unsafe {
                         ffi::$cblas(
                             ffi::ROW_MAJOR,
-                            ffi::LEFT,
+                            ffi::$ffi_side,
                             ffi::UPPER,
                             ffi::NO_TRANS,
                             ffi::NON_UNIT,
@@ -441,8 +441,10 @@ fn structured(n: usize, iterations: usize) {
             );
         };
     }
-    tri_case!(trmm, cblas_dtrmm);
-    tri_case!(trsm, cblas_dtrsm);
+    tri_case!("dtrmm", trmm, cblas_dtrmm, Left, LEFT);
+    tri_case!("dtrmm right", trmm, cblas_dtrmm, Right, RIGHT);
+    tri_case!("dtrsm", trsm, cblas_dtrsm, Left, LEFT);
+    tri_case!("dtrsm right", trsm, cblas_dtrsm, Right, RIGHT);
 }
 
 fn main() {
