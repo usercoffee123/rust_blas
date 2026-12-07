@@ -513,6 +513,54 @@ fn op_diagonal<T: MatrixScalar>(
     }
 }
 
+// Stream each source row once per destination row. Keep the original
+// dependency and arithmetic order within each element.
+fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    op: Transpose,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) {
+    let dim = a.rows();
+    let unit = diagonal == Diagonal::Unit;
+    for index in 0..dim {
+        let i = reverse_if(index, dim, if SOLVE { upper } else { !upper });
+        let diag = op_diagonal(a, op, diagonal, i);
+        let factor = if SOLVE { alpha } else { diag };
+        for dst in b.row_mut(i) {
+            *dst = factor * *dst;
+        }
+
+        let peers = if upper { i + 1..dim } else { 0..i };
+        let stored_row = a.row(i);
+        for p in peers {
+            let coefficient = match op {
+                Transpose::None => stored_row[p],
+                Transpose::Transpose => a.row(p)[i],
+                Transpose::ConjugateTranspose => a.row(p)[i].conj(),
+            };
+            let (dst, src) = b.row_update(i, p);
+            for (dst, &src) in dst.iter_mut().zip(src) {
+                let value = coefficient * src;
+                *dst = if SOLVE { *dst - value } else { *dst + value };
+            }
+        }
+        if SOLVE {
+            if !unit {
+                for dst in b.row_mut(i) {
+                    *dst = *dst / diag;
+                }
+            }
+        } else {
+            for dst in b.row_mut(i) {
+                *dst = alpha * *dst;
+            }
+        }
+    }
+}
+
 /// Multiplies a general matrix by a triangular matrix in place.
 ///
 /// Computes `B = alpha * op(A) * B` for the left side or
@@ -537,20 +585,7 @@ pub fn trmm<T: MatrixScalar>(
     }
     let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
     match side {
-        Side::Left => {
-            for index in 0..dim {
-                let i = reverse_if(index, dim, !upper);
-                let peers = if upper { i + 1..dim } else { 0..i };
-                let diag = op_diagonal(&a, op, diagonal, i);
-                for j in 0..b.cols() {
-                    let mut v = diag * b[(i, j)];
-                    for p in peers.clone() {
-                        v = v + read(&a, op, i, p) * b[(p, j)];
-                    }
-                    b[(i, j)] = alpha * v;
-                }
-            }
-        }
+        Side::Left => triangular_left::<T, false>(alpha, &a, op, upper, diagonal, &mut b),
         Side::Right => {
             for index in 0..dim {
                 let j = reverse_if(index, dim, upper);
@@ -601,20 +636,7 @@ pub fn trsm<T: MatrixScalar>(
     }
     let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
     match side {
-        Side::Left => {
-            for index in 0..dim {
-                let i = reverse_if(index, dim, upper);
-                let peers = if upper { i + 1..dim } else { 0..i };
-                let diag = op_diagonal(&a, op, diagonal, i);
-                for j in 0..b.cols() {
-                    let mut v = alpha * b[(i, j)];
-                    for p in peers.clone() {
-                        v = v - read(&a, op, i, p) * b[(p, j)];
-                    }
-                    b[(i, j)] = if unit { v } else { v / diag };
-                }
-            }
-        }
+        Side::Left => triangular_left::<T, true>(alpha, &a, op, upper, diagonal, &mut b),
         Side::Right => {
             for index in 0..dim {
                 let j = reverse_if(index, dim, !upper);

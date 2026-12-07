@@ -759,3 +759,124 @@ fn packed_symm_uses_only_stored_triangle_with_padded_and_partial_panels() {
         }
     }
 }
+
+#[test]
+fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
+    macro_rules! check {
+        ($complex:ident, $real:ty, $tol:expr) => {{
+            let (m, k, n) = (67, 131, 37);
+            let (lda, ldb, ldc) = (k + 2, n + 3, n + 4);
+            let pad = $complex::new(123.0, -456.0);
+            let mut a = vec![pad; m * lda];
+            let mut b = vec![pad; k * ldb];
+            for i in 0..m {
+                for p in 0..k {
+                    a[i * lda + p] = $complex::new(
+                        ((3 * i + p) % 17) as $real / 17.0 - 0.5,
+                        ((i + 2 * p) % 11) as $real / 11.0 - 0.4,
+                    );
+                }
+            }
+            for p in 0..k {
+                for j in 0..n {
+                    b[p * ldb + j] = $complex::new(
+                        ((p + 2 * j) % 19) as $real / 19.0 - 0.5,
+                        ((3 * p + j) % 13) as $real / 13.0 - 0.4,
+                    );
+                }
+            }
+            let a = MatrixRef::with_stride(&a, m, k, lda).unwrap();
+            let b = MatrixRef::with_stride(&b, k, n, ldb).unwrap();
+            let alpha = $complex::new(-0.75, 0.25);
+            for beta in [$complex::new(0.0, 0.0), $complex::new(0.5, -0.25)] {
+                let zero = $complex::new(0.0, 0.0);
+                let previous = if beta == zero {
+                    $complex::new(<$real>::NAN, <$real>::NAN)
+                } else {
+                    $complex::new(0.25, -0.5)
+                };
+                let mut c = vec![pad; m * ldc];
+                for row in c.chunks_exact_mut(ldc) {
+                    row[..n].fill(previous);
+                }
+                gemm(
+                    alpha,
+                    a,
+                    N,
+                    b,
+                    N,
+                    beta,
+                    MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                )
+                .unwrap();
+                for (i, row) in c.chunks_exact(ldc).enumerate() {
+                    for (j, &got) in row[..n].iter().enumerate() {
+                        let mut product = zero;
+                        for p in 0..k {
+                            product = product + a[(i, p)] * b[(p, j)];
+                        }
+                        let mut want = alpha * product;
+                        if beta != zero {
+                            want = want + beta * previous;
+                        }
+                        assert!((got.re - want.re).abs() < $tol, "real ({i}, {j})");
+                        assert!((got.im - want.im).abs() < $tol, "imag ({i}, {j})");
+                    }
+                    assert_eq!(&row[n..], &[pad; 4]);
+                }
+            }
+        }};
+    }
+    check!(Complex32, f32, 1e-5);
+    check!(Complex64, f64, 1e-12);
+}
+
+#[test]
+fn left_triangular_adjoint_preserves_rhs_padding_and_ignores_unit_diagonal() {
+    let z = Complex64::new;
+    let nan = z(f64::NAN, f64::NAN);
+    let marker = z(789.0, -123.0);
+    let a = [nan, z(2.0, 3.0), marker, nan, nan, marker];
+    let a = MatrixRef::with_stride(&a, 2, 2, 3).unwrap();
+    let initial = [
+        z(1.0, 2.0),
+        z(-1.0, 1.0),
+        marker,
+        z(3.0, -1.0),
+        z(2.0, 1.0),
+        marker,
+    ];
+    let mut rhs = initial;
+    trmm(
+        z(1.0, 0.0),
+        a,
+        H,
+        Side::Left,
+        Triangle::Upper,
+        Diagonal::Unit,
+        MatrixMut::with_stride(&mut rhs, 2, 2, 3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rhs,
+        [
+            initial[0],
+            initial[1],
+            marker,
+            z(11.0, 0.0),
+            z(3.0, 6.0),
+            marker
+        ]
+    );
+    trsm(
+        z(1.0, 0.0),
+        a,
+        H,
+        Side::Left,
+        Triangle::Upper,
+        Diagonal::Unit,
+        MatrixMut::with_stride(&mut rhs, 2, 2, 3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rhs, initial);
+}

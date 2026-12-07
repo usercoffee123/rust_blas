@@ -222,6 +222,78 @@ fn compare_grouped(sme: &Sme) {
     }
 }
 
+fn compare_reused_a(sme: &Sme) {
+    const PRODUCTS: usize = 4;
+    println!("Median µs/product for {PRODUCTS} distinct B matrices and one A");
+    println!("n | Repack each call | Pack once per batch | A already packed | OpenBLAS");
+    for n in [128, 256, 512, 1024] {
+        let p = Problem { m: n, n, k: n };
+        let a = input(n * n, 5);
+        let inputs: [Vec<f32>; PRODUCTS] =
+            std::array::from_fn(|i| input(n * n, 29 + 13 * i as u32));
+        let mut c = vec![0.; n * n];
+        let mut scratch = vec![0.; n * n];
+        let mut prepared_storage = vec![0.; n * n];
+        let prepared = sme.pack_a(n, n, &a, &mut prepared_storage).unwrap();
+
+        let mut expected = vec![0.; n * n];
+        for b in &inputs {
+            p.openblas(&a, b, &mut expected);
+            sme.mul_packed_into(n, &prepared, b, &mut c).unwrap();
+            assert!(expected
+                .iter()
+                .zip(&c)
+                .all(|(&x, &y)| (x - y).abs() < 0.002));
+        }
+
+        let mut batch_scratch = vec![0.; n * n];
+        let mut run = |case| {
+            let a = black_box(&a);
+            let packed_once = if case == 1 {
+                Some(sme.pack_a(n, n, a, &mut batch_scratch).unwrap())
+            } else {
+                None
+            };
+            for b in &inputs {
+                let b = black_box(b);
+                match case {
+                    0 => sme.mul_into(n, n, n, a, b, &mut c, &mut scratch).unwrap(),
+                    1 => sme
+                        .mul_packed_into(n, packed_once.as_ref().unwrap(), b, &mut c)
+                        .unwrap(),
+                    2 => sme.mul_packed_into(n, &prepared, b, &mut c).unwrap(),
+                    _ => p.openblas(a, b, &mut c),
+                }
+                black_box(&c);
+            }
+        };
+
+        let mut samples = [[0.; 8]; 4];
+        for round in 0..8 {
+            for offset in 0..4 {
+                let case = (round + offset) % 4;
+                run(case);
+                let start = Instant::now();
+                let mut batches = 0;
+                loop {
+                    run(case);
+                    batches += 1;
+                    if start.elapsed().as_millis() >= 35 {
+                        break;
+                    }
+                }
+                samples[case][round] =
+                    start.elapsed().as_secs_f64() * 1e6 / (batches * PRODUCTS) as f64;
+            }
+        }
+        let [repack, batch, prepared, ob] = samples.map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            (times[3] + times[4]) / 2.
+        });
+        println!("{n} | {repack:.3} | {batch:.3} | {prepared:.3} | {ob:.3}");
+    }
+}
+
 fn main() {
     let sme = Sme::detect().expect("SME feature flag unavailable");
     // These calls take no pointers. Configure the reference on this thread
@@ -263,6 +335,10 @@ fn main() {
         check_shapes.len()
     );
     if std::env::args().any(|a| a == "--check-only") {
+        return;
+    }
+    if std::env::args().any(|a| a == "--reuse-a") {
+        compare_reused_a(&sme);
         return;
     }
     if std::env::args().any(|a| a == "--grouped") {

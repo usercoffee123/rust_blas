@@ -1,4 +1,4 @@
-//! Packed SIMD microkernels for real GEMM.
+//! Packed SIMD microkernels for real and complex GEMM.
 
 use crate::{MatrixMut, MatrixRef, Side, Transpose, Triangle};
 use wide::{f32x4, f64x2};
@@ -217,3 +217,87 @@ pub(crate) fn symm_f64(
         Side::Right => packed_f64::<false, true>(alpha, b, n, a, n, beta, c, triangle),
     }
 }
+
+// Non-transposed complex GEMM. Pack a short RHS panel into separate
+// real and imaginary vectors, then reuse it across a tile of output rows.
+macro_rules! packed_complex_gemm {
+    ($name:ident, $complex:ident, $vec:ident, $lanes:literal) => {
+        pub(crate) fn $name(
+            alpha: crate::$complex,
+            a: MatrixRef<'_, crate::$complex>,
+            b: MatrixRef<'_, crate::$complex>,
+            beta: crate::$complex,
+            c: &mut MatrixMut<'_, crate::$complex>,
+        ) -> bool {
+            use crate::$complex;
+            const MR: usize = 32;
+            const NR: usize = 2 * $lanes;
+            const KC: usize = 128;
+            let (m, k, n) = (a.rows(), a.cols(), b.cols());
+            if m < 64 || k < 32 || n < 32 {
+                return false;
+            }
+            let zero = $complex::new(0.0, 0.0);
+            let mut packed = [[$vec::ZERO; 4]; KC];
+            for j in (0..n).step_by(NR) {
+                let cols = (n - j).min(NR);
+                for i in (0..m).step_by(MR) {
+                    let rows = (m - i).min(MR);
+                    let mut tile = [[$vec::ZERO; 4]; MR];
+                    for p in (0..k).step_by(KC) {
+                        let depth = (k - p).min(KC);
+                        let panel = &mut packed[..depth];
+                        for (q, out) in panel.iter_mut().enumerate() {
+                            let input = &b.row(p + q)[j..j + cols];
+                            let mut re = [0.0; NR];
+                            let mut im = [0.0; NR];
+                            for ((r, i), value) in re.iter_mut().zip(&mut im).zip(input) {
+                                *r = value.re;
+                                *i = value.im;
+                            }
+                            *out = [
+                                $vec::from(std::array::from_fn(|x| re[x])),
+                                $vec::from(std::array::from_fn(|x| im[x])),
+                                $vec::from(std::array::from_fn(|x| re[x + $lanes])),
+                                $vec::from(std::array::from_fn(|x| im[x + $lanes])),
+                            ];
+                        }
+                        for (r, acc) in tile[..rows].iter_mut().enumerate() {
+                            let lhs = &a.row(i + r)[p..p + depth];
+                            let [mut re0, mut im0, mut re1, mut im1] = *acc;
+                            for (&left, &[br0, bi0, br1, bi1]) in lhs.iter().zip(panel.iter()) {
+                                let ar = $vec::splat(left.re);
+                                let ai = $vec::splat(left.im);
+                                re0 += ar * br0 - ai * bi0;
+                                im0 += ar * bi0 + ai * br0;
+                                re1 += ar * br1 - ai * bi1;
+                                im1 += ar * bi1 + ai * br1;
+                            }
+                            *acc = [re0, im0, re1, im1];
+                        }
+                    }
+                    for (r, &[re0, im0, re1, im1]) in tile[..rows].iter().enumerate() {
+                        let re = [re0.to_array(), re1.to_array()];
+                        let im = [im0.to_array(), im1.to_array()];
+                        for (s, dest) in c.row_mut(i + r)[j..j + cols].iter_mut().enumerate() {
+                            let value = alpha
+                                * $complex::new(
+                                    re[s / $lanes][s % $lanes],
+                                    im[s / $lanes][s % $lanes],
+                                );
+                            *dest = if beta == zero {
+                                value
+                            } else {
+                                value + beta * *dest
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
+    };
+}
+
+packed_complex_gemm!(gemm_c32, Complex32, f32x4, 4);
+packed_complex_gemm!(gemm_c64, Complex64, f64x2, 2);

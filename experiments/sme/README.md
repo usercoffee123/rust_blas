@@ -273,6 +273,31 @@ Across two runs, the workspace at 4096³ took 91.34–97.06 ms versus
 The measured workspace difference varied between runs, so it should
 not be treated as a fixed wrapper overhead.
 
+## Reusing A across different right operands
+
+Run `bash experiments/sme/run.sh --reuse-a`. The benchmark multiplies one A
+by four distinct B matrices using reused output and scratch buffers. It
+reports time per product for repacking A on every call, packing it once
+inside the four-product batch, and reusing A packed before the timer.
+The last mode measures the steady state of `Sme::pack_a` followed by
+`Sme::mul_packed_into`, not the first product's cost.
+
+On Apple M4, the second single-threaded run gave these medians in µs/product.
+
+| Square size | Repack each call | Pack once per batch | A already packed | OpenBLAS |
+| --- | ---: | ---: | ---: | ---: |
+| 128 | 5.078 | 3.294 | 2.261 | 2.632 |
+| 256 | 27.729 | 20.056 | 17.570 | 18.936 |
+| 512 | 169.460 | 147.905 | 141.158 | 149.162 |
+| 1024 | 1559.645 | 1451.977 | 1404.757 | 1252.807 |
+
+At 256³, packing once per batch closes most of the gap, and reusing an
+already packed A beats OpenBLAS in this workload. At 1024³, even the
+prepacked path trails OpenBLAS when cycling through four B matrices.
+An alternative packing loop improved isolated packing for some shapes
+but produced little end-to-end benefit, so the production packer was
+left unchanged.
+
 ## Transposed FP64 GEMV
 
 Run `bash experiments/sme/run.sh --gemv` on supported hardware. This

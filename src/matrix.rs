@@ -235,6 +235,20 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
+    /// Borrows a destination row and a distinct source row without including padding.
+    #[inline]
+    pub(crate) fn row_update(&mut self, dst: usize, src: usize) -> (&mut [T], &[T]) {
+        debug_assert_ne!(dst, src);
+        let (dst_range, src_range) = (self.layout.row(dst), self.layout.row(src));
+        if dst < src {
+            let (left, right) = self.data.split_at_mut(src_range.start);
+            (&mut left[dst_range], &right[..self.layout.cols])
+        } else {
+            let (left, right) = self.data.split_at_mut(dst_range.start);
+            (&mut right[..self.layout.cols], &left[src_range])
+        }
+    }
+
     /// Returns a mutable logical row without padding. Panics if `index` is out of bounds.
     #[inline]
     pub fn row_mut(&mut self, index: usize) -> &mut [T] {
@@ -362,6 +376,18 @@ mod private {
     }
 
     impl Scalar for Complex32 {
+        fn packed_gemm(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            ta: Transpose,
+            b: MatrixRef<'_, Self>,
+            tb: Transpose,
+            beta: Self,
+            c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            ta == Transpose::None && tb == Transpose::None && gemm::gemm_c32(alpha, a, b, beta, c)
+        }
+
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::complex_dot_f32(x, y, _conjugate)
@@ -369,6 +395,18 @@ mod private {
     }
 
     impl Scalar for Complex64 {
+        fn packed_gemm(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            ta: Transpose,
+            b: MatrixRef<'_, Self>,
+            tb: Transpose,
+            beta: Self,
+            c: &mut MatrixMut<'_, Self>,
+        ) -> bool {
+            ta == Transpose::None && tb == Transpose::None && gemm::gemm_c64(alpha, a, b, beta, c)
+        }
+
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::complex_dot_f64(x, y, _conjugate)
