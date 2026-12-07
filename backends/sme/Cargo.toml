@@ -6,3 +6,4 @@ publish = false
 
 [features]
 sme2-gemv = []
+sme2-gemm = []

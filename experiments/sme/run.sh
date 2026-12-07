@@ -16,6 +16,10 @@ if [[ "${1:-}" == --gemv ]]; then
     bin=blas-sme-gemv-experiment
     build_options=(--bin "$bin" --features sme2-gemv)
     shift
+elif [[ "${1:-}" == --dgemm ]]; then
+    bin=blas-sme-dgemm-experiment
+    build_options=(--bin "$bin" --features sme2-gemm)
+    shift
 fi
 OPENBLAS_NUM_THREADS=1 DYLD_LIBRARY_PATH="$(dirname "$openblas")" \
     cargo rustc --offline --release --manifest-path experiments/sme/Cargo.toml \

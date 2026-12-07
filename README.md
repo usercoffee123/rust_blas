@@ -189,6 +189,20 @@ Unsupported targets and CPUs return `None` from `Sme::detect()`.
 The native call lives in an optional backend crate, so this library still
 forbids `unsafe`. See the [correctness and performance results](experiments/sme/README.md).
 
+## Optional FP64 SME2 GEMM
+
+Enable the `sme2-gemm` feature and reuse a `GemmWorkspace::prefer_sme()`.
+Call `workspace.multiply_f64_into_with(a, b, c, options)` to compute
+`C = alpha * op(A) * op(B) + beta * C` and see which backend ran. The
+native path requires contiguous nontransposed inputs and output, dimensions
+of at least 32, and an Apple CPU with FP64 ZA and a 512-bit streaming vector
+length. Other cases fall back to portable Rust. The workspace reuses packing
+scratch between calls. The default safe GEMM APIs are unchanged.
+
+Run `bash experiments/sme/run.sh --dgemm` on supported hardware to compare
+safe Rust, the opt-in backend, and single-threaded OpenBLAS.
+
+
 ## Opt in to transposed FP64 GEMV on SME2
 
 Enable the `sme2-gemv` Cargo feature (it includes `sme`). The

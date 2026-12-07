@@ -42,6 +42,22 @@ extern "C" {
     ) -> std::ffi::c_int;
 }
 
+#[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
+extern "C" {
+    fn blas_sme2_dgemm_available() -> std::ffi::c_int;
+    fn blas_sme2_dgemm(
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: *const f64,
+        b: *const f64,
+        beta: f64,
+        c: *mut f64,
+        scratch: *mut f64,
+    ) -> std::ffi::c_int;
+}
+
 /// An operand or scratch buffer does not match the requested dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShapeMismatch;
@@ -61,6 +77,8 @@ const MAX_GROUP_COLUMNS: usize = 1024;
 /// A handle to the optional Arm SME backend.
 pub struct Sme {
     grouped: bool,
+    #[cfg(feature = "sme2-gemm")]
+    dgemm: bool,
     #[cfg(feature = "sme2-gemv")]
     gemv_f64: bool,
 }
@@ -80,6 +98,9 @@ impl Sme {
                 let gemv_f64 = unsafe { blas_sme2_f64_gemv_available() } != 0;
                 return Some(Self {
                     grouped,
+                    // SAFETY: This function only queries OS feature flags.
+                    #[cfg(feature = "sme2-gemm")]
+                    dgemm: unsafe { blas_sme2_dgemm_available() } != 0,
                     #[cfg(feature = "sme2-gemv")]
                     gemv_f64,
                 });
@@ -154,6 +175,61 @@ impl Sme {
                 )
             } != 0)
         }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = beta;
+            Ok(false)
+        }
+    }
+
+    /// Whether the optional FP64 ZA GEMM path is available.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn supports_f64_gemm(&self) -> bool {
+        self.dgemm
+    }
+
+    /// Tries a contiguous row-major FP64 GEMM. Returns false without changing
+    /// C if the kernel cannot run. Scratch must be exactly m*k elements.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dgemm(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: &[f64],
+        b: &[f64],
+        beta: f64,
+        c: &mut [f64],
+        scratch: &mut [f64],
+    ) -> Result<bool, ShapeMismatch> {
+        if m.checked_mul(k) != Some(a.len())
+            || scratch.len() != a.len()
+            || k.checked_mul(n) != Some(b.len())
+            || m.checked_mul(n) != Some(c.len())
+        {
+            return Err(ShapeMismatch);
+        }
+        if !self.dgemm || alpha == 0. || m.min(n).min(k) < 32 {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: Checked lengths cover all accesses. C and scratch
+        // are exclusively borrowed, and the OS confirmed FP64 ZA.
+        return Ok(unsafe {
+            blas_sme2_dgemm(
+                m,
+                n,
+                k,
+                alpha,
+                a.as_ptr(),
+                b.as_ptr(),
+                beta,
+                c.as_mut_ptr(),
+                scratch.as_mut_ptr(),
+            )
+        } != 0);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = beta;

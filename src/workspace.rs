@@ -1,4 +1,4 @@
-//! View-based dispatch and reusable scratch for repeated FP32 GEMM.
+//! View-based dispatch and reusable scratch for repeated GEMM.
 
 use crate::{ops::check_gemm, MatrixMut, MatrixRef, OperationError};
 
@@ -11,7 +11,7 @@ pub enum GemmBackend {
     Sme,
 }
 
-/// Reusable workspace for overwriting C with A × B in single precision.
+/// Reusable workspace for matrix multiplication with reusable scratch.
 ///
 /// Shapes come from checked views. The default selects the portable
 /// implementation. Use [`Self::prefer_sme`] to request hardware acceleration.
@@ -23,6 +23,8 @@ pub struct GemmWorkspace {
     a_scratch: Vec<f32>,
     #[cfg(feature = "sme")]
     b_scratch: Vec<f32>,
+    #[cfg(feature = "sme2-gemm")]
+    a_f64_scratch: Vec<f64>,
 }
 
 impl GemmWorkspace {
@@ -98,15 +100,64 @@ impl GemmWorkspace {
         a.mul_mat_into(b, out)?;
         Ok(GemmBackend::Portable)
     }
+    /// Computes FP64 GEMM with reusable scratch and reports the backend.
+    ///
+    /// Native SME2 requires contiguous, nontransposed operands and output.
+    /// Other layouts, small shapes and unsupported CPUs use portable Rust.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn multiply_f64_into_with(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        b: MatrixRef<'_, f64>,
+        mut out: MatrixMut<'_, f64>,
+        options: crate::GemmOptions<f64>,
+    ) -> Result<GemmBackend, OperationError> {
+        use crate::{level3::shape, Transpose};
+        let (m, k) = shape(&a, options.op_a);
+        let (bk, n) = shape(&b, options.op_b);
+        check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
+        if options.op_a == Transpose::None
+            && options.op_b == Transpose::None
+            && options.alpha != 0.
+            && m.min(n).min(k) >= 32
+        {
+            if let (Some(sme), Some(ad), Some(bd), Some(cd)) = (
+                self.sme.as_ref().filter(|sme| sme.supports_f64_gemm()),
+                a.contiguous_data(),
+                b.contiguous_data(),
+                out.contiguous_data_mut(),
+            ) {
+                if grow(&mut self.a_f64_scratch, ad.len())
+                    && sme
+                        .try_dgemm(
+                            m,
+                            n,
+                            k,
+                            options.alpha,
+                            ad,
+                            bd,
+                            options.beta,
+                            cd,
+                            &mut self.a_f64_scratch[..ad.len()],
+                        )
+                        .unwrap_or(false)
+                {
+                    return Ok(GemmBackend::Sme);
+                }
+            }
+        }
+        a.mul_mat_into_with(b, out, options)?;
+        Ok(GemmBackend::Portable)
+    }
 }
 
 #[cfg(feature = "sme")]
-fn grow(buffer: &mut Vec<f32>, len: usize) -> bool {
+fn grow<T: Default + Copy>(buffer: &mut Vec<T>, len: usize) -> bool {
     if buffer.len() < len {
         if buffer.try_reserve_exact(len - buffer.len()).is_err() {
             return false;
         }
-        buffer.resize(len, 0.);
+        buffer.resize(len, T::default());
     }
     true
 }

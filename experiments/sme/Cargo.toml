@@ -13,8 +13,14 @@ blas-rust = { path = "../..", features = ["sme"] }
 
 [features]
 sme2-gemv = ["blas-rust/sme2-gemv"]
+sme2-gemm = ["blas-rust/sme2-gemm"]
 
 [[bin]]
 name = "blas-sme-gemv-experiment"
 path = "gemv.rs"
 required-features = ["sme2-gemv"]
+
+[[bin]]
+name = "blas-sme-dgemm-experiment"
+path = "dgemm.rs"
+required-features = ["sme2-gemm"]
