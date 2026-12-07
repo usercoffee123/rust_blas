@@ -406,6 +406,10 @@ mod private {
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f32(x, y)
         }
+        #[inline]
+        fn four_row_dot(rows: [&[Self]; 4], x: &[Self]) -> Option<[Self; 4]> {
+            Some(simd::four_row_dot_f32(rows, x))
+        }
         fn packed_gemm(
             alpha: Self,
             a: MatrixRef<'_, Self>,

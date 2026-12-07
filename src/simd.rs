@@ -591,26 +591,41 @@ pub(crate) fn mixed_dot(initial: f64, x: &[f32], y: &[f32]) -> f64 {
     sum
 }
 
-#[inline]
-pub(crate) fn four_row_dot_f64(rows: [&[f64]; 4], x: &[f64]) -> [f64; 4] {
-    let mut lo = [f64x2::ZERO; 4];
-    let mut hi = [f64x2::ZERO; 4];
-    let end = x.len() / 4 * 4;
-    for (i, values) in x[..end].chunks_exact(4).enumerate() {
-        let p = i * 4;
-        let (xl, xh) = (load_f64(values), load_f64(&values[2..]));
-        for r in 0..4 {
-            lo[r] += load_f64(&rows[r][p..]) * xl;
-            hi[r] += load_f64(&rows[r][p + 2..]) * xh;
+// Each x vector is shared across four rows. Zip prechecked row chunks
+// so the optimized loop need not revalidate a matrix index for each load.
+macro_rules! four_row_dot {
+    ($name:ident, $t:ty, $v:ident, $load:ident, $lanes:literal) => {
+        #[inline]
+        pub(crate) fn $name(rows: [&[$t]; 4], x: &[$t]) -> [$t; 4] {
+            const WIDTH: usize = 2 * $lanes;
+            let mut lo = [$v::ZERO; 4];
+            let mut hi = [$v::ZERO; 4];
+            let [a, b, c, d] = rows;
+            for ((((x, a), b), c), d) in x
+                .chunks_exact(WIDTH)
+                .zip(a.chunks_exact(WIDTH))
+                .zip(b.chunks_exact(WIDTH))
+                .zip(c.chunks_exact(WIDTH))
+                .zip(d.chunks_exact(WIDTH))
+            {
+                let (xl, xh) = ($load(x), $load(&x[$lanes..]));
+                for (r, row) in [a, b, c, d].into_iter().enumerate() {
+                    lo[r] += $load(row) * xl;
+                    hi[r] += $load(&row[$lanes..]) * xh;
+                }
+            }
+            let end = x.len() / WIDTH * WIDTH;
+            std::array::from_fn(|r| {
+                rows[r][end..]
+                    .iter()
+                    .zip(&x[end..])
+                    .fold((lo[r] + hi[r]).reduce_add(), |sum, (&a, &b)| sum + a * b)
+            })
         }
-    }
-    std::array::from_fn(|r| {
-        rows[r][end..]
-            .iter()
-            .zip(&x[end..])
-            .fold((lo[r] + hi[r]).reduce_add(), |sum, (&a, &b)| sum + a * b)
-    })
+    };
 }
+four_row_dot!(four_row_dot_f32, f32, f32x4, load_f32, 4);
+four_row_dot!(four_row_dot_f64, f64, f64x2, load_f64, 2);
 
 #[inline]
 pub(crate) fn complex_dot_f32(x: &[Complex32], y: &[Complex32], conjugate: bool) -> Complex32 {

@@ -507,3 +507,22 @@ fn check_transposed_f64_tiles(m: usize, n: usize, stride: usize) {
         }
     }
 }
+
+#[test]
+fn dense_f32_gemv_handles_padded_rows_and_tails() {
+    let (m, n, stride) = (9, 259, 262);
+    let mut data = vec![f32::NAN; m * stride];
+    for i in 0..m {
+        for j in 0..n {
+            data[i * stride + j] = ((13 * i + 7 * j) % 31) as f32 - 15.;
+        }
+    }
+    let a = MatrixRef::with_stride(&data, m, n, stride).unwrap();
+    let x: Vec<_> = (0..n).map(|i| (i % 7) as f32 - 3.).collect();
+    let mut y = [3.; 9];
+    gemv(N, 2., a, &x, -0.5, &mut y).unwrap();
+    for (i, got) in y.into_iter().enumerate() {
+        let dot: f32 = a.row(i).iter().zip(&x).map(|(a, x)| a * x).sum();
+        assert_eq!(got, 2. * dot - 1.5);
+    }
+}
