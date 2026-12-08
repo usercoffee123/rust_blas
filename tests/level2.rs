@@ -526,3 +526,43 @@ fn dense_f32_gemv_handles_padded_rows_and_tails() {
         assert_eq!(got, 2. * dot - 1.5);
     }
 }
+
+#[test]
+fn dense_symv_tiles_and_tails_do_not_read_unstored_data() {
+    for n in [16, 17, 23, 32, 35] {
+        let stride = n + 3;
+        let x: Vec<_> = (0..n).map(|i| (i % 7) as f64 - 3.).collect();
+        let val = |i: usize, j: usize| ((i.min(j) * 3 + i.max(j) * 5) % 13) as f64 - 6.;
+        for triangle in [U, L] {
+            let mut data = vec![f64::NAN; n * stride];
+            for i in 0..n {
+                for j in 0..n {
+                    if (triangle == U && j >= i) || (triangle == L && j <= i) {
+                        data[i * stride + j] = val(i, j);
+                    }
+                }
+            }
+            let data32: Vec<_> = data.iter().map(|&v| v as f32).collect();
+            let x32: Vec<_> = x.iter().map(|&v| v as f32).collect();
+            for (beta, initial) in [(0., f64::NAN), (-0.5, 4.)] {
+                let mut y = vec![initial; n];
+                let mut y32 = vec![initial as f32; n];
+                let a = MatrixRef::with_stride(&data, n, n, stride).unwrap();
+                let a32 = MatrixRef::with_stride(&data32, n, n, stride).unwrap();
+                symv(triangle, 0.5, a, &x, beta, &mut y).unwrap();
+                symv(triangle, 0.5, a32, &x32, beta as f32, &mut y32).unwrap();
+                for i in 0..n {
+                    let scaled = if beta == 0. { 0. } else { beta * initial };
+                    let expected = scaled
+                        + 0.5
+                            * x.iter()
+                                .enumerate()
+                                .map(|(j, x)| val(i, j) * x)
+                                .sum::<f64>();
+                    assert_eq!(y[i], expected);
+                    assert_eq!(f64::from(y32[i]), expected);
+                }
+            }
+        }
+    }
+}

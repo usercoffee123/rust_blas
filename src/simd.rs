@@ -25,48 +25,52 @@ fn store_f64(value: f64x2, out: &mut [f64]) {
 
 #[inline]
 pub(crate) fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
-    let vector_len = x.len() / 16 * 16;
+    let x_chunks = x.chunks_exact(16);
+    let x_tail = x_chunks.remainder();
+    let mut y_chunks = y.chunks_exact_mut(16);
     let alpha_value = alpha;
     let alpha = f32x4::splat(alpha);
-    for i in (0..vector_len).step_by(16) {
-        let x0 = load_f32(&x[i..i + 4]);
-        let x1 = load_f32(&x[i + 4..i + 8]);
-        let x2 = load_f32(&x[i + 8..i + 12]);
-        let x3 = load_f32(&x[i + 12..i + 16]);
-        let y0 = load_f32(&y[i..i + 4]);
-        let y1 = load_f32(&y[i + 4..i + 8]);
-        let y2 = load_f32(&y[i + 8..i + 12]);
-        let y3 = load_f32(&y[i + 12..i + 16]);
-        store_f32(y0 + alpha * x0, &mut y[i..i + 4]);
-        store_f32(y1 + alpha * x1, &mut y[i + 4..i + 8]);
-        store_f32(y2 + alpha * x2, &mut y[i + 8..i + 12]);
-        store_f32(y3 + alpha * x3, &mut y[i + 12..i + 16]);
+    for (x, y) in x_chunks.zip(y_chunks.by_ref()) {
+        let x0 = load_f32(&x[0..4]);
+        let x1 = load_f32(&x[4..8]);
+        let x2 = load_f32(&x[8..12]);
+        let x3 = load_f32(&x[12..16]);
+        let y0 = load_f32(&y[0..4]);
+        let y1 = load_f32(&y[4..8]);
+        let y2 = load_f32(&y[8..12]);
+        let y3 = load_f32(&y[12..16]);
+        store_f32(y0 + alpha * x0, &mut y[0..4]);
+        store_f32(y1 + alpha * x1, &mut y[4..8]);
+        store_f32(y2 + alpha * x2, &mut y[8..12]);
+        store_f32(y3 + alpha * x3, &mut y[12..16]);
     }
-    for (xi, yi) in x[vector_len..].iter().zip(&mut y[vector_len..]) {
+    for (xi, yi) in x_tail.iter().zip(y_chunks.into_remainder()) {
         *yi += alpha_value * *xi;
     }
 }
 
 #[inline]
 pub(crate) fn axpy_f64(alpha: f64, x: &[f64], y: &mut [f64]) {
-    let vector_len = x.len() / 8 * 8;
+    let x_chunks = x.chunks_exact(8);
+    let x_tail = x_chunks.remainder();
+    let mut y_chunks = y.chunks_exact_mut(8);
     let alpha_value = alpha;
     let alpha = f64x2::splat(alpha);
-    for i in (0..vector_len).step_by(8) {
-        let x0 = load_f64(&x[i..i + 2]);
-        let x1 = load_f64(&x[i + 2..i + 4]);
-        let x2 = load_f64(&x[i + 4..i + 6]);
-        let x3 = load_f64(&x[i + 6..i + 8]);
-        let y0 = load_f64(&y[i..i + 2]);
-        let y1 = load_f64(&y[i + 2..i + 4]);
-        let y2 = load_f64(&y[i + 4..i + 6]);
-        let y3 = load_f64(&y[i + 6..i + 8]);
-        store_f64(y0 + alpha * x0, &mut y[i..i + 2]);
-        store_f64(y1 + alpha * x1, &mut y[i + 2..i + 4]);
-        store_f64(y2 + alpha * x2, &mut y[i + 4..i + 6]);
-        store_f64(y3 + alpha * x3, &mut y[i + 6..i + 8]);
+    for (x, y) in x_chunks.zip(y_chunks.by_ref()) {
+        let x0 = load_f64(&x[0..2]);
+        let x1 = load_f64(&x[2..4]);
+        let x2 = load_f64(&x[4..6]);
+        let x3 = load_f64(&x[6..8]);
+        let y0 = load_f64(&y[0..2]);
+        let y1 = load_f64(&y[2..4]);
+        let y2 = load_f64(&y[4..6]);
+        let y3 = load_f64(&y[6..8]);
+        store_f64(y0 + alpha * x0, &mut y[0..2]);
+        store_f64(y1 + alpha * x1, &mut y[2..4]);
+        store_f64(y2 + alpha * x2, &mut y[4..6]);
+        store_f64(y3 + alpha * x3, &mut y[6..8]);
     }
-    for (xi, yi) in x[vector_len..].iter().zip(&mut y[vector_len..]) {
+    for (xi, yi) in x_tail.iter().zip(y_chunks.into_remainder()) {
         *yi += alpha_value * *xi;
     }
 }
@@ -198,32 +202,32 @@ pub(crate) fn gemv_transposed_f64_wide(
 
 #[inline]
 pub(crate) fn scal_f32(alpha: f32, x: &mut [f32]) {
-    let vector_len = x.len() / 16 * 16;
+    let mut chunks = x.chunks_exact_mut(16);
     let alpha_value = alpha;
     let alpha = f32x4::splat(alpha);
-    for i in (0..vector_len).step_by(16) {
+    for chunk in chunks.by_ref() {
         for offset in [0, 4, 8, 12] {
-            let xv = load_f32(&x[i + offset..i + offset + 4]);
-            store_f32(alpha * xv, &mut x[i + offset..i + offset + 4]);
+            let xv = load_f32(&chunk[offset..offset + 4]);
+            store_f32(alpha * xv, &mut chunk[offset..offset + 4]);
         }
     }
-    for xi in &mut x[vector_len..] {
+    for xi in chunks.into_remainder() {
         *xi *= alpha_value;
     }
 }
 
 #[inline]
 pub(crate) fn scal_f64(alpha: f64, x: &mut [f64]) {
-    let vector_len = x.len() / 8 * 8;
+    let mut chunks = x.chunks_exact_mut(8);
     let alpha_value = alpha;
     let alpha = f64x2::splat(alpha);
-    for i in (0..vector_len).step_by(8) {
+    for chunk in chunks.by_ref() {
         for offset in [0, 2, 4, 6] {
-            let xv = load_f64(&x[i + offset..i + offset + 2]);
-            store_f64(alpha * xv, &mut x[i + offset..i + offset + 2]);
+            let xv = load_f64(&chunk[offset..offset + 2]);
+            store_f64(alpha * xv, &mut chunk[offset..offset + 2]);
         }
     }
-    for xi in &mut x[vector_len..] {
+    for xi in chunks.into_remainder() {
         *xi *= alpha_value;
     }
 }
@@ -272,20 +276,21 @@ pub(crate) fn dot_f64(x: &[f64], y: &[f64]) -> f64 {
 
 #[inline]
 pub(crate) fn asum_f32(x: &[f32]) -> f32 {
-    let vector_len = x.len() / 16 * 16;
+    let chunks = x.chunks_exact(16);
+    let tail = chunks.remainder();
     let mut sum0 = f32x4::splat(0.0);
     let mut sum1 = f32x4::splat(0.0);
     let mut sum2 = f32x4::splat(0.0);
     let mut sum3 = f32x4::splat(0.0);
-    for i in (0..vector_len).step_by(16) {
-        sum0 += load_f32(&x[i..i + 4]).abs();
-        sum1 += load_f32(&x[i + 4..i + 8]).abs();
-        sum2 += load_f32(&x[i + 8..i + 12]).abs();
-        sum3 += load_f32(&x[i + 12..i + 16]).abs();
+    for chunk in chunks {
+        sum0 += load_f32(&chunk[0..4]).abs();
+        sum1 += load_f32(&chunk[4..8]).abs();
+        sum2 += load_f32(&chunk[8..12]).abs();
+        sum3 += load_f32(&chunk[12..16]).abs();
     }
     let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
     let mut result = ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
-    for value in &x[vector_len..] {
+    for value in tail {
         result += value.abs();
     }
     result
@@ -293,20 +298,21 @@ pub(crate) fn asum_f32(x: &[f32]) -> f32 {
 
 #[inline]
 pub(crate) fn asum_f64(x: &[f64]) -> f64 {
-    let vector_len = x.len() / 8 * 8;
+    let chunks = x.chunks_exact(8);
+    let tail = chunks.remainder();
     let mut sum0 = f64x2::splat(0.0);
     let mut sum1 = f64x2::splat(0.0);
     let mut sum2 = f64x2::splat(0.0);
     let mut sum3 = f64x2::splat(0.0);
-    for i in (0..vector_len).step_by(8) {
-        sum0 += load_f64(&x[i..i + 2]).abs();
-        sum1 += load_f64(&x[i + 2..i + 4]).abs();
-        sum2 += load_f64(&x[i + 4..i + 6]).abs();
-        sum3 += load_f64(&x[i + 6..i + 8]).abs();
+    for chunk in chunks {
+        sum0 += load_f64(&chunk[0..2]).abs();
+        sum1 += load_f64(&chunk[2..4]).abs();
+        sum2 += load_f64(&chunk[4..6]).abs();
+        sum3 += load_f64(&chunk[6..8]).abs();
     }
     let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
     let mut result = lanes[0] + lanes[1];
-    for value in &x[vector_len..] {
+    for value in tail {
         result += value.abs();
     }
     result
@@ -594,27 +600,36 @@ pub(crate) fn mixed_dot(initial: f64, x: &[f32], y: &[f32]) -> f64 {
 // Each x vector is shared across four rows. Zip prechecked row chunks
 // so the optimized loop need not revalidate a matrix index for each load.
 macro_rules! four_row_dot {
-    ($name:ident, $t:ty, $v:ident, $load:ident, $lanes:literal) => {
+    ($name:ident, $t:ty, $v:ident, $lanes:literal, $width:literal) => {
         #[inline]
         pub(crate) fn $name(rows: [&[$t]; 4], x: &[$t]) -> [$t; 4] {
-            const WIDTH: usize = 2 * $lanes;
             let mut lo = [$v::ZERO; 4];
             let mut hi = [$v::ZERO; 4];
             let [a, b, c, d] = rows;
+            let parts = |chunk: &[$t; $width]| {
+                let (lo, hi) = chunk.split_at($lanes);
+                (
+                    $v::new(lo.try_into().unwrap()),
+                    $v::new(hi.try_into().unwrap()),
+                )
+            };
             for ((((x, a), b), c), d) in x
-                .chunks_exact(WIDTH)
-                .zip(a.chunks_exact(WIDTH))
-                .zip(b.chunks_exact(WIDTH))
-                .zip(c.chunks_exact(WIDTH))
-                .zip(d.chunks_exact(WIDTH))
+                .as_chunks::<$width>()
+                .0
+                .iter()
+                .zip(a.as_chunks::<$width>().0)
+                .zip(b.as_chunks::<$width>().0)
+                .zip(c.as_chunks::<$width>().0)
+                .zip(d.as_chunks::<$width>().0)
             {
-                let (xl, xh) = ($load(x), $load(&x[$lanes..]));
+                let (xl, xh) = parts(x);
                 for (r, row) in [a, b, c, d].into_iter().enumerate() {
-                    lo[r] += $load(row) * xl;
-                    hi[r] += $load(&row[$lanes..]) * xh;
+                    let (rl, rh) = parts(row);
+                    lo[r] += rl * xl;
+                    hi[r] += rh * xh;
                 }
             }
-            let end = x.len() / WIDTH * WIDTH;
+            let end = x.len() / $width * $width;
             std::array::from_fn(|r| {
                 rows[r][end..]
                     .iter()
@@ -624,8 +639,50 @@ macro_rules! four_row_dot {
         }
     };
 }
-four_row_dot!(four_row_dot_f32, f32, f32x4, load_f32, 4);
-four_row_dot!(four_row_dot_f64, f64, f64x2, load_f64, 2);
+four_row_dot!(four_row_dot_f32, f32, f32x4, 4, 8);
+four_row_dot!(four_row_dot_f64, f64, f64x2, 2, 4);
+
+// Fused dot and output updates across an off-diagonal SYMV tile.
+macro_rules! symv_off_diagonal {
+    ($name:ident, $t:ty, $v:ident, $lanes:literal) => {
+        #[inline]
+        pub(crate) fn $name(rows: [&[$t]; 4], weights: [$t; 4], x: &[$t], y: &mut [$t]) -> [$t; 4] {
+            let [r0, r1, r2, r3] = rows;
+            let mut sum = [$v::ZERO; 4];
+            let w = weights.map($v::splat);
+            let mut tiles = y.as_chunks_mut::<$lanes>().0.iter_mut();
+            for (((((out, x), a), b), c), d) in tiles
+                .by_ref()
+                .zip(x.as_chunks::<$lanes>().0)
+                .zip(r0.as_chunks::<$lanes>().0)
+                .zip(r1.as_chunks::<$lanes>().0)
+                .zip(r2.as_chunks::<$lanes>().0)
+                .zip(r3.as_chunks::<$lanes>().0)
+            {
+                let x = $v::new(*x);
+                let mut acc = $v::new(*out);
+                for (r, row) in [a, b, c, d].into_iter().enumerate() {
+                    let a = $v::new(*row);
+                    sum[r] += a * x;
+                    acc += w[r] * a;
+                }
+                *out = acc.to_array();
+            }
+            let mut sum = sum.map($v::reduce_add);
+            let end = x.len() / $lanes * $lanes;
+            for (j, out) in (end..).zip(&mut y[end..]) {
+                for r in 0..4 {
+                    let a = rows[r][j];
+                    sum[r] += a * x[j];
+                    *out += weights[r] * a;
+                }
+            }
+            sum
+        }
+    };
+}
+symv_off_diagonal!(symv_off_diagonal_f32, f32, f32x4, 4);
+symv_off_diagonal!(symv_off_diagonal_f64, f64, f64x2, 2);
 
 #[inline]
 pub(crate) fn complex_dot_f32(x: &[Complex32], y: &[Complex32], conjugate: bool) -> Complex32 {

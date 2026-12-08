@@ -131,7 +131,7 @@ pub fn gemv<T: MatrixScalar>(
         }
     } else {
         let mut first = 0;
-        if n >= 256 {
+        if n >= 32 {
             for block in y.chunks_exact_mut(4) {
                 let rows = std::array::from_fn(|r| a.row(first + r));
                 let Some(sums) = crate::matrix::four_row_dot(rows, x) else {
@@ -370,7 +370,36 @@ fn mirrored_dense<T: MatrixScalar>(
     hermitian: bool,
 ) {
     let n = x.len();
-    for (i, &xi) in x.iter().enumerate() {
+    let mut first = 0;
+    if T::FUSED_SYMV && !hermitian && n >= 16 {
+        let is_upper = upper(triangle);
+        for tile in (0..n / 4 * 4).step_by(4) {
+            let rows: [_; 4] = std::array::from_fn(|r| a.row(tile + r));
+            // All four rows share this rectangular part of the stored
+            // triangle. Load its coefficients once for both contributions.
+            let shared = if is_upper { tile + 4..n } else { 0..tile };
+            let weights = std::array::from_fn(|r| alpha * x[tile + r]);
+            let sums = T::symv_off_diagonal(
+                rows.map(|row| &row[shared.clone()]),
+                weights,
+                &x[shared.clone()],
+                &mut y[shared],
+            );
+            for r in 0..4 {
+                let i = tile + r;
+                let mut sum = rows[r][i] * x[i];
+                let local = if is_upper { i + 1..tile + 4 } else { tile..i };
+                for j in local {
+                    let aij = rows[r][j];
+                    sum = sum + aij * x[j];
+                    y[j] = y[j] + weights[r] * aij;
+                }
+                y[i] = y[i] + alpha * (sum + sums[r]);
+            }
+            first += 4;
+        }
+    }
+    for (i, &xi) in x.iter().enumerate().skip(first) {
         let row = a.row(i);
         let diag = if hermitian {
             T::from_real(row[i].real())

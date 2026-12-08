@@ -221,9 +221,7 @@ macro_rules! complex_level1 {
                     let x = self;
                     let y = other.as_mut();
                     crate::check_lengths(x.len(), y.len())?;
-                    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-                        std::mem::swap(x, y);
-                    }
+                    x.swap_with_slice(y);
                     Ok(())
                 }
             }
@@ -321,6 +319,18 @@ macro_rules! complex_level1 {
                 a: $complex,
                 b: $complex,
             ) -> crate::rotation::ComplexGivens<$complex, $real> {
+                let a_sq = a.re * a.re + a.im * a.im;
+                let b_sq = b.re * b.re + b.im * b.im;
+                let sum_sq = a_sq + b_sq;
+                // Use unscaled sums only when both norms have normal
+                // squared magnitudes and the combined square is finite.
+                // Zero, extreme and non-finite inputs retain hypot semantics.
+                if a_sq >= <$real>::MIN_POSITIVE
+                    && b_sq >= <$real>::MIN_POSITIVE
+                    && sum_sq.is_finite()
+                {
+                    return finish_givens(a, b, a_sq.sqrt(), sum_sq.sqrt());
+                }
                 let abs_a = a.re.hypot(a.im);
                 let abs_b = b.re.hypot(b.im);
                 if abs_b == 0.0 {
@@ -337,7 +347,16 @@ macro_rules! complex_level1 {
                         s: $complex::new(b.re / abs_b, -b.im / abs_b),
                     };
                 }
-                let norm = abs_a.hypot(abs_b);
+                finish_givens(a, b, abs_a, abs_a.hypot(abs_b))
+            }
+
+            #[inline]
+            fn finish_givens(
+                a: $complex,
+                b: $complex,
+                abs_a: $real,
+                norm: $real,
+            ) -> crate::rotation::ComplexGivens<$complex, $real> {
                 let alpha = $complex::new(a.re / abs_a, a.im / abs_a);
                 let conjugate_b = $complex::new(b.re, -b.im);
                 let s = multiply(alpha, conjugate_b);

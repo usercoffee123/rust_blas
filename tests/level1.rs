@@ -366,3 +366,30 @@ fn complex_single_dot_cancels_large_products_before_they_overflow_the_sum() {
     assert_eq!(dot.re, 0.0);
     assert!(dot.im.is_infinite() && dot.im < 0.0);
 }
+
+#[test]
+fn complex_givens_handles_normal_and_extreme_scales() {
+    macro_rules! check {
+        ($complex:ident, $real:ty) => {{
+            for k in [1.0, <$real>::MIN_POSITIVE, <$real>::MAX / 16.0] {
+                let a = blas_rust::$complex::new(3.0 * k, 4.0 * k);
+                let b = blas_rust::$complex::new(0.0, 12.0 * k);
+                let rotation = blas_rust::rotation::givens(a, b);
+                let tolerance = 8.0 * <$real>::EPSILON;
+                assert!((rotation.r.re / k - 7.8).abs() <= tolerance * 8.0);
+                assert!((rotation.r.im / k - 10.4).abs() <= tolerance * 11.0);
+                assert!((rotation.c - 5.0 / 13.0).abs() <= tolerance);
+                assert!((rotation.s.re - 9.6 / 13.0).abs() <= tolerance);
+                assert!((rotation.s.im + 7.2 / 13.0).abs() <= tolerance);
+            }
+            let a = blas_rust::$complex::new(-1.0, 2.0);
+            let zero = blas_rust::$complex::new(0.0, 0.0);
+            let rotation = blas_rust::rotation::givens(a, zero);
+            assert_eq!(rotation.r, a);
+            assert_eq!(rotation.c, 1.0);
+            assert_eq!(rotation.s, zero);
+        }};
+    }
+    check!(Complex32, f32);
+    check!(Complex64, f64);
+}

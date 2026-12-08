@@ -257,6 +257,54 @@ fn reflected<T: MatrixScalar>(
     }
 }
 
+// Resolve symmetry once, instead of looking up the stored triangle for every
+// multiply. Keep the common small square case on the stack and cap the
+// workspace for larger cases. The packed f64 SYMM path needs no dense copy.
+#[allow(clippy::too_many_arguments)]
+fn materialized_product<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    side: Side,
+    triangle: Triangle,
+    beta: T,
+    c: MatrixMut<'_, T>,
+    hermitian: bool,
+    storage: &mut [T],
+) -> Result<(), MatrixError> {
+    let dim = a.rows();
+    for i in 0..dim {
+        let row = a.row(i);
+        for j in triangle_columns(triangle, i, dim) {
+            let value = row[j];
+            if i == j {
+                storage[i * dim + i] = if hermitian {
+                    T::from_real(value.real())
+                } else {
+                    value
+                };
+            } else {
+                storage[i * dim + j] = value;
+                storage[j * dim + i] = if hermitian { value.conj() } else { value };
+            }
+        }
+    }
+    let dense = MatrixRef::new(storage, dim, dim)?;
+    let (left, right) = match side {
+        Side::Left => (dense, b),
+        Side::Right => (b, dense),
+    };
+    gemm(
+        alpha,
+        left,
+        Transpose::None,
+        right,
+        Transpose::None,
+        beta,
+        c,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn structured_product<T: MatrixScalar>(
     alpha: T,
@@ -285,6 +333,45 @@ fn structured_product<T: MatrixScalar>(
     }
     if !hermitian && try_packed_symm(alpha, a, b, side, triangle, beta, &mut c) {
         return Ok(());
+    }
+    // Materializing a whole triangle can cost more than it saves when only
+    // a handful of rows or columns reuse it.
+    if dim >= 16 && m.min(n) >= 16 {
+        const STACK_ELEMENTS: usize = 32 * 32;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        if let Some(elements) = dim.checked_mul(dim) {
+            if elements <= STACK_ELEMENTS {
+                let mut storage = [T::zero(); STACK_ELEMENTS];
+                return materialized_product(
+                    alpha,
+                    a,
+                    b,
+                    side,
+                    triangle,
+                    beta,
+                    c,
+                    hermitian,
+                    &mut storage[..elements],
+                );
+            }
+            if elements <= MAX_BYTES / std::mem::size_of::<T>().max(1) {
+                let mut storage = Vec::new();
+                if storage.try_reserve_exact(elements).is_ok() {
+                    storage.resize(elements, T::zero());
+                    return materialized_product(
+                        alpha,
+                        a,
+                        b,
+                        side,
+                        triangle,
+                        beta,
+                        c,
+                        hermitian,
+                        &mut storage,
+                    );
+                }
+            }
+        }
     }
     for i in 0..m {
         for j in 0..n {
@@ -699,6 +786,32 @@ fn triangular_right_via_transpose<T: MatrixScalar, const SOLVE: bool>(
 ) {
     const WIDTH: usize = 16;
     let dim = a.rows();
+    // Transpose the stored coefficient triangle once, so every RHS tile
+    // can use the contiguous-row left kernel. This path is bounded to
+    // dim <= 256 by its callers. Keep the gather fallback on allocation
+    // failure and never read a unit diagonal or the unstored triangle.
+    let mut coefficients = Vec::new();
+    let (left_a, left_op) = if coefficients.try_reserve_exact(dim * dim).is_ok() {
+        coefficients.resize(dim * dim, T::zero());
+        let unit = diagonal == Diagonal::Unit;
+        for i in 0..dim {
+            let stored = a.row(i);
+            let cols = if upper {
+                i + usize::from(unit)..dim
+            } else {
+                0..i + usize::from(!unit)
+            };
+            for j in cols {
+                coefficients[j * dim + i] = stored[j];
+            }
+        }
+        (
+            MatrixRef::new(&coefficients, dim, dim).expect("transposed triangle shape"),
+            Transpose::None,
+        )
+    } else {
+        (*a, Transpose::Transpose)
+    };
     let mut data = [T::zero(); 256 * WIDTH];
     for first in (0..b.rows()).step_by(WIDTH) {
         let width = (b.rows() - first).min(WIDTH);
@@ -708,7 +821,7 @@ fn triangular_right_via_transpose<T: MatrixScalar, const SOLVE: bool>(
                 *dst = b.row(first + r)[c];
             }
         }
-        triangular_left::<T, SOLVE>(alpha, a, Transpose::Transpose, !upper, diagonal, &mut bt);
+        triangular_left::<T, SOLVE>(alpha, &left_a, left_op, !upper, diagonal, &mut bt);
         for c in 0..dim {
             for (r, &src) in bt.row(c).iter().enumerate() {
                 b.row_mut(first + r)[c] = src;

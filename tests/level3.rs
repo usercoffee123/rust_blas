@@ -165,6 +165,81 @@ fn symmetric_and_hermitian_products_read_only_stored_triangles() {
 }
 
 #[test]
+fn materialized_hemm_handles_padded_triangles_and_both_sides() {
+    let z = Complex64::new;
+    let poison = z(f64::NAN, f64::NAN);
+    let value = |i: usize, j: usize| {
+        z(
+            ((i.min(j) + i.max(j) * 7) % 11) as f64 - 5.0,
+            if i < j {
+                2.0
+            } else if i > j {
+                -2.0
+            } else {
+                0.0
+            },
+        )
+    };
+    for dim in [32, 65] {
+        let lda = dim + 3;
+        for triangle in [Triangle::Upper, Triangle::Lower] {
+            let mut stored = vec![poison; dim * lda];
+            for i in 0..dim {
+                for j in 0..dim {
+                    if i == j {
+                        stored[i * lda + j] = z(value(i, j).re, f64::NAN);
+                    } else if (i < j) == (triangle == Triangle::Upper) {
+                        stored[i * lda + j] = value(i, j);
+                    }
+                }
+            }
+            for side in [Side::Left, Side::Right] {
+                let (m, n) = if side == Side::Left {
+                    (dim, 67)
+                } else {
+                    (67, dim)
+                };
+                let ldb = n + 2;
+                let mut b = vec![poison; m * ldb];
+                for i in 0..m {
+                    for j in 0..n {
+                        b[i * ldb + j] = z(((i + j * 3) % 7) as f64, 1.0);
+                    }
+                }
+                let ldc = n + 1;
+                let mut got = vec![poison; m * ldc];
+                let alpha = z(0.5, -1.0);
+                hemm(
+                    alpha,
+                    MatrixRef::with_stride(&stored, dim, dim, lda).unwrap(),
+                    MatrixRef::with_stride(&b, m, n, ldb).unwrap(),
+                    side,
+                    triangle,
+                    z(0.0, 0.0),
+                    MatrixMut::with_stride(&mut got, m, n, ldc).unwrap(),
+                )
+                .unwrap();
+                for i in 0..m {
+                    for j in 0..n {
+                        let mut sum = z(0.0, 0.0);
+                        for p in 0..dim {
+                            sum = sum
+                                + if side == Side::Left {
+                                    value(i, p) * b[p * ldb + j]
+                                } else {
+                                    b[i * ldb + p] * value(p, j)
+                                };
+                        }
+                        assert_eq!(got[i * ldc + j], alpha * sum);
+                    }
+                    assert!(got[i * ldc + n].re.is_nan());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rank_updates_preserve_unselected_triangle_and_zero_the_hermitian_diagonal_imaginary_part() {
     let a = [1.0_f64, 2.0, 3.0, 4.0];
     let b = [2.0_f64, 0.0, 1.0, -1.0];
@@ -617,8 +692,8 @@ fn both_transposed_gemm_handles_rectangular_tiles_and_conjugation() {
 #[test]
 fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
     macro_rules! check {
-        ($ty:ty) => {{
-            let (m, n, k, ldc) = (67, 69, 261, 72);
+        ($ty:ty, $m:literal, $n:literal) => {{
+            let (m, n, k, ldc) = ($m, $n, 261, $n + 3);
             for (ta, tb) in [(N, N), (N, T), (T, N), (T, T), (H, H)] {
                 let (ar, ac) = if ta == N { (m, k) } else { (k, m) };
                 let (br, bc) = if tb == N { (k, n) } else { (n, k) };
@@ -660,8 +735,8 @@ fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
             }
         }};
     }
-    check!(f32);
-    check!(f64);
+    check!(f32, 131, 133);
+    check!(f64, 67, 69);
 }
 
 #[test]
@@ -830,6 +905,51 @@ fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
     for k in [131, 259] {
         check!(Complex32, f32, 1e-5, k);
         check!(Complex64, f64, 1e-12, k);
+    }
+}
+
+#[test]
+fn packed_complex_transpose_and_adjoint_handle_padded_rectangles() {
+    let z = Complex64::new;
+    let (m, k, n) = (65, 67, 69);
+    let poison = z(f64::NAN, f64::NAN);
+    let a_value = |i, p| z(((i + 7 * p) % 11) as f64 - 5.0, ((i + p) % 3) as f64);
+    let b_value = |p, j| z(((p + 3 * j) % 17) as f64 - 8.0, ((p + j) % 5) as f64);
+    let mut a_storage = vec![poison; k * (m + 2)];
+    let mut b_storage = vec![poison; n * (k + 3)];
+    for p in 0..k {
+        for i in 0..m {
+            a_storage[p * (m + 2) + i] = a_value(i, p);
+        }
+        for j in 0..n {
+            b_storage[j * (k + 3) + p] = b_value(p, j);
+        }
+    }
+    let a = MatrixRef::with_stride(&a_storage, k, m, m + 2).unwrap();
+    let b = MatrixRef::with_stride(&b_storage, n, k, k + 3).unwrap();
+    let alpha = z(0.5, -1.0);
+    let beta = z(0.25, 0.5);
+    let previous = z(1.0, 2.0);
+    let mut output_data = vec![previous; m * (n + 1)];
+    gemm(
+        alpha,
+        a,
+        Transpose::ConjugateTranspose,
+        b,
+        Transpose::Transpose,
+        beta,
+        MatrixMut::with_stride(&mut output_data, m, n, n + 1).unwrap(),
+    )
+    .unwrap();
+    for (i, row) in output_data.chunks_exact(n + 1).enumerate() {
+        for (j, &got) in row[..n].iter().enumerate() {
+            let want = (0..k).fold(z(0.0, 0.0), |sum, p| {
+                let left = a_value(i, p);
+                sum + z(left.re, -left.im) * b_value(p, j)
+            });
+            assert_eq!(got, alpha * want + beta * previous);
+        }
+        assert_eq!(row[n], previous);
     }
 }
 

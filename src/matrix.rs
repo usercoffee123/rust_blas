@@ -374,6 +374,15 @@ mod private {
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
             None
         }
+        const FUSED_SYMV: bool = false;
+        fn symv_off_diagonal(
+            _rows: [&[Self]; 4],
+            _weights: [Self; 4],
+            _x: &[Self],
+            _y: &mut [Self],
+        ) -> [Self; 4] {
+            unreachable!()
+        }
         fn gemv_transposed(
             _alpha: Self,
             _a: MatrixRef<'_, Self>,
@@ -407,6 +416,16 @@ mod private {
     }
 
     impl Scalar for f32 {
+        const FUSED_SYMV: bool = true;
+        #[inline]
+        fn symv_off_diagonal(
+            rows: [&[Self]; 4],
+            weights: [Self; 4],
+            x: &[Self],
+            y: &mut [Self],
+        ) -> [Self; 4] {
+            simd::symv_off_diagonal_f32(rows, weights, x, y)
+        }
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f32(x, y)
@@ -429,6 +448,16 @@ mod private {
     }
 
     impl Scalar for f64 {
+        const FUSED_SYMV: bool = true;
+        #[inline]
+        fn symv_off_diagonal(
+            rows: [&[Self]; 4],
+            weights: [Self; 4],
+            x: &[Self],
+            y: &mut [Self],
+        ) -> [Self; 4] {
+            simd::symv_off_diagonal_f64(rows, weights, x, y)
+        }
         const TILED_TRIANGULAR_LEFT: bool = true;
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
@@ -496,13 +525,16 @@ mod private {
             beta: Self,
             c: &mut MatrixMut<'_, Self>,
         ) -> bool {
-            ta == Transpose::None
-                && tb == Transpose::None
-                && if a.cols() <= 256 {
-                    gemm::gemm_c32::<256>(alpha, a, b, beta, c)
-                } else {
-                    gemm::gemm_c32::<128>(alpha, a, b, beta, c)
-                }
+            let k = if ta == Transpose::None {
+                a.cols()
+            } else {
+                a.rows()
+            };
+            if k <= 256 {
+                gemm::gemm_c32::<256>(alpha, a, ta, b, tb, beta, c)
+            } else {
+                gemm::gemm_c32::<128>(alpha, a, ta, b, tb, beta, c)
+            }
         }
 
         #[inline]
@@ -521,13 +553,16 @@ mod private {
             beta: Self,
             c: &mut MatrixMut<'_, Self>,
         ) -> bool {
-            ta == Transpose::None
-                && tb == Transpose::None
-                && if a.cols() <= 256 {
-                    gemm::gemm_c64::<256>(alpha, a, b, beta, c)
-                } else {
-                    gemm::gemm_c64::<128>(alpha, a, b, beta, c)
-                }
+            let k = if ta == Transpose::None {
+                a.cols()
+            } else {
+                a.rows()
+            };
+            if k <= 256 {
+                gemm::gemm_c64::<256>(alpha, a, ta, b, tb, beta, c)
+            } else {
+                gemm::gemm_c64::<128>(alpha, a, ta, b, tb, beta, c)
+            }
         }
 
         #[inline]

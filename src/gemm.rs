@@ -1,6 +1,6 @@
 //! Packed SIMD microkernels for real and complex GEMM.
 
-use crate::{MatrixMut, MatrixRef, Side, Transpose, Triangle};
+use crate::{MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
 use wide::{f32x4, f64x2};
 
 // The logical row is partly contiguous in storage and partly reflected.
@@ -35,7 +35,7 @@ fn pack_symmetric_row<T: Copy>(
 }
 
 macro_rules! packed_gemm {
-    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $a_untransposed_only:literal) => {
+    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
         // Four adjacent vectors per row share each A broadcast, reusing
         // the four loaded B vectors across all rows of the microtile.
         #[inline(always)]
@@ -108,7 +108,8 @@ macro_rules! packed_gemm {
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
             let k = if ta { a.rows() } else { a.cols() };
             // Packing costs are not amortized for tiny or skinny products.
-            if m < 64 || n < 64 || k < 64 || ($a_untransposed_only && ta) {
+            let packing_min = if ta { $transposed_a_min } else { 64 };
+            if m.min(n).min(k) < packing_min {
                 return false;
             }
 
@@ -231,10 +232,10 @@ macro_rules! packed_gemm {
     };
 }
 
-// With transposed A the unpacked f32 paths already stream well on the
-// measured ARM64 host. Pack the large NN and NT cases.
-packed_gemm!(gemm_f32, packed_f32, kernel_f32, f32, f32x4, 4, true);
-packed_gemm!(gemm_f64, packed_f64, kernel_f64, f64, f64x2, 2, false);
+// Keep the streaming f32 fallback for smaller transposed inputs, where
+// its lower setup cost offsets the wider packed microkernel.
+packed_gemm!(gemm_f32, packed_f32, kernel_f32, f32, f32x4, 4, 128);
+packed_gemm!(gemm_f64, packed_f64, kernel_f64, f64, f64x2, 2, 64);
 
 pub(crate) fn symm_f64(
     alpha: f64,
@@ -252,24 +253,85 @@ pub(crate) fn symm_f64(
     }
 }
 
-// Non-transposed complex GEMM. Pack a short RHS panel into separate
+// Stage a transposed complex operand once, then reuse its contiguous rows
+// across all output tiles. Blocking the copy keeps both its input and output
+// working sets small.
+fn transpose_complex<T: MatrixScalar>(input: MatrixRef<'_, T>, conj: bool) -> Option<Vec<T>> {
+    let (rows, cols) = (input.rows(), input.cols());
+    let len = rows.checked_mul(cols)?;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    if len > MAX_BYTES / std::mem::size_of::<T>() {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    data.resize(len, T::zero());
+    const TILE: usize = 16;
+    for i in (0..rows).step_by(TILE) {
+        let active_rows = (rows - i).min(TILE);
+        for j in (0..cols).step_by(TILE) {
+            let active_cols = (cols - j).min(TILE);
+            for r in i..i + active_rows {
+                let src = &input.row(r)[j..j + active_cols];
+                for (s, &v) in src.iter().enumerate() {
+                    data[(j + s) * rows + r] = if conj { v.conj() } else { v };
+                }
+            }
+        }
+    }
+    Some(data)
+}
+
+// Complex GEMM. Pack a short RHS panel into separate
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
     ($name:ident, $complex:ident, $vec:ident, $lanes:literal) => {
         pub(crate) fn $name<const KC: usize>(
             alpha: crate::$complex,
             a: MatrixRef<'_, crate::$complex>,
+            ta: Transpose,
             b: MatrixRef<'_, crate::$complex>,
+            tb: Transpose,
             beta: crate::$complex,
             c: &mut MatrixMut<'_, crate::$complex>,
         ) -> bool {
             use crate::$complex;
             const MR: usize = 32;
             const NR: usize = 2 * $lanes;
-            let (m, k, n) = (a.rows(), a.cols(), b.cols());
+            let (m, n) = (c.rows(), c.cols());
+            let k = if ta == Transpose::None {
+                a.cols()
+            } else {
+                a.rows()
+            };
             if m < 64 || k < 32 || n < 32 {
                 return false;
             }
+            // The small untransposed kernel already amortizes its RHS
+            // panels. A whole-operand copy needs more work to pay for itself.
+            if (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
+                return false;
+            }
+            let a_storage;
+            let b_storage;
+            let a = if ta == Transpose::None {
+                a
+            } else {
+                let Some(data) = transpose_complex(a, ta == Transpose::ConjugateTranspose) else {
+                    return false;
+                };
+                a_storage = data;
+                MatrixRef::new(&a_storage, m, k).expect("transposed shape")
+            };
+            let b = if tb == Transpose::None {
+                b
+            } else {
+                let Some(data) = transpose_complex(b, tb == Transpose::ConjugateTranspose) else {
+                    return false;
+                };
+                b_storage = data;
+                MatrixRef::new(&b_storage, k, n).expect("transposed shape")
+            };
             let zero = $complex::new(0.0, 0.0);
             let mut packed = [[$vec::ZERO; 4]; KC];
             for j in (0..n).step_by(NR) {
