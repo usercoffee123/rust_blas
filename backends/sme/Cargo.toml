@@ -7,3 +7,7 @@ publish = false
 [features]
 sme2-gemv = []
 sme2-gemm = []
+threading = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }

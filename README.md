@@ -286,10 +286,12 @@ Enable the optional `threading` feature and call
 one thread. The workspace reuses a private worker pool and scratch; it falls
 back to fewer workers on small or short products. Both the portable and opt-in
 SME GEMM backends can use the pool. The native path uses tile-aligned row
-shards and avoids dispatching small products. On Apple M4, very large FP32
-products keep the grouped single-worker kernel, and very large FP64 products
-use at most two workers to reduce contention and repeated packing. Large FP64
-row slabs also use cache blocking independently of thread count.
+shards and avoids dispatching small products. On Apple M4, large grouped
+FP32 jobs can overlap RHS packing with SME computation. For the largest
+shapes, two compute jobs share each packed panel rather than repacking it
+independently. The pipeline reuses two RHS buffers, with up to 16 MiB total
+RHS scratch. Very large FP64 products use at most two workers, and large
+FP64 row slabs use cache blocking independently of thread count.
 FP32 takes the overwrite-only
 `multiply_into` path, and FP64 uses `multiply_f64_into_with` for alpha, beta,
 transpose and strided views. The standalone BLAS routines remain serial.
@@ -318,7 +320,11 @@ FP64 GEMM at worker limits of 1, 2 and 4. It reports the backend actually
 selected. OpenBLAS can likewise use fewer
 threads for a given shape. Timings exclude thread-pool creation and workspace
 warm-up but include packing and synchronization. To reverse the run order,
-pass `-- 4 2 1`.
+pass `-- 4 2 1`. Pass `-- --large` to benchmark up to 4096×4096 square
+and 6144-row/column rectangular products, with an extra forced SME row split
+at 2 and 4 threads. Add `--native-only` to skip the slower portable runs and
+`--reverse` to reverse backend order. The forced comparison requires native
+SME support.
 
 ## Reference correctness and performance checks
 

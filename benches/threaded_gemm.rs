@@ -2,14 +2,17 @@
 mod ffi;
 
 use blas_rust::{GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef};
+use rayon::prelude::*;
 use std::{hint::black_box, num::NonZeroUsize, time::Instant};
 
 fn median(mut f: impl FnMut(), iterations: usize) -> f64 {
-    for _ in 0..3 {
+    let (warmups, count) = if iterations == 1 { (0, 3) } else { (3, 5) };
+    for _ in 0..warmups {
         f();
     }
     let mut samples = [0.; 5];
-    for sample in &mut samples {
+    let samples = &mut samples[..count];
+    for sample in samples.iter_mut() {
         let start = Instant::now();
         for _ in 0..iterations {
             f();
@@ -17,18 +20,18 @@ fn median(mut f: impl FnMut(), iterations: usize) -> f64 {
         *sample = start.elapsed().as_secs_f64() / iterations as f64;
     }
     samples.sort_unstable_by(f64::total_cmp);
-    samples[2]
+    samples[count / 2]
 }
 
 macro_rules! cases {
     ($test:ident, $ty:ty, $cblas:ident, $method:ident $(, $options:expr)?) => {
-        fn $test(m: usize, n: usize, k: usize, threads: NonZeroUsize, native_only: bool) {
+        fn $test(m: usize, n: usize, k: usize, threads: NonZeroUsize, native_only: bool, large: bool, reverse: bool) {
             let a: Vec<$ty> = (0..m*k).map(|i| (i % 17) as $ty - 8.).collect();
             let b: Vec<$ty> = (0..k*n).map(|i| (i % 19) as $ty - 9.).collect();
             let mut c = vec![0.; m*n];
             let av = MatrixRef::new(&a, m, k).unwrap();
             let bv = MatrixRef::new(&b, k, n).unwrap();
-            let iters = (120_000_000usize / m / n / k).clamp(2, 512);
+            let iters = if large { 1 } else { (120_000_000usize / m / n / k).clamp(2, 512) };
             let flops = 2. * (m*n*k) as f64;
             let (mi, ni, ki) = (m as i32, n as i32, k as i32);
             let ob = |c: &mut [$ty]| unsafe {
@@ -38,10 +41,31 @@ macro_rules! cases {
             };
             let mut expected = c.clone();
             ob(&mut expected);
-            for name in ["portable", "prefer-sme", "openblas"] {
+            let mut backends = ["portable", "prefer-sme", "forced-sme", "openblas"];
+            if reverse { backends.reverse(); }
+            for name in backends {
                 if native_only && name == "portable" { continue; }
+                if name == "forced-sme" && (!large || threads.get() == 1) { continue; }
                 let (secs, actual) = if name == "openblas" {
                     (median(|| ob(&mut c), iters), "openblas")
+                } else if name == "forced-sme" {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.get()).build().unwrap();
+                    let rows = m.div_ceil(threads.get()).div_ceil(32) * 32;
+                    let mut workers: Vec<_> = (0..m.div_ceil(rows))
+                        .map(|_| GemmWorkspace::prefer_sme()).collect();
+                    let mut run = |c: &mut [$ty]| pool.install(|| {
+                        c.par_chunks_mut(rows * n).zip(a.par_chunks(rows * k))
+                            .zip(workers.par_iter_mut()).for_each(|((c, a), ws)| {
+                                let rows = c.len() / n;
+                                let av = MatrixRef::new(black_box(a), rows, k).unwrap();
+                                let cv = MatrixMut::new(black_box(c), rows, n).unwrap();
+                                let backend = ws.$method(av, black_box(bv), cv $(, $options)?).unwrap();
+                                assert_eq!(backend, GemmBackend::Sme, "forced SME requires native support");
+                            });
+                    });
+                    run(&mut c);
+                    assert_eq!(c, expected, "{name} {m}x{n}x{k} {threads}");
+                    (median(|| run(&mut c), iters), "sme")
                 } else {
                     let mut ws = match name {
                         "portable" => GemmWorkspace::portable(),
@@ -85,6 +109,8 @@ fn fp64_block_sweep() {
         (1024, 1024, 1024),
         (1536, 1536, 1536),
         (2048, 2048, 2048),
+        (3072, 3072, 3072),
+        (4096, 4096, 4096),
         (1024, 256, 1024),
         (1024, 1536, 1536),
     ] {
@@ -94,7 +120,7 @@ fn fp64_block_sweep() {
         let b = MatrixRef::new(&b, k, n).unwrap();
         let mut ws = GemmWorkspace::prefer_sme();
         let iterations = (120_000_000usize / m / n / k).clamp(2, 512);
-        let mut sizes = vec![128, 256, 384, 512, 768, m];
+        let mut sizes = vec![64, 96, 128, 192, 256, 384, 512, 768, m];
         sizes.sort_unstable();
         sizes.dedup();
         for rows in sizes {
@@ -125,21 +151,104 @@ fn fp64_block_sweep() {
     }
 }
 
+#[cfg(feature = "sme")]
+fn fp32_group_sweep() {
+    let sme = blas_rust::sme::Sme::detect().expect("this sweep requires native SME");
+    println!("m,n,k,group_columns,mode,us,gflops");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    for (m, n, k) in [
+        (3072, 3072, 3072),
+        (4096, 4096, 4096),
+        (6144, 1024, 4096),
+        (1024, 6144, 4096),
+    ] {
+        let a: Vec<_> = (0..m * k).map(|i| (i % 17) as f32 - 8.).collect();
+        let b: Vec<_> = (0..k * n).map(|i| (i % 19) as f32 - 9.).collect();
+        let mut c = vec![0.; m * n];
+        let mut a_scratch = vec![0.; m * k];
+        let mut b_scratch = vec![0.; k * 2048];
+        for group in [128, 256, 384, 512, 768, 1024] {
+            let secs = median(
+                || {
+                    sme.mul_into_with_b_scratch(
+                        m,
+                        n,
+                        k,
+                        black_box(&a),
+                        black_box(&b),
+                        black_box(&mut c),
+                        &mut a_scratch,
+                        &mut b_scratch[..k * group],
+                    )
+                    .unwrap();
+                },
+                1,
+            );
+            println!(
+                "{m},{n},{k},{group},serial,{:.3},{:.2}",
+                secs * 1e6,
+                2. * (m * n * k) as f64 / secs / 1e9
+            );
+            if group < n {
+                let secs = median(
+                    || {
+                        assert!(sme
+                            .try_mul_pipelined(
+                                m,
+                                n,
+                                k,
+                                black_box(&a),
+                                black_box(&b),
+                                black_box(&mut c),
+                                &mut a_scratch,
+                                &mut b_scratch[..2 * k * group],
+                                &pool,
+                                false
+                            )
+                            .unwrap());
+                    },
+                    1,
+                );
+                println!(
+                    "{m},{n},{k},{group},pipeline,{:.3},{:.2}",
+                    secs * 1e6,
+                    2. * (m * n * k) as f64 / secs / 1e9
+                );
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(feature = "sme")]
+    if std::env::args().nth(1).as_deref() == Some("--fp32-group-sweep") {
+        fp32_group_sweep();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--fp64-block-sweep") {
         fp64_block_sweep();
         return;
     }
-    let mut native_only = false;
+    let (mut native_only, mut large, mut reverse) = (false, false, false);
     let counts: Vec<NonZeroUsize> = std::env::args()
         .skip(1)
-        .filter_map(|arg| {
-            if arg == "--native-only" {
+        .filter_map(|arg| match arg.as_str() {
+            "--native-only" => {
                 native_only = true;
                 None
-            } else {
-                Some(arg.parse().expect("positive thread count"))
             }
+            "--large" => {
+                large = true;
+                None
+            }
+            "--reverse" => {
+                reverse = true;
+                None
+            }
+            _ => Some(arg.parse().expect("positive thread count")),
         })
         .collect();
     let default = [1, 2, 4].map(|n| NonZeroUsize::new(n).unwrap());
@@ -153,6 +262,19 @@ fn main() {
     println!("precision,m,n,k,thread_limit,requested_backend,actual_backend,us,gflops");
     for &threads in counts {
         unsafe { ffi::openblas_set_num_threads(i32::try_from(threads.get()).unwrap()) };
+        if large {
+            for (m, n, k) in [
+                (2048, 2048, 2048),
+                (3072, 3072, 3072),
+                (4096, 4096, 4096),
+                (6144, 1024, 4096),
+                (1024, 6144, 4096),
+            ] {
+                sgemm(m, n, k, threads, native_only, true, reverse);
+                dgemm(m, n, k, threads, native_only, true, reverse);
+            }
+            continue;
+        }
         for (m, n, k) in [
             (32, 32, 32),
             (128, 128, 128),
@@ -163,13 +285,13 @@ fn main() {
             (256, 1536, 1024),
             (1024, 256, 1024),
         ] {
-            sgemm(m, n, k, threads, native_only);
-            dgemm(m, n, k, threads, native_only);
+            sgemm(m, n, k, threads, native_only, false, reverse);
+            dgemm(m, n, k, threads, native_only, false, reverse);
         }
         if native_only {
             for (m, n, k) in [(2048, 2048, 2048), (1025, 1009, 997)] {
-                sgemm(m, n, k, threads, true);
-                dgemm(m, n, k, threads, true);
+                sgemm(m, n, k, threads, true, false, reverse);
+                dgemm(m, n, k, threads, true, false, reverse);
             }
         }
     }

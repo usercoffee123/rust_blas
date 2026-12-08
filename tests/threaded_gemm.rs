@@ -161,3 +161,42 @@ fn fp64_native_packs_wide_rhs_with_partial_output_tile() {
     );
     assert_eq!(actual, expected);
 }
+
+#[cfg(feature = "sme")]
+#[test]
+fn pipelined_fp32_handles_partial_row_column_and_depth_tiles() {
+    let Some(sme) = blas_rust::sme::Sme::detect() else {
+        return;
+    };
+    let (m, n, k) = (257, 1025, 3073);
+    if sme.recommended_b_scratch_len(m, n, k) == 0 {
+        return;
+    }
+    let a: Vec<_> = (0..m * k).map(|i| (i % 7) as f32 - 3.).collect();
+    let b: Vec<_> = (0..k * n).map(|i| (i % 11) as f32 - 5.).collect();
+    let mut packed_a = vec![0.; m * k];
+    let mut packed_b = vec![0.; 2 * k * 96];
+    let mut expected = vec![f32::NAN; m * n];
+    let mut actual = expected.clone();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    sme.mul_into_with_b_scratch(m, n, k, &a, &b, &mut expected, &mut packed_a, &mut packed_b)
+        .unwrap();
+    assert!(sme
+        .try_mul_pipelined(
+            m,
+            n,
+            k,
+            &a,
+            &b,
+            &mut actual,
+            &mut packed_a,
+            &mut packed_b,
+            &pool,
+            true
+        )
+        .unwrap());
+    assert_eq!(actual, expected);
+}

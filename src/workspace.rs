@@ -199,8 +199,13 @@ impl GemmWorkspace {
             let native = false;
             // For large FP32 matrices, the full-width grouped kernel
             // outperformed dividing work among multiple pool workers.
-            let limit = if native && a.rows().min(b.cols()).min(a.cols()) >= 2048 {
+            let (m, n, k) = (a.rows(), b.cols(), a.cols());
+            let limit = if native
+                && (m.min(n).min(k) >= 2048 || (m >= 512 && m < n && n >= 3072 && k >= 3072))
+            {
                 1
+            } else if native && m >= 4096 && n >= 1024 && n < 2048 && k >= 3072 {
+                pool.workers.len().min(2)
             } else {
                 pool.workers.len()
             };
@@ -229,6 +234,30 @@ impl GemmWorkspace {
                     out.contiguous_data_mut(),
                 ) {
                     let b_len = sme.recommended_b_scratch_len(m, n, k);
+                    #[cfg(feature = "threading")]
+                    if let Some(pool) = &self.parallel {
+                        if (m.min(n).min(k) >= 3072
+                            || (m >= 512 && m < n && n >= 3072 && k >= 3072))
+                            && grow(&mut self.a_scratch, a_data.len())
+                            && grow(&mut self.b_scratch, b_len * 2)
+                            && sme
+                                .try_mul_pipelined(
+                                    m,
+                                    n,
+                                    k,
+                                    a_data,
+                                    b_data,
+                                    c_data,
+                                    &mut self.a_scratch[..a_data.len()],
+                                    &mut self.b_scratch[..b_len * 2],
+                                    &pool.pool,
+                                    m >= 4096 && n >= 3072 && k >= 3072,
+                                )
+                                .unwrap_or(false)
+                        {
+                            return Ok(GemmBackend::Sme);
+                        }
+                    }
                     if grow(&mut self.a_scratch, a_data.len())
                         && grow(&mut self.b_scratch, b_len)
                         && sme

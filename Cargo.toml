@@ -15,7 +15,7 @@ rayon = { version = "1.12", optional = true }
 blas-rust-sme = { path = "backends/sme", optional = true }
 
 [features]
-threading = ["dep:rayon"]
+threading = ["dep:rayon", "blas-rust-sme?/threading"]
 sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]

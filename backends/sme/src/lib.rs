@@ -16,6 +16,26 @@ extern "C" {
         scratch: *mut f32,
         columns: usize,
     );
+    #[cfg(feature = "threading")]
+    fn sme_pack_b_group(
+        n: usize,
+        k: usize,
+        b: *const f32,
+        start: usize,
+        width: usize,
+        panel: *mut f32,
+    );
+    #[cfg(feature = "threading")]
+    fn sme_sgemm_run_group(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        start: usize,
+        end: usize,
+    );
     fn sme_sgemm(
         m: usize,
         n: usize,
@@ -248,9 +268,9 @@ impl Sme {
 
     #[cfg(feature = "sme2-gemm")]
     fn pack_wide_f64_rhs(n: usize, k: usize, ldb: usize) -> bool {
-        // A row spacing of 16 KiB (or a multiple) produces the worst
-        // cache-set conflicts when walking a narrow panel down B.
-        n >= 32 && k >= 1024 && ldb >= 2048 && ldb % 2048 == 0
+        // Large RHS rows with power-of-two-aligned strides can alias
+        // cache sets as the kernel walks a narrow column panel.
+        n >= 32 && k >= 1024 && ldb >= 2048 && ldb % 1024 == 0
     }
 
     /// Tries FP64 GEMM on checked row-major storage with optional transposition.
@@ -343,7 +363,8 @@ impl Sme {
     }
 
     fn group_columns(&self, m: usize, n: usize, k: usize, scratch_len: usize) -> usize {
-        if !self.grouped || m.min(n).min(k) < GROUP_MIN {
+        let large_rectangular = m >= 256 && n >= 1024 && k >= 3072;
+        if !self.grouped || (m.min(n).min(k) < GROUP_MIN && !large_rectangular) {
             return 0;
         }
         (scratch_len / k).min(n).min(MAX_GROUP_COLUMNS) / TILE * TILE
@@ -414,6 +435,144 @@ impl Sme {
         let packed = self.pack_a_checked(m, k, a, scratch);
         self.mul_packed_checked(n, &packed, b, c, b_scratch);
         Ok(())
+    }
+
+    /// Runs grouped FP32 GEMM with shared packed RHS panels. Pool workers
+    /// can pack the next group while SME computes. B scratch must fit two
+    /// equal, tile-aligned groups.
+    /// Returns false without touching C when pipelining is unavailable.
+    #[cfg(feature = "threading")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mul_pipelined(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        a_scratch: &mut [f32],
+        b_scratch: &mut [f32],
+        pool: &rayon::ThreadPool,
+        split_compute: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        if m.checked_mul(k) != Some(a.len()) || a_scratch.len() != a.len() {
+            return Err(ShapeMismatch);
+        }
+        check_output(m, n, k, b.len(), c.len())?;
+        let width = self.group_columns(m, n, k, b_scratch.len() / 2);
+        let full_m = m / TILE * TILE;
+        let full_n = n / TILE * TILE;
+        if width == 0 || width >= full_n || full_m == 0 {
+            return Ok(false);
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use rayon::prelude::*;
+            // The compute calls below stay on this thread.
+            if unsafe { sme_grouped_available() } == 0 {
+                return Ok(false);
+            }
+            let packed = self.pack_a_checked(m, k, a, a_scratch);
+            let (mut current_buf, rest) = b_scratch.split_at_mut(width * k);
+            let mut next = &mut rest[..width * k];
+            let compute = if split_compute && full_m >= 64 && pool.current_num_threads() >= 2 {
+                2
+            } else {
+                1
+            };
+            let concurrent_pack = pool.current_num_threads() > compute;
+            let helpers = pool.current_num_threads().saturating_sub(compute).max(1);
+            let pack = |scratch: &mut [f32], start: usize, count: usize| {
+                let panels = (count / TILE).div_ceil(helpers);
+                scratch[..count * k]
+                    .par_chunks_mut(panels * TILE * k)
+                    .enumerate()
+                    .for_each(|(group, packed)| {
+                        // SAFETY: This tile-aligned slice covers exactly
+                        // its columns times k and writes only this worker's
+                        // exclusive portion of the next group.
+                        unsafe {
+                            sme_pack_b_group(
+                                n,
+                                k,
+                                b.as_ptr(),
+                                start + group * panels * TILE,
+                                packed.len() / k,
+                                packed.as_mut_ptr(),
+                            );
+                        }
+                    });
+            };
+            pool.install(|| pack(current_buf, 0, width));
+            for start in (0..full_n).step_by(width) {
+                let end = start + width.min(full_n - start);
+                let can_run = std::sync::atomic::AtomicBool::new(true);
+                let current = &*current_buf;
+                let rows = if compute == 2 {
+                    full_m / (2 * TILE) * TILE
+                } else {
+                    full_m
+                };
+                let (c_top, c_bottom) = c.split_at_mut(rows * n);
+                let run = |rows: usize, a: &[f32], c: &mut [f32]| {
+                    // SAFETY: SME support was detected. Check this thread's
+                    // streaming width before using the fixed-width kernel.
+                    if unsafe { sme_grouped_available() } == 0 {
+                        can_run.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    // SAFETY: Both the row partition and RHS panel are
+                    // tile-aligned and backed by checked, disjoint slices.
+                    unsafe {
+                        sme_sgemm_run_group(
+                            rows,
+                            n,
+                            k,
+                            a.as_ptr(),
+                            current.as_ptr(),
+                            c.as_mut_ptr(),
+                            start,
+                            end,
+                        )
+                    };
+                };
+                pool.in_place_scope(|scope| {
+                    if concurrent_pack && end < full_n {
+                        let next = &mut *next;
+                        scope.spawn(move |_| pack(next, end, width.min(full_n - end)));
+                    }
+                    if compute == 2 {
+                        let run = &run;
+                        let a = &packed.data[rows * k..];
+                        scope.spawn(move |_| run(full_m - rows, a, c_bottom));
+                    }
+                    run(rows, packed.data, c_top);
+                });
+                if !can_run.into_inner() {
+                    // A native group may already have stored output. Since
+                    // this is overwrite GEMM, recompute it all serially.
+                    self.mul_packed_checked(n, &packed, b, c, Some(b_scratch));
+                    return Ok(true);
+                }
+                if !concurrent_pack && end < full_n {
+                    pool.install(|| pack(next, end, width.min(full_n - end)));
+                }
+                std::mem::swap(&mut current_buf, &mut next);
+            }
+            if full_m != m || full_n != n {
+                // SAFETY: Packed A covers all rows, B and C have checked
+                // dimensions, and the edge path only writes the tails.
+                unsafe { sme_sgemm(m, n, k, packed.data.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 1) };
+            }
+            Ok(true)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (pool, c, split_compute);
+            Ok(false)
+        }
     }
 
     /// Packs a row-major m × k left operand into caller-provided storage.

@@ -154,7 +154,7 @@ int sme_grouped_available(void) {
 // Full 32 x 32 tiles with the complete depth live in ZA. B contains
 // just this column group's packed panels, reused across all rows.
 __arm_new("za") __arm_locally_streaming
-static void run_group(size_t m, size_t n, size_t k, const float *a,
+void sme_sgemm_run_group(size_t m, size_t n, size_t k, const float *a,
                       const float *b, float *c, size_t start, size_t end) {
     const size_t lanes = 16, block = 32;
     const svbool_t all = svptrue_b32();
@@ -185,6 +185,19 @@ static void run_group(size_t m, size_t n, size_t k, const float *a,
     }
 }
 
+// Pack a slab of source rows at a time. The source pages then stay
+// resident while we copy each adjacent 32-column panel in the group.
+void sme_pack_b_group(size_t n, size_t k, const float *b,
+                      size_t start, size_t width, float *panel) {
+    for (size_t p0 = 0; p0 < k; p0 += 32) {
+        const size_t end = k - p0 < 32 ? k : p0 + 32;
+        for (size_t j = 0; j < width; j += A_PANEL_ROWS)
+            for (size_t p = p0; p < end; ++p)
+                memcpy(panel + j*k + p*A_PANEL_ROWS,
+                       b + p*n + start + j, A_PANEL_ROWS*sizeof(float));
+    }
+}
+
 // The Rust boundary supplies a tile-aligned group width that fits the
 // scratch buffer and disjoint buffers with checked lengths.
 void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
@@ -199,11 +212,8 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
     for (size_t start = 0; start < full_n; start += group) {
         const size_t width = full_n - start < group ? full_n - start : group;
-        for (size_t j = 0; j < width; j += A_PANEL_ROWS)
-            for (size_t p = 0; p < k; ++p)
-                memcpy(panel + j*k + p*A_PANEL_ROWS,
-                       b + p*n + start + j, A_PANEL_ROWS*sizeof(float));
-        run_group(full_m, n, k, a, panel, c, start, start + width);
+        sme_pack_b_group(n, k, b, start, width, panel);
+        sme_sgemm_run_group(full_m, n, k, a, panel, c, start, start + width);
     }
     if (full_m != m || full_n != n)
         sme_sgemm(m, n, k, a, b, c, 1);
