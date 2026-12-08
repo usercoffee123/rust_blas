@@ -11,9 +11,11 @@ path = "src/lib.rs"
 
 [dependencies]
 wide = "0.7"
+rayon = { version = "1.12", optional = true }
 blas-rust-sme = { path = "backends/sme", optional = true }
 
 [features]
+threading = ["dep:rayon"]
 sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]
@@ -42,3 +44,8 @@ harness = false
 [[bench]]
 name = "level3"
 harness = false
+
+[[bench]]
+name = "threaded_gemm"
+harness = false
+required-features = ["threading", "openblas-bench"]

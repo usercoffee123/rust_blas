@@ -137,7 +137,7 @@ __arm_new("za") __arm_locally_streaming
 int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
                             const double *a, const double *b, double beta,
                             double *c, double *scratch, double *bpbuf,
-                            size_t lda, size_t ldb, size_t ldc, int ta, int tb) {
+                            size_t lda, size_t ldb, size_t ldc, int ta, int tb, int pack_b) {
     if (svcntsd() != 8)
         return 0;
     const size_t mw = m / 16 * 16;
@@ -171,8 +171,11 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
     for (size_t j = 0; j < nw; j += 32) {
         if (tb)
             pack_b_transposed(32, k, b + j * ldb, ldb, bpbuf);
-        const double *rhs = tb ? bpbuf : b + j;
-        const size_t stride = tb ? 32 : ldb;
+        else if (pack_b)
+            for (size_t p = 0; p < k; ++p)
+                __builtin_memcpy(bpbuf + p * 32, b + p * ldb + j, 32 * sizeof(double));
+        const double *rhs = (tb || pack_b) ? bpbuf : b + j;
+        const size_t stride = (tb || pack_b) ? 32 : ldb;
         for (size_t i = 0; i < mw; i += 16) {
             const double *panel = scratch + i * k;
             svzero_za();

@@ -279,6 +279,47 @@ matrix–vector operations and a rank update. Level 3 covers all nine matrix
 operation families, including rectangular GEMM. Results are medians of three
 samples. The timings are local measurements, not performance guarantees.
 
+## Threaded GEMM
+
+Enable the optional `threading` feature and call
+`GemmWorkspace::set_num_threads` with a nonzero worker limit. The default is
+one thread. The workspace reuses a private worker pool and scratch; it falls
+back to fewer workers on small or short products. Both the portable and opt-in
+SME GEMM backends can use the pool. The native path uses tile-aligned row
+shards and avoids dispatching small products. On Apple M4, very large FP32
+products keep the grouped single-worker kernel, and very large FP64 products
+use at most two workers to reduce contention and repeated packing. Large FP64
+row slabs also use cache blocking independently of thread count.
+FP32 takes the overwrite-only
+`multiply_into` path, and FP64 uses `multiply_f64_into_with` for alpha, beta,
+transpose and strided views. The standalone BLAS routines remain serial.
+
+```rust
+# #[cfg(feature = "threading")]
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
+use blas_rust::GemmWorkspace;
+use std::num::NonZeroUsize;
+
+let mut workspace = GemmWorkspace::portable();
+workspace.set_num_threads(NonZeroUsize::new(4).unwrap())?;
+// Reuse workspace.multiply_into(...) or workspace.multiply_f64_into_with(...).
+# Ok(())
+# }
+```
+
+With the OpenBLAS library search paths shown above, run:
+
+```sh
+cargo bench --bench threaded_gemm --features threading,sme2-gemm,openblas-bench
+```
+
+The CSV compares portable Rust, SME, and OpenBLAS on contiguous FP32 and
+FP64 GEMM at worker limits of 1, 2 and 4. It reports the backend actually
+selected. OpenBLAS can likewise use fewer
+threads for a given shape. Timings exclude thread-pool creation and workspace
+warm-up but include packing and synchronization. To reverse the run order,
+pass `-- 4 2 1`.
+
 ## Reference correctness and performance checks
 
 The optional `reference-blas` feature builds the vendored Reference-LAPACK

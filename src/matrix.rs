@@ -267,6 +267,16 @@ impl<T> MatrixMut<'_, T> {
     }
 
     pub(crate) fn split_rows(&mut self, row: usize) -> (MatrixMut<'_, T>, MatrixMut<'_, T>) {
+        MatrixMut {
+            data: self.data,
+            layout: self.layout,
+        }
+        .into_split_rows(row)
+    }
+}
+
+impl<'a, T> MatrixMut<'a, T> {
+    pub(crate) fn into_split_rows(self, row: usize) -> (Self, Self) {
         let layout = self.layout;
         assert!(row <= layout.rows);
         let offset = if row == layout.rows {

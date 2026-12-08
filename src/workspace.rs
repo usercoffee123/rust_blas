@@ -5,9 +5,9 @@ use crate::{ops::check_gemm, MatrixMut, MatrixRef, OperationError};
 /// Kernel used by a successful workspace multiplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemmBackend {
-    /// The portable Rust kernel.
+    /// One or more output tiles used the portable Rust kernel.
     Portable,
-    /// The opt-in Arm SME backend.
+    /// All output tiles used the opt-in Arm SME backend.
     Sme,
 }
 
@@ -17,6 +17,8 @@ pub enum GemmBackend {
 /// implementation. Use [`Self::prefer_sme`] to request hardware acceleration.
 #[derive(Default)]
 pub struct GemmWorkspace {
+    #[cfg(feature = "threading")]
+    parallel: Option<ParallelGemm>,
     #[cfg(feature = "sme")]
     sme: Option<crate::sme::Sme>,
     #[cfg(feature = "sme")]
@@ -27,6 +29,88 @@ pub struct GemmWorkspace {
     a_f64_scratch: Vec<f64>,
     #[cfg(feature = "sme2-gemm")]
     b_f64_scratch: Vec<f64>,
+}
+
+#[cfg(feature = "threading")]
+struct ParallelGemm {
+    pool: rayon::ThreadPool,
+    workers: Vec<GemmWorkspace>,
+}
+
+#[cfg(feature = "threading")]
+impl ParallelGemm {
+    fn run<T: Copy + Send + Sync>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        out: MatrixMut<'_, T>,
+        options: crate::GemmOptions<T>,
+        workers: usize,
+        native: bool,
+        kernel: impl Fn(
+                &mut GemmWorkspace,
+                MatrixRef<'_, T>,
+                MatrixRef<'_, T>,
+                MatrixMut<'_, T>,
+                crate::GemmOptions<T>,
+            ) -> Result<GemmBackend, OperationError>
+            + Sync,
+    ) -> Result<GemmBackend, OperationError> {
+        use rayon::prelude::*;
+        let rows = out.rows();
+        let mut output = out;
+        let mut jobs = Vec::with_capacity(workers);
+        let mut first = 0;
+        for i in 0..workers {
+            // Only the last native shard needs an unaligned row tail.
+            let align = if native { 32 } else { 1 };
+            let blocks = rows.div_ceil(align);
+            let end = ((i + 1) * (blocks / workers) + (i + 1).min(blocks % workers))
+                .saturating_mul(align)
+                .min(rows);
+            let count = end - first;
+            let (tile, rest) = output.into_split_rows(count);
+            output = rest;
+            let ar = if options.op_a == crate::Transpose::None {
+                a.submatrix(first..first + count, 0..a.cols())
+            } else {
+                a.submatrix(0..a.rows(), first..first + count)
+            };
+            jobs.push((ar, tile));
+            first += count;
+        }
+        // Scratch belongs to each job, not to a global lock or shared buffer.
+        let all_sme = self.pool.install(|| {
+            jobs.into_par_iter()
+                .zip(self.workers[..workers].par_iter_mut())
+                .map(|((ar, tile), work)| {
+                    kernel(work, ar, b, tile, options).map(|backend| backend == GemmBackend::Sme)
+                })
+                .try_reduce(|| true, |a, b| Ok(a && b))
+        })?;
+        Ok(if all_sme {
+            GemmBackend::Sme
+        } else {
+            GemmBackend::Portable
+        })
+    }
+}
+
+#[cfg(feature = "threading")]
+fn active_workers(m: usize, n: usize, k: usize, limit: usize, native: bool) -> usize {
+    // Avoid dispatch and repeated RHS packing on short or low-work products.
+    let work = m.saturating_mul(n).saturating_mul(k);
+    // Native SME finishes the same shard much faster than the portable
+    // kernel and its workers may share the hardware matrix engine.
+    let work_per_worker = if native { 64 } else { 2 } * 1024 * 1024;
+    // Very large native shards compete for one SME engine and duplicate
+    // more panel traffic. Two workers were more stable than four on M4.
+    let limit = if native && m.min(n).min(k) >= 2048 {
+        limit.min(2)
+    } else {
+        limit
+    };
+    limit.min(m / 64).min(work / work_per_worker).max(1)
 }
 
 impl GemmWorkspace {
@@ -49,6 +133,44 @@ impl GemmWorkspace {
         Self::portable()
     }
 
+    /// Sets the maximum number of GEMM workers in this workspace.
+    ///
+    /// One thread disables parallel dispatch. Larger settings create a reusable
+    /// pool. Small products still run serially. Each worker owns its scratch.
+    #[cfg(feature = "threading")]
+    pub fn set_num_threads(
+        &mut self,
+        threads: std::num::NonZeroUsize,
+    ) -> Result<(), rayon::ThreadPoolBuildError> {
+        let threads = threads.get();
+        if threads == self.num_threads().get() {
+            return Ok(());
+        }
+        if threads == 1 {
+            self.parallel = None;
+            return Ok(());
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        let workers = (0..threads)
+            .map(|_| Self {
+                #[cfg(feature = "sme")]
+                sme: self.sme.clone(),
+                ..Self::default()
+            })
+            .collect();
+        self.parallel = Some(ParallelGemm { pool, workers });
+        Ok(())
+    }
+
+    /// Returns the configured GEMM worker limit.
+    #[cfg(feature = "threading")]
+    pub fn num_threads(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.parallel.as_ref().map_or(1, |p| p.workers.len()))
+            .expect("a workspace has at least one worker")
+    }
+
     /// Overwrites C with A × B and reports which backend was selected.
     ///
     /// SME needs contiguous views. The workspace grows its scratch buffers
@@ -66,6 +188,35 @@ impl GemmWorkspace {
             (b.rows(), b.cols()),
             (out.rows(), out.cols()),
         )?;
+        #[cfg(feature = "threading")]
+        if let Some(pool) = &mut self.parallel {
+            #[cfg(feature = "sme")]
+            let native = self.sme.is_some()
+                && a.row_stride() == a.cols()
+                && b.row_stride() == b.cols()
+                && out.row_stride() == out.cols();
+            #[cfg(not(feature = "sme"))]
+            let native = false;
+            // For large FP32 matrices, the full-width grouped kernel
+            // outperformed dividing work among multiple pool workers.
+            let limit = if native && a.rows().min(b.cols()).min(a.cols()) >= 2048 {
+                1
+            } else {
+                pool.workers.len()
+            };
+            let workers = active_workers(a.rows(), b.cols(), a.cols(), limit, native);
+            if workers > 1 {
+                return pool.run(
+                    a,
+                    b,
+                    out,
+                    crate::GemmOptions::default(),
+                    workers,
+                    native,
+                    |ws, a, b, out, _| ws.multiply_into(a, b, out),
+                );
+            }
+        }
         #[cfg(feature = "sme")]
         let out = {
             let mut out = out;
@@ -106,53 +257,112 @@ impl GemmWorkspace {
     ///
     /// Native SME2 supports strided views and transpose options. Small
     /// shapes and unsupported CPUs use portable Rust.
-    #[cfg(feature = "sme2-gemm")]
     pub fn multiply_f64_into_with(
         &mut self,
         a: MatrixRef<'_, f64>,
         b: MatrixRef<'_, f64>,
-        mut out: MatrixMut<'_, f64>,
+        out: MatrixMut<'_, f64>,
         options: crate::GemmOptions<f64>,
     ) -> Result<GemmBackend, OperationError> {
-        use crate::{level3::shape, Transpose};
+        use crate::level3::shape;
         let (m, k) = shape(&a, options.op_a);
         let (bk, n) = shape(&b, options.op_b);
         check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
-        if options.alpha != 0. && m.min(n).min(k) >= 32 {
-            let ta = options.op_a != Transpose::None;
-            let tb = options.op_b != Transpose::None;
-            if let (Some(sme), Some(alen), Some(blen)) = (
-                self.sme.as_ref().filter(|sme| sme.supports_f64_gemm()),
-                m.checked_mul(k),
-                k.checked_mul(if tb { n.min(32) } else { 0 }),
-            ) {
-                if grow(&mut self.a_f64_scratch, alen) && grow(&mut self.b_f64_scratch, blen) {
-                    let ldc = out.row_stride();
-                    if sme
-                        .try_dgemm_strided(
-                            m,
-                            n,
-                            k,
-                            options.alpha,
-                            a.backing_slice(),
-                            b.backing_slice(),
-                            options.beta,
-                            out.backing_slice_mut(),
-                            &mut self.a_f64_scratch[..alen],
-                            &mut self.b_f64_scratch[..blen],
-                            a.row_stride(),
-                            b.row_stride(),
-                            ldc,
-                            ta,
-                            tb,
-                        )
-                        .unwrap_or(false)
-                    {
-                        return Ok(GemmBackend::Sme);
+        #[cfg(feature = "threading")]
+        if let Some(pool) = &mut self.parallel {
+            #[cfg(feature = "sme2-gemm")]
+            let native = self
+                .sme
+                .as_ref()
+                .is_some_and(crate::sme::Sme::supports_f64_gemm)
+                && m.min(n).min(k) >= 32;
+            #[cfg(not(feature = "sme2-gemm"))]
+            let native = false;
+            let workers = active_workers(m, n, k, pool.workers.len(), native);
+            if workers > 1 && options.alpha != 0. {
+                return pool.run(
+                    a,
+                    b,
+                    out,
+                    options,
+                    workers,
+                    native,
+                    |ws, a, b, out, options| ws.multiply_f64_into_with(a, b, out, options),
+                );
+            }
+        }
+        #[cfg(feature = "sme2-gemm")]
+        if options.alpha != 0.
+            && m > 512
+            && m.min(n).min(k) >= 32
+            && m.saturating_mul(k) >= 1024 * 1024
+            && self
+                .sme
+                .as_ref()
+                .is_some_and(crate::sme::Sme::supports_f64_gemm)
+        {
+            // Keep each packed A slab within a few MiB instead of repeatedly
+            // scanning the entire packed operand for each output column tile.
+            let mut out = out;
+            let mut all_sme = true;
+            for start in (0..m).step_by(384) {
+                let rows = (m - start).min(384);
+                let (tile, rest) = out.into_split_rows(rows);
+                out = rest;
+                let ar = if options.op_a == crate::Transpose::None {
+                    a.submatrix(start..start + rows, 0..a.cols())
+                } else {
+                    a.submatrix(0..a.rows(), start..start + rows)
+                };
+                all_sme &= self.multiply_f64_into_with(ar, b, tile, options)? == GemmBackend::Sme;
+            }
+            return Ok(if all_sme {
+                GemmBackend::Sme
+            } else {
+                GemmBackend::Portable
+            });
+        }
+        #[cfg(feature = "sme2-gemm")]
+        let out = {
+            use crate::Transpose;
+            let mut out = out;
+            if options.alpha != 0. && m.min(n).min(k) >= 32 {
+                let ta = options.op_a != Transpose::None;
+                let tb = options.op_b != Transpose::None;
+                if let (Some(sme), Some(alen), Some(blen)) = (
+                    self.sme.as_ref().filter(|sme| sme.supports_f64_gemm()),
+                    m.checked_mul(k),
+                    crate::sme::Sme::recommended_f64_b_scratch_len(n, k, b.row_stride(), tb),
+                ) {
+                    if grow(&mut self.a_f64_scratch, alen) && grow(&mut self.b_f64_scratch, blen) {
+                        let ldc = out.row_stride();
+                        if sme
+                            .try_dgemm_strided(
+                                m,
+                                n,
+                                k,
+                                options.alpha,
+                                a.backing_slice(),
+                                b.backing_slice(),
+                                options.beta,
+                                out.backing_slice_mut(),
+                                &mut self.a_f64_scratch[..alen],
+                                &mut self.b_f64_scratch[..blen],
+                                a.row_stride(),
+                                b.row_stride(),
+                                ldc,
+                                ta,
+                                tb,
+                            )
+                            .unwrap_or(false)
+                        {
+                            return Ok(GemmBackend::Sme);
+                        }
                     }
                 }
             }
-        }
+            out
+        };
         a.mul_mat_into_with(b, out, options)?;
         Ok(GemmBackend::Portable)
     }
@@ -167,4 +377,19 @@ fn grow<T: Default + Copy>(buffer: &mut Vec<T>, len: usize) -> bool {
         buffer.resize(len, T::default());
     }
     true
+}
+
+#[cfg(all(test, feature = "threading"))]
+mod tests {
+    use super::active_workers;
+
+    #[test]
+    fn worker_limits_respect_size_and_native_contention() {
+        assert_eq!(active_workers(128, 128, 128, 4, false), 1);
+        assert_eq!(active_workers(256, 256, 256, 4, true), 1);
+        assert_eq!(active_workers(1024, 1024, 1024, 4, true), 4);
+        assert_eq!(active_workers(2048, 2048, 2048, 4, false), 4);
+        assert_eq!(active_workers(2048, 2048, 2048, 4, true), 2);
+        assert_eq!(active_workers(2048, 2048, 2048, 1, true), 1);
+    }
 }

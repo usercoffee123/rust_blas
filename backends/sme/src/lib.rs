@@ -61,6 +61,7 @@ extern "C" {
         ldc: usize,
         ta: std::ffi::c_int,
         tb: std::ffi::c_int,
+        pack_b: std::ffi::c_int,
     ) -> std::ffi::c_int;
 }
 
@@ -81,6 +82,7 @@ const DEFAULT_B_SCRATCH: usize = 2 * 1024 * 1024; // floats (8 MiB)
 const MAX_GROUP_COLUMNS: usize = 1024;
 
 /// A handle to the optional Arm SME backend.
+#[derive(Clone)]
 pub struct Sme {
     grouped: bool,
     #[cfg(feature = "sme2-gemm")]
@@ -229,8 +231,31 @@ impl Sme {
         )
     }
 
+    /// Recommended FP64 RHS panel storage, in elements.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn recommended_f64_b_scratch_len(
+        n: usize,
+        k: usize,
+        ldb: usize,
+        transpose_b: bool,
+    ) -> Option<usize> {
+        if transpose_b || Self::pack_wide_f64_rhs(n, k, ldb) {
+            k.checked_mul(n.min(32))
+        } else {
+            Some(0)
+        }
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn pack_wide_f64_rhs(n: usize, k: usize, ldb: usize) -> bool {
+        // A row spacing of 16 KiB (or a multiple) produces the worst
+        // cache-set conflicts when walking a narrow panel down B.
+        n >= 32 && k >= 1024 && ldb >= 2048 && ldb % 2048 == 0
+    }
+
     /// Tries FP64 GEMM on checked row-major storage with optional transposition.
-    /// Transposed B uses a reusable K-by-min(N, 32) panel.
+    /// Transposed B requires a reusable K-by-min(N, 32) panel. Supplying
+    /// that much scratch also enables packing wide-stride untransposed B.
     #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_dgemm_strided(
@@ -296,6 +321,9 @@ impl Sme {
                 ldc,
                 ta.into(),
                 tb.into(),
+                (!tb && Self::pack_wide_f64_rhs(n, k, ldb)
+                    && k.checked_mul(32).is_some_and(|len| len <= b_scratch.len()))
+                .into(),
             )
         } != 0);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
