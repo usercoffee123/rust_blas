@@ -114,6 +114,16 @@ macro_rules! packed_gemm {
 
             let mut packed_a = [[[0.0; MR]; KC]; M_TILES];
             let mut packed_b = [[[<$vec>::ZERO; 4]; KC]; N_TILES];
+            // Cache several depth panels when they will serve multiple row
+            // blocks. Bound scratch to four panels and keep the full inner
+            // sum in each output tile, as in the single-panel path.
+            let mut cached_b = Vec::new();
+            if k > KC && k <= 4 * KC && m >= 2 * MR * M_TILES {
+                let planes = k.div_ceil(KC);
+                if cached_b.try_reserve_exact(planes).is_ok() {
+                    cached_b.resize(planes, packed_b);
+                }
+            }
             for j in (0..n).step_by(NR * N_TILES) {
                 let cols = (n - j).min(NR * N_TILES);
                 for i in (0..m).step_by(MR * M_TILES) {
@@ -122,9 +132,15 @@ macro_rules! packed_gemm {
                     // each panel by alpha separately can overflow spuriously.
                     let mut tile = [[[[<$vec>::ZERO; 4]; MR]; N_TILES]; M_TILES];
                     let pa = &mut packed_a[..rows.div_ceil(MR)];
-                    let pb = &mut packed_b[..cols.div_ceil(NR)];
                     for p in (0..k).step_by(KC) {
                         let depth = (k - p).min(KC);
+                        let reuse = !cached_b.is_empty();
+                        let panel = if reuse {
+                            &mut cached_b[p / KC]
+                        } else {
+                            &mut packed_b
+                        };
+                        let pb = &mut panel[..cols.div_ceil(NR)];
                         for (u, panel) in pa.iter_mut().enumerate() {
                             let row = i + u * MR;
                             let active = (m - row).min(MR);
@@ -149,10 +165,9 @@ macro_rules! packed_gemm {
                                 }
                             }
                         }
-                        // A single depth panel still holds the packed RHS
-                        // from the first output-row block. With multiple
-                        // panels, this bounded buffer is overwritten.
-                        if k > KC || i == 0 {
+                        // A single panel or the cache survives across row
+                        // blocks. Uncached depth panels share one buffer.
+                        if (k > KC && !reuse) || i == 0 {
                             for (v, panel) in pb.iter_mut().enumerate() {
                                 let col = j + v * NR;
                                 let active = (n - col).min(NR);
@@ -191,7 +206,7 @@ macro_rules! packed_gemm {
                         }
                     }
                     for (u, group) in tile[..pa.len()].iter().enumerate() {
-                        for (v, acc) in group[..pb.len()].iter().enumerate() {
+                        for (v, acc) in group[..cols.div_ceil(NR)].iter().enumerate() {
                             let col = j + v * NR;
                             let active_cols = (n - col).min(NR);
                             for (r, vectors) in acc[..(m - i - u * MR).min(MR)].iter().enumerate() {
