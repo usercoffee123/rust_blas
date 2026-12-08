@@ -1,6 +1,6 @@
 //! Named options and shape diagnostics for the matrix convenience methods.
 
-use crate::{level2, level3, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Transpose};
+use crate::{level2, level3, MatrixError, MatrixOutput, MatrixRef, MatrixScalar, Transpose};
 use std::fmt;
 
 /// Why a checked matrix operation could not run.
@@ -155,18 +155,22 @@ fn check_gemv(rows: usize, cols: usize, x: usize, y: usize) -> Result<(), Operat
 impl<T: MatrixScalar> MatrixRef<'_, T> {
     /// Computes C = alpha × op(A) × op(B) + beta × C using named options.
     ///
-    /// Shape errors are reported before C is written.
-    pub fn mul_mat_into_with(
+    /// The shape of a dense output buffer is inferred after transposing
+    /// the inputs. Shape errors are reported before C is written.
+    #[inline]
+    pub fn mul_mat_into_with<'out>(
         self,
         rhs: MatrixRef<'_, T>,
-        out: MatrixMut<'_, T>,
+        out: impl Into<MatrixOutput<'out, T>>,
         options: GemmOptions<T>,
-    ) -> Result<(), OperationError> {
-        check_gemm(
-            level3::shape(&self, options.op_a),
-            level3::shape(&rhs, options.op_b),
-            (out.rows(), out.cols()),
-        )?;
+    ) -> Result<(), OperationError>
+    where
+        T: 'out,
+    {
+        let a = level3::shape(&self, options.op_a);
+        let b = level3::shape(&rhs, options.op_b);
+        let out = out.into().into_view(a.0, b.1)?;
+        check_gemm(a, b, (out.rows(), out.cols()))?;
         level3::gemm(
             options.alpha,
             self,

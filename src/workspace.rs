@@ -1,6 +1,8 @@
 //! View-based dispatch and reusable scratch for repeated GEMM.
 
-use crate::{ops::check_gemm, MatrixMut, MatrixRef, OperationError};
+use crate::{
+    ops::check_gemm, GemmOptions, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, OperationError,
+};
 
 /// Kernel used by a successful workspace multiplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,8 +15,8 @@ pub enum GemmBackend {
 
 /// Reusable workspace for matrix multiplication with reusable scratch.
 ///
-/// Shapes come from checked views. The default selects the portable
-/// implementation. Use [`Self::prefer_sme`] to request hardware acceleration.
+/// Create one with [`Self::new`] and reuse it with [`Self::mul_mat_into`].
+/// Use [`Self::portable`] to disable native acceleration explicitly.
 #[derive(Default)]
 pub struct GemmWorkspace {
     #[cfg(feature = "threading")]
@@ -71,12 +73,7 @@ impl ParallelGemm {
             let count = end - first;
             let (tile, rest) = output.into_split_rows(count);
             output = rest;
-            let ar = if options.op_a == crate::Transpose::None {
-                a.submatrix(first..first + count, 0..a.cols())
-            } else {
-                a.submatrix(0..a.rows(), first..first + count)
-            };
-            jobs.push((ar, tile));
+            jobs.push((operand_rows(a, options.op_a, first..end), tile));
             first += count;
         }
         // Scratch belongs to each job, not to a global lock or shared buffer.
@@ -94,6 +91,25 @@ impl ParallelGemm {
             GemmBackend::Portable
         })
     }
+}
+
+#[cfg(any(feature = "threading", feature = "sme2-gemm"))]
+#[inline]
+fn operand_rows<T>(
+    a: MatrixRef<'_, T>,
+    op: crate::Transpose,
+    rows: std::ops::Range<usize>,
+) -> MatrixRef<'_, T> {
+    if op == crate::Transpose::None {
+        a.submatrix(rows, 0..a.cols())
+    } else {
+        a.submatrix(0..a.rows(), rows)
+    }
+}
+
+#[cfg(feature = "threading")]
+fn wide_f32_pipeline(m: usize, n: usize, k: usize) -> bool {
+    m >= 512 && m < n && n >= 3072 && k >= 3072
 }
 
 #[cfg(feature = "threading")]
@@ -114,6 +130,45 @@ fn active_workers(m: usize, n: usize, k: usize, limit: usize, native: bool) -> u
 }
 
 impl GemmWorkspace {
+    /// Prefers an enabled native backend for eligible products.
+    /// Falls back to portable Rust when native support is unavailable.
+    #[inline]
+    pub fn new() -> Self {
+        Self::prefer_sme()
+    }
+
+    /// Overwrites a row-major buffer with A × B and reports the backend.
+    /// The same call works for real and complex values. Pass a [`MatrixMut`]
+    /// for padded output instead of a slice, array, or `Vec`.
+    #[inline]
+    pub fn mul_mat_into<'out, T: MatrixScalar + 'out>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        out: impl Into<MatrixOutput<'out, T>>,
+    ) -> Result<GemmBackend, OperationError> {
+        self.mul_mat_into_with(a, b, out, GemmOptions::default())
+    }
+
+    /// Multiplies with optional transpose, alpha, and beta. Output dimensions
+    /// are inferred from the effective inputs for a dense output buffer.
+    /// Native support is available for eligible FP32 overwrite products and
+    /// FP64 products. Other cases use portable Rust.
+    #[inline]
+    pub fn mul_mat_into_with<'out, T: MatrixScalar + 'out>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        out: impl Into<MatrixOutput<'out, T>>,
+        options: GemmOptions<T>,
+    ) -> Result<GemmBackend, OperationError> {
+        use crate::level3::shape;
+        let out = out
+            .into()
+            .into_view(shape(&a, options.op_a).0, shape(&b, options.op_b).1)?;
+        T::workspace_gemm(self, a, b, out, options)
+    }
+
     /// Uses the portable Rust implementation on every platform.
     pub fn portable() -> Self {
         Self::default()
@@ -176,7 +231,7 @@ impl GemmWorkspace {
     /// SME needs contiguous views. The workspace grows its scratch buffers
     /// on demand and reuses them for subsequent calls. If allocation fails,
     /// or an operand is padded, it uses portable Rust. Shape errors leave C
-    /// unchanged.
+    /// unchanged. [`Self::mul_mat_into`] also accepts dense buffers and other types.
     pub fn multiply_into(
         &mut self,
         a: MatrixRef<'_, f32>,
@@ -200,16 +255,14 @@ impl GemmWorkspace {
             // For large FP32 matrices, the full-width grouped kernel
             // outperformed dividing work among multiple pool workers.
             let (m, n, k) = (a.rows(), b.cols(), a.cols());
-            let limit = if native
-                && (m.min(n).min(k) >= 2048 || (m >= 512 && m < n && n >= 3072 && k >= 3072))
-            {
+            let limit = if native && (m.min(n).min(k) >= 2048 || wide_f32_pipeline(m, n, k)) {
                 1
             } else if native && m >= 4096 && n >= 1024 && n < 2048 && k >= 3072 {
                 pool.workers.len().min(2)
             } else {
                 pool.workers.len()
             };
-            let workers = active_workers(a.rows(), b.cols(), a.cols(), limit, native);
+            let workers = active_workers(m, n, k, limit, native);
             if workers > 1 {
                 return pool.run(
                     a,
@@ -236,8 +289,7 @@ impl GemmWorkspace {
                     let b_len = sme.recommended_b_scratch_len(m, n, k);
                     #[cfg(feature = "threading")]
                     if let Some(pool) = &self.parallel {
-                        if (m.min(n).min(k) >= 3072
-                            || (m >= 512 && m < n && n >= 3072 && k >= 3072))
+                        if (m.min(n).min(k) >= 3072 || wide_f32_pipeline(m, n, k))
                             && grow(&mut self.a_scratch, a_data.len())
                             && grow(&mut self.b_scratch, b_len * 2)
                             && sme
@@ -285,7 +337,8 @@ impl GemmWorkspace {
     /// Computes FP64 GEMM with reusable scratch and reports the backend.
     ///
     /// Native SME2 supports strided views and transpose options. Small
-    /// shapes and unsupported CPUs use portable Rust.
+    /// shapes and unsupported CPUs use portable Rust. For new code, use
+    /// [`Self::mul_mat_into_with`] for the same operation on any scalar type.
     pub fn multiply_f64_into_with(
         &mut self,
         a: MatrixRef<'_, f64>,
@@ -338,11 +391,7 @@ impl GemmWorkspace {
                 let rows = (m - start).min(384);
                 let (tile, rest) = out.into_split_rows(rows);
                 out = rest;
-                let ar = if options.op_a == crate::Transpose::None {
-                    a.submatrix(start..start + rows, 0..a.cols())
-                } else {
-                    a.submatrix(0..a.rows(), start..start + rows)
-                };
+                let ar = operand_rows(a, options.op_a, start..start + rows);
                 all_sme &= self.multiply_f64_into_with(ar, b, tile, options)? == GemmBackend::Sme;
             }
             return Ok(if all_sme {

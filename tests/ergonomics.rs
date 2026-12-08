@@ -1,7 +1,38 @@
 use blas_rust::{
-    GemmBackend, GemmOptions, GemmWorkspace, GemvOptions, MatrixMut, MatrixRef, OperationError,
-    Transpose,
+    Complex32, GemmBackend, GemmOptions, GemmWorkspace, GemvOptions, MatrixError, MatrixMut,
+    MatrixRef, OperationError, Transpose,
 };
+
+#[test]
+fn dense_gemm_infers_output_and_only_changes_its_prefix() {
+    let a = MatrixRef::new(&[1.0_f64, 2., 3., 4., 5., 6.], 2, 3).unwrap();
+    let b = MatrixRef::new(&[1., 0., 0., 0., 1., 0.], 2, 3).unwrap();
+    let mut out = vec![1.; 5];
+    let options = GemmOptions {
+        op_b: Transpose::Transpose,
+        alpha: 2.,
+        beta: 1.,
+        ..Default::default()
+    };
+
+    let mut too_short = [9.; 3];
+    assert_eq!(
+        a.mul_mat_into_with(b, &mut too_short[..], options),
+        Err(OperationError::Matrix(MatrixError::InvalidLayout))
+    );
+    assert_eq!(too_short, [9.; 3]);
+    let mut ws = GemmWorkspace::new();
+    ws.mul_mat_into_with(a, b, &mut out, options).unwrap();
+    assert_eq!(out, [3., 5., 9., 11., 1.]);
+
+    let a_data = [Complex32::new(1., 2.)];
+    let b_data = [Complex32::new(3., -1.)];
+    let a = MatrixRef::new(&a_data, 1, 1).unwrap();
+    let b = MatrixRef::new(&b_data, 1, 1).unwrap();
+    let mut out = [Complex32::new(0., 0.)];
+    assert_eq!(ws.mul_mat_into(a, b, &mut out), Ok(GemmBackend::Portable));
+    assert_eq!(out, [Complex32::new(5., 5.)]);
+}
 
 #[test]
 fn named_options_use_effective_shapes_and_preserve_output_on_errors() {
@@ -61,10 +92,8 @@ fn workspace_reports_backend_and_handles_padded_views() {
     let a = MatrixRef::new(&[1.0_f32, 2., 3., 4., 5., 6., 99.], 2, 3).unwrap();
     let b = MatrixRef::new(&[1., 0., 0., 1., 1., 1.], 3, 2).unwrap();
     let mut c = [0., 0., 0., 0., 83.];
-    let mut workspace = GemmWorkspace::prefer_sme();
-    let backend = workspace
-        .multiply_into(a, b, MatrixMut::new(&mut c, 2, 2).unwrap())
-        .unwrap();
+    let mut workspace = GemmWorkspace::new();
+    let backend = workspace.mul_mat_into(a, b, &mut c).unwrap();
     #[cfg(feature = "sme")]
     let expected = if blas_rust::sme::Sme::detect().is_some() {
         GemmBackend::Sme
@@ -75,6 +104,16 @@ fn workspace_reports_backend_and_handles_padded_views() {
     let expected = GemmBackend::Portable;
     assert_eq!(backend, expected);
     assert_eq!(c, [4., 5., 10., 11., 83.]);
+    let options = GemmOptions {
+        alpha: 2.,
+        ..Default::default()
+    };
+    let mut scaled = [0.; 4];
+    assert_eq!(
+        workspace.mul_mat_into_with(a, b, &mut scaled, options),
+        Ok(GemmBackend::Portable)
+    );
+    assert_eq!(scaled, [8., 10., 20., 22.]);
 
     let mut padded = [0., 0., 77., 0., 0., 88.];
     let backend = workspace

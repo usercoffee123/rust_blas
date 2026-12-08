@@ -1,4 +1,4 @@
-use std::{fmt, slice};
+use std::{fmt, ops::Range, slice};
 
 /// Error constructing a strided vector view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,12 @@ impl fmt::Display for StrideError {
 
 impl std::error::Error for StrideError {}
 
-fn validate(data_len: usize, start: usize, stride: isize, len: usize) -> Result<(), StrideError> {
+fn span(
+    data_len: usize,
+    start: usize,
+    stride: isize,
+    len: usize,
+) -> Result<Range<usize>, StrideError> {
     if stride == 0 {
         return Err(StrideError::ZeroStride);
     }
@@ -53,7 +58,7 @@ fn validate(data_len: usize, start: usize, stride: isize, len: usize) -> Result<
                 len,
             });
         }
-        return Ok(());
+        return Ok(start..start);
     }
 
     let offset = (len - 1)
@@ -79,7 +84,7 @@ fn validate(data_len: usize, start: usize, stride: isize, len: usize) -> Result<
             len,
         });
     }
-    Ok(())
+    Ok(start.min(last)..start.max(last) + 1)
 }
 
 fn step_value(step: usize) -> Result<isize, StrideError> {
@@ -101,7 +106,6 @@ fn every_len(len: usize, step: usize) -> usize {
 #[derive(Debug, Clone, Copy)]
 pub struct Strided<'a, T> {
     data: &'a [T],
-    start: usize,
     stride: isize,
     len: usize,
 }
@@ -115,20 +119,29 @@ impl<'a, T> Strided<'a, T> {
         stride: isize,
         len: usize,
     ) -> Result<Self, StrideError> {
-        validate(data.len(), start, stride, len)?;
+        let span = span(data.len(), start, stride, len)?;
         Ok(Self {
-            data,
-            start,
+            data: &data[span],
             stride,
             len,
         })
+    }
+
+    /// Views a contiguous slice, for example as the other operand of a
+    /// dot product with a strided vector.
+    #[inline]
+    pub fn from_slice(data: &'a [T]) -> Self {
+        Self {
+            data,
+            stride: 1,
+            len: data.len(),
+        }
     }
 
     /// Selects the first element and every `step`th element after it.
     pub fn every(data: &'a [T], step: usize) -> Result<Self, StrideError> {
         Ok(Self {
             data,
-            start: 0,
             stride: step_value(step)?,
             len: every_len(data.len(), step),
         })
@@ -150,13 +163,12 @@ impl<'a, T> Strided<'a, T> {
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> + '_ {
         let data = self.data;
-        let start = self.start;
         let stride = self.stride;
         (0..self.len).map(move |i| {
             let index = if stride > 0 {
-                start + i * stride as usize
+                i * stride as usize
             } else {
-                start - i * stride.unsigned_abs()
+                data.len() - 1 - i * stride.unsigned_abs()
             };
             &data[index]
         })
@@ -167,7 +179,6 @@ impl<'a, T> Strided<'a, T> {
 #[derive(Debug)]
 pub struct StridedMut<'a, T> {
     data: &'a mut [T],
-    start: usize,
     stride: isize,
     len: usize,
 }
@@ -181,25 +192,30 @@ impl<'a, T> StridedMut<'a, T> {
         stride: isize,
         len: usize,
     ) -> Result<Self, StrideError> {
-        validate(data.len(), start, stride, len)?;
+        let span = span(data.len(), start, stride, len)?;
         Ok(Self {
-            data,
-            start,
+            data: &mut data[span],
             stride,
             len,
         })
+    }
+
+    /// Views a contiguous slice as a mutable vector.
+    #[inline]
+    pub fn from_slice(data: &'a mut [T]) -> Self {
+        let len = data.len();
+        Self {
+            data,
+            stride: 1,
+            len,
+        }
     }
 
     /// Selects the first element and every `step`th element after it.
     pub fn every(data: &'a mut [T], step: usize) -> Result<Self, StrideError> {
         let stride = step_value(step)?;
         let len = every_len(data.len(), step);
-        Ok(Self {
-            data,
-            start: 0,
-            stride,
-            len,
-        })
+        Ok(Self { data, stride, len })
     }
 
     /// Borrows this view for read-only operations.
@@ -207,7 +223,6 @@ impl<'a, T> StridedMut<'a, T> {
     pub fn as_view(&self) -> Strided<'_, T> {
         Strided {
             data: self.data,
-            start: self.start,
             stride: self.stride,
             len: self.len,
         }
@@ -217,7 +232,6 @@ impl<'a, T> StridedMut<'a, T> {
     pub(crate) fn reborrow(&mut self) -> StridedMut<'_, T> {
         StridedMut {
             data: self.data,
-            start: self.start,
             stride: self.stride,
             len: self.len,
         }
@@ -251,37 +265,14 @@ impl<'a, T> StridedMut<'a, T> {
     /// Iterates mutably over the elements in logical vector order.
     #[inline]
     pub fn iter_mut(&mut self) -> StridedMutIter<'_, T> {
-        let len = self.len;
-        if len == 0 {
-            return StridedMutIter {
-                inner: StridedMutIterInner::Forward(
-                    self.data[self.start..self.start].iter_mut().step_by(1),
-                ),
-            };
-        }
-        // The constructor checked the endpoints. Restrict the slice to
-        // exactly that span so stepping yields len elements without take().
         let stride = self.stride.unsigned_abs();
-        let offset = (len - 1) * stride;
-        if self.stride > 0 {
-            StridedMutIter {
-                inner: StridedMutIterInner::Forward(
-                    self.data[self.start..=self.start + offset]
-                        .iter_mut()
-                        .step_by(stride),
-                ),
-            }
+        let iter = self.data.iter_mut();
+        let inner = if self.stride > 0 {
+            StridedMutIterInner::Forward(iter.step_by(stride))
         } else {
-            let first = self.start - offset;
-            StridedMutIter {
-                inner: StridedMutIterInner::Backward(
-                    self.data[first..=self.start]
-                        .iter_mut()
-                        .rev()
-                        .step_by(stride),
-                ),
-            }
-        }
+            StridedMutIterInner::Backward(iter.rev().step_by(stride))
+        };
+        StridedMutIter { inner }
     }
 }
 

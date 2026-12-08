@@ -141,6 +141,58 @@ pub struct MatrixMut<'a, T> {
     layout: Layout,
 }
 
+/// Output accepted by the matrix multiplication convenience methods.
+/// Pass a mutable slice, array, or `Vec` for contiguous output with an
+/// inferred shape, or [`MatrixMut`] for explicitly shaped or padded output.
+pub enum MatrixOutput<'a, T> {
+    /// Contiguous row-major data. Extra elements are left untouched.
+    Dense(&'a mut [T]),
+    /// An explicitly shaped output view.
+    View(MatrixMut<'a, T>),
+}
+
+impl<'a, T> MatrixOutput<'a, T> {
+    #[inline]
+    pub(crate) fn into_view(
+        self,
+        rows: usize,
+        cols: usize,
+    ) -> Result<MatrixMut<'a, T>, MatrixError> {
+        match self {
+            Self::Dense(data) => MatrixMut::new(data, rows, cols),
+            Self::View(view) => Ok(view),
+        }
+    }
+}
+
+impl<'a, T> From<MatrixMut<'a, T>> for MatrixOutput<'a, T> {
+    #[inline]
+    fn from(view: MatrixMut<'a, T>) -> Self {
+        Self::View(view)
+    }
+}
+
+impl<'a, T> From<&'a mut [T]> for MatrixOutput<'a, T> {
+    #[inline]
+    fn from(data: &'a mut [T]) -> Self {
+        Self::Dense(data)
+    }
+}
+
+impl<'a, T, const N: usize> From<&'a mut [T; N]> for MatrixOutput<'a, T> {
+    #[inline]
+    fn from(data: &'a mut [T; N]) -> Self {
+        Self::Dense(data)
+    }
+}
+
+impl<'a, T> From<&'a mut Vec<T>> for MatrixOutput<'a, T> {
+    #[inline]
+    fn from(data: &'a mut Vec<T>) -> Self {
+        Self::Dense(data)
+    }
+}
+
 macro_rules! view {
     ($view:ident, $slice:ty) => {
         impl<'a, T> $view<'a, T> {
@@ -375,10 +427,26 @@ impl<T> IndexMut<(usize, usize)> for MatrixMut<'_, T> {
 
 mod private {
     use crate::{
-        gemm, simd, Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Triangle,
+        gemm, simd, Complex32, Complex64, GemmBackend, GemmOptions, GemmWorkspace, MatrixMut,
+        MatrixRef, MatrixScalar, OperationError, Side, Transpose, Triangle,
     };
 
     pub trait Scalar: Sized {
+        #[inline]
+        fn workspace_gemm(
+            _workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> Result<GemmBackend, OperationError>
+        where
+            Self: MatrixScalar,
+        {
+            a.mul_mat_into_with(b, out, options)?;
+            Ok(GemmBackend::Portable)
+        }
+
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
         const TILED_TRIANGULAR_LEFT: bool = false;
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
@@ -426,6 +494,22 @@ mod private {
     }
 
     impl Scalar for f32 {
+        #[inline]
+        fn workspace_gemm(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> Result<GemmBackend, OperationError> {
+            if options == GemmOptions::default() {
+                workspace.multiply_into(a, b, out)
+            } else {
+                a.mul_mat_into_with(b, out, options)?;
+                Ok(GemmBackend::Portable)
+            }
+        }
+
         const FUSED_SYMV: bool = true;
         #[inline]
         fn symv_off_diagonal(
@@ -458,6 +542,17 @@ mod private {
     }
 
     impl Scalar for f64 {
+        #[inline]
+        fn workspace_gemm(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> Result<GemmBackend, OperationError> {
+            workspace.multiply_f64_into_with(a, b, out, options)
+        }
+
         const FUSED_SYMV: bool = true;
         #[inline]
         fn symv_off_diagonal(

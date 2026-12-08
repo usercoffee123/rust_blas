@@ -1,5 +1,9 @@
 # Apple M4 BLAS performance
 
+## API simplification check
+
+Compared the simpler dense-output and workspace APIs with `e4f3fe3` on the same M4, with separate release binaries and both run orders. Median time per case changed by less than 0.3% in each sweep, including focused GEMM and strided operations, Levels 1–3, regular threaded GEMM, and large native GEMM. The short sweeps showed a 15–17% slowdown for portable 32³ FP32 NN GEMM. A longer, warmed retest of that direct operation did not reproduce it (2.51 µs before, 2.52 µs after). The default, native, and Reference-LAPACK correctness suites passed. [Local timing and test archive](target/simplify-results/simplification-benchmarks.zip)
+
 ## Latest GEMM tuning
 
 The portable and native backends both closed specific gaps against the vendored OpenBLAS `VORTEXM4` build. These are single-worker results in GFLOP/s on this M4. Dimensions are `M×N×K`. Each value combines elapsed time from forward and reverse runs before converting it to throughput.

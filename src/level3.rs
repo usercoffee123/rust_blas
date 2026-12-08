@@ -5,7 +5,10 @@
 //! written. Matrix views may use padded rows.
 
 use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm, try_packed_symm};
-use crate::{Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
+use crate::{
+    Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
+    Triangle,
+};
 
 impl<T: MatrixScalar> MatrixRef<'_, T> {
     /// Computes `self * rhs` into a new row-major vector.
@@ -25,16 +28,22 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
             .try_reserve_exact(len)
             .map_err(|_| MatrixError::SizeOverflow)?;
         result.resize(len, T::zero());
-        self.mul_mat_into(rhs, MatrixMut::new(&mut result, self.rows(), rhs.cols())?)?;
+        self.mul_mat_into(rhs, &mut result)?;
         Ok(result)
     }
 
-    /// Writes `self * rhs` to an existing matrix, without allocating.
-    pub fn mul_mat_into(
+    /// Overwrites a row-major buffer with `self * rhs`. Pass a [`MatrixMut`]
+    /// if the output rows have padding.
+    #[inline]
+    pub fn mul_mat_into<'out>(
         self,
         rhs: MatrixRef<'_, T>,
-        out: MatrixMut<'_, T>,
-    ) -> Result<(), MatrixError> {
+        out: impl Into<MatrixOutput<'out, T>>,
+    ) -> Result<(), MatrixError>
+    where
+        T: 'out,
+    {
+        let out = out.into().into_view(self.rows(), rhs.cols())?;
         gemm(
             T::one(),
             self,

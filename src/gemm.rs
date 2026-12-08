@@ -59,30 +59,18 @@ macro_rules! packed_gemm {
         fn $kernel(a: &[[$scalar; 4]], b: &[[$vec; 4]], acc: &mut [[$vec; 4]; 4]) {
             let [mut r0, mut r1, mut r2, mut r3] = *acc;
             for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a.iter().zip(b) {
-                r0 = [
-                    $madd(a0, b0, r0[0]),
-                    $madd(a0, b1, r0[1]),
-                    $madd(a0, b2, r0[2]),
-                    $madd(a0, b3, r0[3]),
-                ];
-                r1 = [
-                    $madd(a1, b0, r1[0]),
-                    $madd(a1, b1, r1[1]),
-                    $madd(a1, b2, r1[2]),
-                    $madd(a1, b3, r1[3]),
-                ];
-                r2 = [
-                    $madd(a2, b0, r2[0]),
-                    $madd(a2, b1, r2[1]),
-                    $madd(a2, b2, r2[2]),
-                    $madd(a2, b3, r2[3]),
-                ];
-                r3 = [
-                    $madd(a3, b0, r3[0]),
-                    $madd(a3, b1, r3[1]),
-                    $madd(a3, b2, r3[2]),
-                    $madd(a3, b3, r3[3]),
-                ];
+                let update = |a, [c0, c1, c2, c3]: [$vec; 4]| {
+                    [
+                        $madd(a, b0, c0),
+                        $madd(a, b1, c1),
+                        $madd(a, b2, c2),
+                        $madd(a, b3, c3),
+                    ]
+                };
+                r0 = update(a0, r0);
+                r1 = update(a1, r1);
+                r2 = update(a2, r2);
+                r3 = update(a3, r3);
             }
             *acc = [r0, r1, r2, r3];
         }

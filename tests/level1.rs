@@ -99,11 +99,25 @@ fn strided_views_validate_bounds_and_operate_on_logical_elements() {
     let x_view = Strided::new(&x, 0, 2, 3).unwrap();
     assert_eq!(x_view.abs_sum(), 6.0);
     assert_eq!(x_view.dot(&x_view).unwrap(), 14.0);
+    assert_eq!(x_view.dot(&Strided::from_slice(&[4., 5., 6.])), Ok(32.));
 
     let mut y = [10.0; 6];
     let mut y_view = StridedMut::new(&mut y, 1, 2, 3).unwrap();
     y_view.add_scaled(2.0, &x_view).unwrap();
     assert_eq!(y, [10.0, 12.0, 10.0, 14.0, 10.0, 16.0]);
+    let mut dense = [0.; 3];
+    StridedMut::from_slice(&mut dense)
+        .copy_from(&x_view)
+        .unwrap();
+    assert_eq!(dense, [1., 2., 3.]);
+
+    let mut trailing_gap = [0; 4];
+    let mut every = StridedMut::every(&mut trailing_gap, 2).unwrap();
+    assert_eq!(every.iter_mut().len(), 2);
+    for value in every.iter_mut() {
+        *value = 1;
+    }
+    assert_eq!(trailing_gap, [1, 0, 1, 0]);
 
     assert_eq!(
         Strided::new(&[1.0, 2.0], 0, 0, 1).unwrap_err(),

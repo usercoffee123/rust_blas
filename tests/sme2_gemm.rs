@@ -10,7 +10,7 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
     if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
         assert!(native, "SME2 FP64 ZA required");
     }
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     for (m, n, k) in [(37, 53, 41), (32, 32, 32), (53, 35, 65)] {
         let a: Vec<_> = (0..m * k)
             .map(|i| ((i * 7 % 29) as f64 - 14.) / 29.)
@@ -31,7 +31,7 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
             a.mul_mat_into_with(b, MatrixMut::new(&mut expected, m, n).unwrap(), options)
                 .unwrap();
             let backend = workspace
-                .multiply_f64_into_with(a, b, MatrixMut::new(&mut out, m, n).unwrap(), options)
+                .mul_mat_into_with(a, b, &mut out, options)
                 .unwrap();
             assert_eq!(
                 backend,
