@@ -125,41 +125,52 @@ fn fp64_native_row_blocks_keep_scaling_and_transpose() {
 #[cfg(feature = "sme2-gemm")]
 #[test]
 fn fp64_native_packs_wide_rhs_with_partial_output_tile() {
-    if !blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
+    use blas_rust::sme::Sme;
+
+    if !Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
         return;
     }
-    let (m, n, k, ldb, ldc) = (67, 73, 1025, 2048, 80);
-    let a: Vec<_> = (0..m * k).map(|i| (i % 7) as f64 - 3.).collect();
-    let b: Vec<_> = (0..(k - 1) * ldb + n)
-        .map(|i| (i % 11) as f64 - 5.)
-        .collect();
-    let a = MatrixRef::new(&a, m, k).unwrap();
-    let b = MatrixRef::with_stride(&b, k, n, ldb).unwrap();
+    let (m, n, ldc) = (67, 73, 80);
     let options = GemmOptions {
         alpha: 1.5,
         beta: -0.5,
         ..GemmOptions::default()
     };
-    let mut expected = vec![3.; (m - 1) * ldc + n];
-    let mut actual = expected.clone();
-    a.mul_mat_into_with(
-        b,
-        MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
-        options,
-    )
-    .unwrap();
     let mut ws = GemmWorkspace::prefer_sme();
-    assert_eq!(
-        ws.multiply_f64_into_with(
-            a,
+    for (k, ldb) in [(1025, 2048), (2049, 1024)] {
+        assert_eq!(
+            Sme::recommended_f64_b_scratch_len(n, k, ldb, false),
+            Some(k * 32)
+        );
+        let a: Vec<_> = (0..m * k).map(|i| (i % 7) as f64 - 3.).collect();
+        let mut b = vec![f64::NAN; (k - 1) * ldb + n];
+        for (p, row) in b.chunks_mut(ldb).enumerate() {
+            for (j, value) in row[..n].iter_mut().enumerate() {
+                *value = ((p + 3 * j) % 11) as f64 - 5.;
+            }
+        }
+        let a = MatrixRef::new(&a, m, k).unwrap();
+        let b = MatrixRef::with_stride(&b, k, n, ldb).unwrap();
+        let mut expected = vec![3.; (m - 1) * ldc + n];
+        let mut actual = expected.clone();
+        a.mul_mat_into_with(
             b,
-            MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),
-            options
+            MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
+            options,
         )
-        .unwrap(),
-        GemmBackend::Sme
-    );
-    assert_eq!(actual, expected);
+        .unwrap();
+        assert_eq!(
+            ws.multiply_f64_into_with(
+                a,
+                b,
+                MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),
+                options
+            )
+            .unwrap(),
+            GemmBackend::Sme
+        );
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(feature = "sme")]

@@ -692,8 +692,8 @@ fn both_transposed_gemm_handles_rectangular_tiles_and_conjugation() {
 #[test]
 fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
     macro_rules! check {
-        ($ty:ty, $m:literal, $n:literal) => {{
-            let (m, n, k, ldc) = ($m, $n, 261, $n + 3);
+        ($ty:ty, $m:literal, $n:literal, $k:literal) => {{
+            let (m, n, k, ldc) = ($m, $n, $k, $n + 3);
             for (ta, tb) in [(N, N), (N, T), (T, N), (T, T), (H, H)] {
                 let (ar, ac) = if ta == N { (m, k) } else { (k, m) };
                 let (br, bc) = if tb == N { (k, n) } else { (n, k) };
@@ -735,8 +735,8 @@ fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
             }
         }};
     }
-    check!(f32, 131, 133);
-    check!(f64, 67, 69);
+    check!(f32, 131, 133, 261);
+    check!(f64, 67, 69, 1031);
 }
 
 #[test]

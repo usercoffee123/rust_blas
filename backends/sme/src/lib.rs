@@ -268,9 +268,12 @@ impl Sme {
 
     #[cfg(feature = "sme2-gemm")]
     fn pack_wide_f64_rhs(n: usize, k: usize, ldb: usize) -> bool {
-        // Large RHS rows with power-of-two-aligned strides can alias
-        // cache sets as the kernel walks a narrow column panel.
-        n >= 32 && k >= 1024 && ldb >= 2048 && ldb % 1024 == 0
+        // Large, regularly spaced RHS rows can alias cache sets as the
+        // kernel walks a narrow column panel. An 8 KiB stride also needs
+        // packing once the depth makes that walk span many pages.
+        let wide_stride = ldb >= 2048 && ldb % 1024 == 0;
+        let deep_8k_stride = ldb == 1024 && k >= 2048;
+        n >= 32 && k >= 1024 && (wide_stride || deep_8k_stride)
     }
 
     /// Tries FP64 GEMM on checked row-major storage with optional transposition.

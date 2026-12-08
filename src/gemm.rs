@@ -35,42 +35,53 @@ fn pack_symmetric_row<T: Copy>(
 }
 
 macro_rules! packed_gemm {
-    ($gemm:ident, $packed:ident, $kernel:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
+    ($gemm:ident, $packed:ident, $kernel:ident, $madd:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
+        #[inline(always)]
+        fn $madd(a: $scalar, b: $vec, sum: $vec) -> $vec {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                // AArch64 supports fused arithmetic, but wide 0.7 lowers
+                // its mul_add to separate operations there. Fixed lanes let
+                // LLVM combine the scalar fused operations into one FMLA.
+                let b = b.to_array();
+                let sum = sum.to_array();
+                <$vec>::new(std::array::from_fn(|lane| a.mul_add(b[lane], sum[lane])))
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            {
+                <$vec>::splat(a).mul_add(b, sum)
+            }
+        }
+
         // Four adjacent vectors per row share each A broadcast, reusing
         // the four loaded B vectors across all rows of the microtile.
         #[inline(always)]
         fn $kernel(a: &[[$scalar; 4]], b: &[[$vec; 4]], acc: &mut [[$vec; 4]; 4]) {
             let [mut r0, mut r1, mut r2, mut r3] = *acc;
             for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a.iter().zip(b) {
-                let (a0, a1, a2, a3) = (
-                    <$vec>::splat(a0),
-                    <$vec>::splat(a1),
-                    <$vec>::splat(a2),
-                    <$vec>::splat(a3),
-                );
                 r0 = [
-                    a0.mul_add(b0, r0[0]),
-                    a0.mul_add(b1, r0[1]),
-                    a0.mul_add(b2, r0[2]),
-                    a0.mul_add(b3, r0[3]),
+                    $madd(a0, b0, r0[0]),
+                    $madd(a0, b1, r0[1]),
+                    $madd(a0, b2, r0[2]),
+                    $madd(a0, b3, r0[3]),
                 ];
                 r1 = [
-                    a1.mul_add(b0, r1[0]),
-                    a1.mul_add(b1, r1[1]),
-                    a1.mul_add(b2, r1[2]),
-                    a1.mul_add(b3, r1[3]),
+                    $madd(a1, b0, r1[0]),
+                    $madd(a1, b1, r1[1]),
+                    $madd(a1, b2, r1[2]),
+                    $madd(a1, b3, r1[3]),
                 ];
                 r2 = [
-                    a2.mul_add(b0, r2[0]),
-                    a2.mul_add(b1, r2[1]),
-                    a2.mul_add(b2, r2[2]),
-                    a2.mul_add(b3, r2[3]),
+                    $madd(a2, b0, r2[0]),
+                    $madd(a2, b1, r2[1]),
+                    $madd(a2, b2, r2[2]),
+                    $madd(a2, b3, r2[3]),
                 ];
                 r3 = [
-                    a3.mul_add(b0, r3[0]),
-                    a3.mul_add(b1, r3[1]),
-                    a3.mul_add(b2, r3[2]),
-                    a3.mul_add(b3, r3[3]),
+                    $madd(a3, b0, r3[0]),
+                    $madd(a3, b1, r3[1]),
+                    $madd(a3, b2, r3[2]),
+                    $madd(a3, b3, r3[3]),
                 ];
             }
             *acc = [r0, r1, r2, r3];
@@ -108,18 +119,23 @@ macro_rules! packed_gemm {
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
             let k = if ta { a.rows() } else { a.cols() };
             // Packing costs are not amortized for tiny or skinny products.
-            let packing_min = if ta { $transposed_a_min } else { 64 };
+            let packing_min = if ta && !cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+            {
+                $transposed_a_min
+            } else {
+                64
+            };
             if m.min(n).min(k) < packing_min {
                 return false;
             }
 
             let mut packed_a = [[[0.0; MR]; KC]; M_TILES];
             let mut packed_b = [[[<$vec>::ZERO; 4]; KC]; N_TILES];
-            // Cache several depth panels when they will serve multiple row
-            // blocks. Bound scratch to four panels and keep the full inner
-            // sum in each output tile, as in the single-panel path.
+            // Cache a 64-column RHS strip when it will serve multiple row
+            // blocks. Keep scratch bounded (up to 2 MiB in FP64) and keep
+            // the full inner sum as in the single-panel path.
             let mut cached_b = Vec::new();
-            if k > KC && k <= 4 * KC && m >= 2 * MR * M_TILES {
+            if k > KC && k <= 16 * KC && m >= 2 * MR * M_TILES {
                 let planes = k.div_ceil(KC);
                 if cached_b.try_reserve_exact(planes).is_ok() {
                     cached_b.resize(planes, packed_b);
@@ -232,10 +248,10 @@ macro_rules! packed_gemm {
     };
 }
 
-// Keep the streaming f32 fallback for smaller transposed inputs, where
-// its lower setup cost offsets the wider packed microkernel.
-packed_gemm!(gemm_f32, packed_f32, kernel_f32, f32, f32x4, 4, 128);
-packed_gemm!(gemm_f64, packed_f64, kernel_f64, f64, f64x2, 2, 64);
+// Keep the larger FP32 transpose cutoff for targets without the AArch64
+// fused microkernel, where lower setup cost can offset slower compute.
+packed_gemm!(gemm_f32, packed_f32, kernel_f32, madd_f32, f32, f32x4, 4, 128);
+packed_gemm!(gemm_f64, packed_f64, kernel_f64, madd_f64, f64, f64x2, 2, 64);
 
 pub(crate) fn symm_f64(
     alpha: f64,
@@ -285,7 +301,7 @@ fn transpose_complex<T: MatrixScalar>(input: MatrixRef<'_, T>, conj: bool) -> Op
 // Complex GEMM. Pack a short RHS panel into separate
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
-    ($name:ident, $complex:ident, $vec:ident, $lanes:literal) => {
+    ($name:ident, $madd:ident, $complex:ident, $vec:ident, $lanes:literal) => {
         pub(crate) fn $name<const KC: usize>(
             alpha: crate::$complex,
             a: MatrixRef<'_, crate::$complex>,
@@ -375,11 +391,21 @@ macro_rules! packed_complex_gemm {
                             let [mut re0, mut im0, mut re1, mut im1] = *acc;
                             for (&left, &[br0, bi0, br1, bi1]) in lhs.iter().zip(panel.iter()) {
                                 let ar = $vec::splat(left.re);
-                                let ai = $vec::splat(left.im);
-                                re0 += ar * br0 - ai * bi0;
-                                im0 += ar * bi0 + ai * br0;
-                                re1 += ar * br1 - ai * bi1;
-                                im1 += ar * bi1 + ai * br1;
+                                if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+                                    // Fuse within each complex product, not
+                                    // across the running sum. Its two terms
+                                    // can cancel before reaching the sum.
+                                    re0 += $madd(-left.im, bi0, ar * br0);
+                                    im0 += $madd(left.im, br0, ar * bi0);
+                                    re1 += $madd(-left.im, bi1, ar * br1);
+                                    im1 += $madd(left.im, br1, ar * bi1);
+                                } else {
+                                    let ai = $vec::splat(left.im);
+                                    re0 += ar * br0 - ai * bi0;
+                                    im0 += ar * bi0 + ai * br0;
+                                    re1 += ar * br1 - ai * bi1;
+                                    im1 += ar * bi1 + ai * br1;
+                                }
                             }
                             *acc = [re0, im0, re1, im1];
                         }
@@ -412,5 +438,5 @@ macro_rules! packed_complex_gemm {
     };
 }
 
-packed_complex_gemm!(gemm_c32, Complex32, f32x4, 4);
-packed_complex_gemm!(gemm_c64, Complex64, f64x2, 2);
+packed_complex_gemm!(gemm_c32, madd_f32, Complex32, f32x4, 4);
+packed_complex_gemm!(gemm_c64, madd_f64, Complex64, f64x2, 2);
