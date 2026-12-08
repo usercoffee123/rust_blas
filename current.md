@@ -13,9 +13,38 @@ These warmed end-to-end timings include host copies, command submission, and the
 | 3072³ | 23.49 ms | 38.27 ms | 36.46 ms |
 | 4096³ | 54.49 ms | 96.63 ms | 94.00 ms |
 
-- When SME is available for a contiguous overwrite, the GPU gate requires every dimension to be at least 1024 and `M×N×K` to be at least 1536³. For portable-only CPU alternatives, the gate is 384 per dimension and 512³ total work. In the tested padded and transposed cases, Metal beat the portable Rust fallback but not external OpenBLAS.
-- Setup in a fresh process and the first call can cost much more than the warmed timing. A dense 4096³ FP32 job uses about 192 MiB of retained staging buffers in addition to caller A, B, and C. No GPU support is selected by default.
+- For portable-only CPU alternatives, Metal now considers jobs with every dimension at least 384. Against SME, the large-shape rule is unchanged at 1024 per dimension and `M×N×K` of at least 1536³. A wide-output rule allows some smaller jobs through. Swapping M and N can change the CPU cost enough to reverse the winner.
+- Metal initializes on the first eligible call or when explicitly probed. In three fresh processes per version, median workspace creation plus a CPU-only 16³ call dropped from 28.3 ms to 12 µs. The first GPU call still pays for GPU setup unless the device was already probed. A dense 4096³ FP32 job uses about 192 MiB of retained staging buffers in addition to caller A, B, and C. No GPU support is selected by default.
 - The device-required tests exercised transpose, alpha, beta, and padding on the GPU. The benchmark also checks output against the CPU reference before timing. [Local benchmark archive](target/metal-results/metal-gemm-results.zip)
+
+### Dispatch crossover retest
+
+The wide-output rule is `M ≥ 256`, `N ≥ 4096`, and `K ≥ 1024`. It was 1.39–3.43× faster than the one-worker Rust SME fallback over ten shapes and both run orders. With up to four CPU workers, the nearest unaligned case (257×4097×1025) was a tie and the other tested wide shapes still favored offload. The 4096×256×1024 and 1408³ controls stay on the CPU. The seven newly routed portable-only shapes were 2.94–6.23× faster than the one-worker fallback. Dense 384³ stays on the CPU when SME can handle it.
+
+These times average the forward and reverse medians with one CPU worker. The workspace routes against Rust's own CPU backend. OpenBLAS is a separate benchmark, not a runtime dependency.
+
+| FP32 GEMM, M×N×K | New workspace | Rust CPU | OpenBLAS |
+|---|---:|---:|---:|
+| 384³, padded | 0.42 ms (Metal) | 1.66 ms | 0.06 ms |
+| 256×4096×1024 | 1.92 ms (Metal) | 3.32 ms | 1.49 ms |
+| 256×4096×2048 | 2.89 ms (Metal) | 9.54 ms | 3.03 ms |
+| 4096×256×1024 | 2.13 ms (SME) | 2.13 ms | 1.38 ms |
+| 1536³ | 3.82 ms (Metal) | 5.00 ms | 4.39 ms |
+
+Use `cargo bench --bench metal_gemm --features metal,threading,sme,openblas-bench -- --require-metal --tuning --threads 1` with the OpenBLAS library paths in [README.md](README.md). Add `--reverse` for the opposite order and `--threads 4` for the explicit CPU baseline sensitivity check. The policy workspace always uses one CPU worker. [Local timing and profile archive](target/metal-tuning/metal-tuning-results.zip)
+
+### Metal staging profile
+
+These ranges are medians from two run orders on this M4, with eight warmed samples per shape and staging variant. GPU time is the command buffer's `GPUEndTime - GPUStartTime`, not a count of arithmetic cycles. The synchronous host wait overlaps GPU execution. [Apple command-buffer timestamps](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
+
+| FP32 GEMM | End to end | GPU command | Host copies and C preparation |
+|---|---:|---:|---:|
+| 2048³ | 7.57–7.66 ms | 5.77–5.81 ms | ~1.2 ms |
+| 4096³ | 52.27–52.52 ms | 46.66–46.94 ms | ~4.9 ms |
+
+An Instruments Metal System Trace attached to the 2048³ workload captured 958 active Compute intervals for the benchmark over six seconds. The median interval was 4.96 ms. A command buffer can span several intervals, so use the timestamps above for end-to-end GPU command duration. The trace corroborates GPU compute activity but does not identify the MPS kernel's bottleneck.
+
+Write-combined A and B buffers and a same-command-buffer GPU zero fill for C did not improve end-to-end time consistently, separately or together. Keep cached shared staging and the CPU clear. At 4096³, the GPU command takes about 89% of wall time. At 384³, GPU command time is under 0.1 ms, so host submission and scheduling matter more. The next experiment worth isolating is reusing an explicitly prepared, device-owned RHS across calls. It would avoid staging repeated inputs without caching mutable CPU slices by address. MLX's different paths for output tiling and split-K, and Metal.jl's measurements of MPS and custom kernels, support measuring shape-specific paths before replacing MPS. [Apple buffer cache mode](https://developer.apple.com/documentation/metal/mtlcpucachemode/writecombined) · [MLX Metal matmul](https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/matmul.cpp#L3715-L3798) · [Metal.jl performance](https://metal.juliagpu.org/stable/development/performance/)
 
 ## Workspace backend policy extraction
 

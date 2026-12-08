@@ -1,5 +1,7 @@
 //! Explicit, synchronous GPU offload for FP32 GEMM.
 
+use std::sync::OnceLock;
+
 use blas_rust_metal::{Gemm, Metal};
 
 use crate::{
@@ -23,22 +25,24 @@ pub enum MetalGemmBackend {
 /// Small problems, unavailable devices, and declined Metal jobs use the CPU.
 /// Creating one does not change the behavior of other matrix APIs.
 pub struct MetalWorkspace {
-    gpu: Option<Metal>,
+    gpu: OnceLock<Option<Metal>>,
     cpu: GemmWorkspace,
 }
 
 impl MetalWorkspace {
-    /// Detects Metal once and prepares the normal GEMM workspace for fallback.
+    /// Prepares the CPU fallback. The Metal device is opened lazily on the
+    /// first eligible job or an explicit call to [`Self::is_available`].
     pub fn new() -> Self {
         Self {
-            gpu: Metal::detect(),
+            gpu: OnceLock::new(),
             cpu: GemmWorkspace::new(),
         }
     }
 
-    /// Whether this workspace could initialize a supported Metal device.
+    /// Whether this workspace can initialize a supported Metal device.
+    /// This probes the device if it has not already been opened or checked.
     pub fn is_available(&self) -> bool {
-        self.gpu.is_some()
+        self.gpu.get_or_init(Metal::detect).is_some()
     }
 
     /// Computes `C = A × B` and reports the backend used.
@@ -75,8 +79,9 @@ impl MetalWorkspace {
             && options.beta.is_finite()
             && worth_offloading(m, n, k, has_sme_alternative)
         {
-            if let Some(gpu) = &mut self.gpu {
-                check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
+            check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
+            self.gpu.get_or_init(Metal::detect);
+            if let Some(gpu) = self.gpu.get_mut().and_then(Option::as_mut) {
                 let params = Gemm {
                     m,
                     n,
@@ -114,25 +119,51 @@ impl Default for MetalWorkspace {
 
 fn worth_offloading(m: usize, n: usize, k: usize, has_sme_alternative: bool) -> bool {
     // M4 end-to-end crossover, including staging and the synchronous wait.
-    // Keep thin shapes on the CPU even when they have a large work count.
-    let (min_dim, min_work) = if has_sme_alternative {
-        (1024, 1536 * 1536 * 1536)
-    } else {
-        (384, 512 * 512 * 512)
-    };
-    m.min(n).min(k) >= min_dim && m.saturating_mul(n).saturating_mul(k) >= min_work
+    let min_dim = m.min(n).min(k);
+    if !has_sme_alternative {
+        return min_dim >= 384;
+    }
+
+    // Wide output can pay off sooner. The same work with M and N swapped
+    // is not equivalent because the SME fallback handles tall output better.
+    let wide = m >= 256 && n >= 4096 && k >= 1024;
+    let large = min_dim >= 1024 && m.saturating_mul(n).saturating_mul(k) >= 1536_usize.pow(3);
+    wide || large
 }
 
 #[cfg(test)]
 mod tests {
-    use super::worth_offloading;
+    use super::{worth_offloading, MetalGemmBackend, MetalWorkspace};
+    use crate::MatrixRef;
+
+    #[test]
+    fn cpu_only_jobs_do_not_probe_metal() {
+        let mut workspace = MetalWorkspace::new();
+        let a = MatrixRef::new(&[2.], 1, 1).unwrap();
+        let b = MatrixRef::new(&[3.], 1, 1).unwrap();
+        let mut output = [0.];
+        assert!(matches!(
+            workspace.mul_mat_into(a, b, &mut output).unwrap(),
+            MetalGemmBackend::Cpu(_)
+        ));
+        assert_eq!(output, [6.]);
+        assert!(workspace.gpu.get().is_none());
+    }
 
     #[test]
     fn crossover_accounts_for_cpu_kernel_and_skinny_shapes() {
-        assert!(!worth_offloading(1024, 1024, 1024, true));
+        assert!(!worth_offloading(1408, 1408, 1408, true));
         assert!(worth_offloading(1536, 1536, 1536, true));
-        assert!(worth_offloading(512, 512, 512, false));
-        assert!(!worth_offloading(128, 4096, 4096, false));
-        assert!(!worth_offloading(512, 4096, 4096, true));
+        assert!(!worth_offloading(383, 4096, 4096, false));
+        assert!(worth_offloading(384, 384, 384, false));
+    }
+
+    #[test]
+    fn wide_sme_exception_is_directional() {
+        assert!(worth_offloading(256, 4096, 1024, true));
+        assert!(!worth_offloading(4096, 256, 1024, true));
+        assert!(!worth_offloading(192, 4096, 1024, true));
+        assert!(!worth_offloading(256, 3072, 1024, true));
+        assert!(!worth_offloading(256, 4096, 768, true));
     }
 }

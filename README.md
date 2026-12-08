@@ -108,15 +108,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Enable the Cargo feature `metal`. On Apple Silicon macOS, use
 `MetalWorkspace::new()` in place of `GemmWorkspace::new()` for FP32 GEMM.
 The workspace uses the same `mul_mat_into` and `mul_mat_into_with` calls and
-reports which backend ran. It falls back to the normal one-worker CPU
-workspace for small or skinny products, unsupported devices, or declined
-GPU jobs.
+reports which backend ran. It considers the matrix shape and the available
+CPU kernel before offloading. Jobs below the crossover, unsupported devices,
+and declined GPU jobs use the normal one-worker CPU workspace.
 
-The calls are synchronous and include staging and copying results back to
-the CPU. Reuse the workspace to amortize setup. Other APIs stay on the CPU,
-including FP64 GEMM. The optional build uses Apple Clang and the system Metal
-and Metal Performance Shaders frameworks. To measure end-to-end throughput,
-run `cargo bench --bench metal_gemm --features metal,sme -- --require-metal`.
+The first eligible job initializes Metal. Call `is_available()` to check
+the device and pay that setup cost ahead of time. Reuse the workspace to
+reuse the GPU buffers. Calls are synchronous and include staging and copying
+results back to the CPU. Other APIs stay on the CPU, including FP64 GEMM.
+The optional build uses Apple Clang and the system Metal and Metal
+Performance Shaders frameworks. To measure end-to-end throughput, run
+`cargo bench --bench metal_gemm --features metal,sme -- --require-metal`.
 
 ## Verify and benchmark
 

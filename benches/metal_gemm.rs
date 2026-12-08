@@ -389,10 +389,57 @@ fn compare(
     );
 }
 
+fn tuning_cases() -> Vec<Case> {
+    let mut cases: Vec<_> = [320, 384, 448, 512, 1280, 1408, 1536, 1664]
+        .into_iter()
+        .map(|d| Case::dense(d, d, d))
+        .collect();
+
+    // Keep the output orientation visible. Identical work at 256×4096 and
+    // 4096×256 need not have the same CPU or GPU cost.
+    cases.extend([
+        Case::dense(192, 4096, 1024),
+        Case::dense(256, 2048, 1024),
+        Case::dense(256, 3072, 1024),
+        Case::dense(256, 4096, 768),
+        Case::dense(256, 4096, 1024),
+        Case::dense(4096, 256, 1024),
+        Case::dense(256, 4096, 2048),
+        Case::dense(384, 4096, 1024),
+        Case::dense(512, 4096, 1024),
+        Case::dense(257, 4097, 1025),
+        Case::dense(256, 6144, 1024),
+        Case::dense(256, 8192, 1024),
+        Case::dense(256, 4096, 3072),
+        Case::dense(768, 4096, 1024),
+        Case::dense(512, 4096, 4096),
+    ]);
+
+    // Exercise portable-only dispatch below the original work cutoff.
+    for (m, n, k, ta, tb, pad) in [
+        (384, 384, 384, true, false, 0),
+        (384, 384, 384, false, true, 0),
+        (384, 384, 384, false, false, 7),
+        (384, 384, 384, true, true, 7),
+        (512, 384, 384, false, false, 7),
+        (384, 512, 384, false, false, 7),
+        (384, 384, 512, false, false, 7),
+    ] {
+        cases.push(Case {
+            ta,
+            tb,
+            pad,
+            ..Case::dense(m, n, k)
+        });
+    }
+    cases
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut reverse, mut require_metal, mut full_portable, mut extended) =
         (false, false, false, false);
+    let mut tuning = false;
     let mut threads = 1usize;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -400,6 +447,7 @@ fn main() {
             "--require-metal" => require_metal = true,
             "--full-portable" => full_portable = true,
             "--extended" => extended = true,
+            "--tuning" => tuning = true,
             "--threads" => {
                 threads = args
                     .next()
@@ -412,7 +460,7 @@ fn main() {
                 );
             }
             "--help" => {
-                eprintln!("metal_gemm [--reverse] [--require-metal] [--full-portable] [--extended] [--threads N]");
+                eprintln!("metal_gemm [--reverse] [--require-metal] [--full-portable] [--extended] [--tuning] [--threads N]");
                 return;
             }
             _ => panic!("unknown option {arg}"),
@@ -465,21 +513,26 @@ fn main() {
         #[cfg(feature = "sme")]
         workspaces.sme.set_num_threads(limit).unwrap();
     }
-    let mut cases: Vec<_> = [
-        32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
-    ]
-    .into_iter()
-    .map(|n| Case::dense(n, n, n))
-    .collect();
-    cases.extend([
-        Case::dense(4096, 256, 1024),
-        Case::dense(256, 4096, 1024),
-        Case::dense(64, 4096, 4096),
-        Case::dense(4096, 64, 4096),
-        Case::dense(1024, 4096, 1024),
-        Case::dense(4096, 1024, 1024),
-        Case::dense(1536, 3072, 2048),
-    ]);
+    let mut cases = if tuning {
+        tuning_cases()
+    } else {
+        let mut cases: Vec<_> = [
+            32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+        ]
+        .into_iter()
+        .map(|n| Case::dense(n, n, n))
+        .collect();
+        cases.extend([
+            Case::dense(4096, 256, 1024),
+            Case::dense(256, 4096, 1024),
+            Case::dense(64, 4096, 4096),
+            Case::dense(4096, 64, 4096),
+            Case::dense(1024, 4096, 1024),
+            Case::dense(4096, 1024, 1024),
+            Case::dense(1536, 3072, 2048),
+        ]);
+        cases
+    };
     if extended {
         cases.extend([Case::dense(8192, 128, 128), Case::dense(128, 8192, 128)]);
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -492,7 +545,7 @@ fn main() {
                 ..Case::dense(513, 769, 521)
             });
         }
-        // Test the arithmetic-work cutoff for padded, portable-only inputs.
+        // Compare dimension rotations for padded, portable-only inputs.
         for (m, n, k) in [(912, 384, 384), (384, 912, 384), (384, 384, 912)] {
             cases.push(Case {
                 pad: 7,

@@ -45,7 +45,8 @@ fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
         return;
     }
 
-    let (m, n, k) = (1024, 1031, 1027);
+    // This layout has only a portable CPU fallback and crosses at 384.
+    let (m, n, k) = (384, 391, 389);
     let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
     let mut a = vec![f32::NAN; k * lda];
     let mut b = vec![f32::NAN; n * ldb];
