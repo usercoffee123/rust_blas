@@ -1,5 +1,9 @@
 # Apple M4 BLAS performance
 
+## Workspace backend policy extraction
+
+Apple SME now owns its GEMM packing buffers and scheduling rules. The shared workspace handles validation, row scheduling, and portable fallback. Compared with `a82846b` on the same M4, median case times changed by +0.04% for Level 3, +0.08% for regular GEMM, and +0.31% for large native GEMM. All cases selected the same backends in both orders. Longer, warmed retests did not reproduce the two slowdowns flagged by the short sweeps, portable FP64 at 32³ and one-worker SME FP32 at 4096³. The default, threading, native, and Reference-LAPACK test suites passed. [Local timing and test archive](target/backend-policy-results/backend-policy-benchmarks.zip)
+
 ## API simplification check
 
 Compared the simpler dense-output and workspace APIs with `e4f3fe3` on the same M4, with separate release binaries and both run orders. Median time per case changed by less than 0.3% in each sweep, including focused GEMM and strided operations, Levels 1–3, regular threaded GEMM, and large native GEMM. The short sweeps showed a 15–17% slowdown for portable 32³ FP32 NN GEMM. A longer, warmed retest of that direct operation did not reproduce it (2.51 µs before, 2.52 µs after). The default, native, and Reference-LAPACK correctness suites passed. [Local timing and test archive](target/simplify-results/simplification-benchmarks.zip)

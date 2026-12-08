@@ -49,6 +49,34 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
 }
 
 #[test]
+fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
+    // Two full 384-row slabs and one row below the SME2 minimum.
+    let (m, n, k) = (769, 32, 1365);
+    let a = vec![1.; m * k];
+    let b = vec![2.; k * n];
+    let ldc = n + 1;
+    let mut c = vec![3.; m * ldc];
+    let options = GemmOptions {
+        alpha: 1.5,
+        beta: -2.,
+        ..Default::default()
+    };
+    let backend = GemmWorkspace::new()
+        .mul_mat_into_with(
+            MatrixRef::new(&a, m, k).unwrap(),
+            MatrixRef::new(&b, k, n).unwrap(),
+            MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+            options,
+        )
+        .unwrap();
+    assert_eq!(backend, GemmBackend::Portable);
+    for row in c.chunks_exact(ldc) {
+        assert!(row[..n].iter().all(|&value| value == 4089.));
+        assert_eq!(row[n], 3.);
+    }
+}
+
+#[test]
 fn dgemm_all_transposes_and_strides_preserve_padding() {
     let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
     let mut workspace = GemmWorkspace::prefer_sme();
