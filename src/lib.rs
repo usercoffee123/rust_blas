@@ -5,6 +5,8 @@ mod gemm;
 pub mod level2;
 pub mod level3;
 pub mod matrix;
+#[cfg(feature = "metal")]
+mod metal;
 mod ops;
 mod real;
 mod simd;
@@ -20,6 +22,8 @@ pub use matrix::{
     Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
     Triangle,
 };
+#[cfg(feature = "metal")]
+pub use metal::{MetalGemmBackend, MetalWorkspace};
 #[cfg(feature = "sme2-gemv")]
 pub use ops::GemvBackend;
 pub use ops::{GemmOptions, GemvOptions, OperationError};
@@ -63,6 +67,8 @@ pub use workspace::{GemmBackend, GemmWorkspace};
 
 /// Import the vector methods and types used in typical applications.
 pub mod prelude {
+    #[cfg(feature = "metal")]
+    pub use crate::MetalWorkspace;
     pub use crate::{
         Complex32, Complex64, ComplexVector, ComplexVectorMut, Diagonal, GemmOptions,
         GemmWorkspace, GemvOptions, MatrixMut, MatrixRef, PreciseDot, Side, Strided, StridedMut,

@@ -207,6 +207,19 @@ impl GemmWorkspace {
         Self::portable()
     }
 
+    #[cfg(all(feature = "metal", feature = "sme"))]
+    pub(crate) fn can_use_sme_f32(
+        &self,
+        a: &MatrixRef<'_, f32>,
+        b: &MatrixRef<'_, f32>,
+        out: &MatrixMut<'_, f32>,
+        options: GemmOptions<f32>,
+    ) -> bool {
+        self.apple.is_some()
+            && options == GemmOptions::default()
+            && apple::AppleGemm::supports_f32_layout(a, b, out)
+    }
+
     /// Sets the maximum number of GEMM workers in this workspace.
     ///
     /// One thread disables parallel dispatch. Larger settings create a reusable

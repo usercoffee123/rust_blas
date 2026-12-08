@@ -1,5 +1,22 @@
 # Apple M4 BLAS performance
 
+## Opt-in Metal FP32 GEMM
+
+`MetalWorkspace` uses Apple's row-major MPS GEMM through a small Objective-C bridge. It reuses three shared staging buffers and waits for GPU completion before returning CPU output. This follows the explicit-device choice in PyTorch. GPU BLAS libraries such as cuBLAS also offer device-resident APIs, which would be a better fit for a future batched or repeated-input interface. [Apple MPS GEMM](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) · [PyTorch MPS](https://docs.pytorch.org/docs/main/notes/mps.html) · [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)
+
+These warmed end-to-end timings include host copies, command submission, and the wait. They average medians from two run orders on this M4. The CPU baselines below use a one-worker limit.
+
+| Dense FP32 | Metal workspace | Rust SME | OpenBLAS |
+|---|---:|---:|---:|
+| 1536³ | 4.16 ms | 5.03 ms | 4.36 ms |
+| 2048³ | 7.75 ms | 12.00 ms | 10.51 ms |
+| 3072³ | 23.49 ms | 38.27 ms | 36.46 ms |
+| 4096³ | 54.49 ms | 96.63 ms | 94.00 ms |
+
+- When SME is available for a contiguous overwrite, the GPU gate requires every dimension to be at least 1024 and `M×N×K` to be at least 1536³. For portable-only CPU alternatives, the gate is 384 per dimension and 512³ total work. In the tested padded and transposed cases, Metal beat the portable Rust fallback but not external OpenBLAS.
+- Setup in a fresh process and the first call can cost much more than the warmed timing. A dense 4096³ FP32 job uses about 192 MiB of retained staging buffers in addition to caller A, B, and C. No GPU support is selected by default.
+- The device-required tests exercised transpose, alpha, beta, and padding on the GPU. The benchmark also checks output against the CPU reference before timing. [Local benchmark archive](target/metal-results/metal-gemm-results.zip)
+
 ## Workspace backend policy extraction
 
 Apple SME now owns its GEMM packing buffers and scheduling rules. The shared workspace handles validation, row scheduling, and portable fallback. Compared with `a82846b` on the same M4, median case times changed by +0.04% for Level 3, +0.08% for regular GEMM, and +0.31% for large native GEMM. All cases selected the same backends in both orders. Longer, warmed retests did not reproduce the two slowdowns flagged by the short sweeps, portable FP64 at 32³ and one-worker SME FP32 at 4096³. The default, threading, native, and Reference-LAPACK test suites passed. [Local timing and test archive](target/backend-policy-results/backend-policy-benchmarks.zip)

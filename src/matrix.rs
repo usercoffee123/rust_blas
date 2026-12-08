@@ -277,13 +277,14 @@ impl<'a, T> MatrixRef<'a, T> {
     }
 }
 
-#[cfg(feature = "sme")]
+#[cfg(any(feature = "sme", feature = "metal"))]
 impl<'a, T> MatrixRef<'a, T> {
-    #[cfg(any(feature = "sme2-gemv", feature = "sme2-gemm"))]
+    #[cfg(any(feature = "sme2-gemv", feature = "sme2-gemm", feature = "metal"))]
     pub(crate) fn backing_slice(&self) -> &'a [T] {
         self.data
     }
 
+    #[cfg(feature = "sme")]
     pub(crate) fn contiguous_data(&self) -> Option<&'a [T]> {
         if self.layout.stride == self.layout.cols {
             self.data.get(..self.rows().checked_mul(self.cols())?)
@@ -313,7 +314,7 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
-    #[cfg(feature = "sme2-gemm")]
+    #[cfg(any(feature = "sme2-gemm", feature = "metal"))]
     pub(crate) fn backing_slice_mut(&mut self) -> &mut [T] {
         self.data
     }

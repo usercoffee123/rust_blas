@@ -6,10 +6,15 @@ version = 4
 name = "blas-rust"
 version = "0.1.0"
 dependencies = [
+ "blas-rust-metal",
  "blas-rust-sme",
  "rayon",
  "wide",
 ]
+
+[[package]]
+name = "blas-rust-metal"
+version = "0.1.0"
 
 [[package]]
 name = "blas-rust-sme"

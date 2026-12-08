@@ -103,6 +103,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   FP64 GEMV (`sme2-gemv`). They require supported Apple Silicon and Clang
   with Arm SME support. See [the SME experiments](experiments/sme/README.md).
 
+## Opt in to the Metal GPU
+
+Enable the Cargo feature `metal`. On Apple Silicon macOS, use
+`MetalWorkspace::new()` in place of `GemmWorkspace::new()` for FP32 GEMM.
+The workspace uses the same `mul_mat_into` and `mul_mat_into_with` calls and
+reports which backend ran. It falls back to the normal one-worker CPU
+workspace for small or skinny products, unsupported devices, or declined
+GPU jobs.
+
+The calls are synchronous and include staging and copying results back to
+the CPU. Reuse the workspace to amortize setup. Other APIs stay on the CPU,
+including FP64 GEMM. The optional build uses Apple Clang and the system Metal
+and Metal Performance Shaders frameworks. To measure end-to-end throughput,
+run `cargo bench --bench metal_gemm --features metal,sme -- --require-metal`.
+
 ## Verify and benchmark
 
 ```sh

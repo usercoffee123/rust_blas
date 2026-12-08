@@ -1,0 +1,120 @@
+#![cfg(feature = "metal")]
+
+use blas_rust::{
+    GemmOptions, MatrixMut, MatrixRef, MetalGemmBackend, MetalWorkspace, OperationError, Transpose,
+};
+
+#[test]
+fn small_jobs_use_the_cpu_and_validate_before_writing() {
+    let mut workspace = MetalWorkspace::new();
+    let a = MatrixRef::new(&[1.0_f32, 2., 3., 4.], 2, 2).unwrap();
+    let b = MatrixRef::new(&[2., 0., 0., 3.], 2, 2).unwrap();
+    let mut c = [f32::NAN; 4];
+    let backend = workspace.mul_mat_into(a, b, &mut c).unwrap();
+    assert!(matches!(backend, MetalGemmBackend::Cpu(_)));
+    assert_eq!(c, [2., 6., 6., 12.]);
+
+    let output = MatrixMut::new(&mut c, 1, 4).unwrap();
+    let err = workspace.mul_mat_into(a, b, output).unwrap_err();
+    assert_eq!(
+        err,
+        OperationError::OutputShape {
+            expected: (2, 2),
+            actual: (1, 4),
+        }
+    );
+    assert_eq!(c, [2., 6., 6., 12.]);
+
+    let zero_k_a = MatrixRef::new(&[], 2, 0).unwrap();
+    let zero_k_b = MatrixRef::new(&[], 0, 2).unwrap();
+    assert!(matches!(
+        workspace.mul_mat_into(zero_k_a, zero_k_b, &mut c).unwrap(),
+        MetalGemmBackend::Cpu(_)
+    ));
+    assert_eq!(c, [0.; 4]);
+}
+
+#[test]
+fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
+    let mut workspace = MetalWorkspace::new();
+    if !workspace.is_available() {
+        assert!(
+            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
+            "Metal device required"
+        );
+        return;
+    }
+
+    let (m, n, k) = (1024, 1031, 1027);
+    let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
+    let mut a = vec![f32::NAN; k * lda];
+    let mut b = vec![f32::NAN; n * ldb];
+    for (p, row) in a.chunks_exact_mut(lda).enumerate() {
+        for (i, x) in row[..m].iter_mut().enumerate() {
+            *x = (i % 3 + 1) as f32 * if p % 2 == 0 { 1. } else { -1. };
+        }
+    }
+    for (j, row) in b.chunks_exact_mut(ldb).enumerate() {
+        for (p, x) in row[..k].iter_mut().enumerate() {
+            *x = (j % 5 + 1) as f32 * if p % 2 == 0 { 1. } else { -1. };
+        }
+    }
+    let a = MatrixRef::with_stride(&a, k, m, lda).unwrap();
+    let b = MatrixRef::with_stride(&b, n, k, ldb).unwrap();
+
+    let mut out = vec![f32::NAN; m * ldc];
+    let options = GemmOptions {
+        op_a: Transpose::Transpose,
+        op_b: Transpose::Transpose,
+        alpha: 0.5,
+        beta: 0.,
+    };
+    let bad = MatrixMut::with_stride(&mut out, m - 1, n, ldc).unwrap();
+    assert_eq!(
+        workspace.mul_mat_into_with(a, b, bad, options),
+        Err(OperationError::OutputShape {
+            expected: (m, n),
+            actual: (m - 1, n),
+        })
+    );
+    assert!(out.iter().all(|v| v.is_nan()));
+
+    for beta in [-0.25, 0.] {
+        for row in out.chunks_exact_mut(ldc) {
+            row[..n].fill(if beta == 0. { f32::NAN } else { 3. });
+        }
+        let backend = workspace
+            .mul_mat_into_with(
+                a,
+                b,
+                MatrixMut::with_stride(&mut out, m, n, ldc).unwrap(),
+                GemmOptions { beta, ..options },
+            )
+            .unwrap();
+        assert_eq!(backend, MetalGemmBackend::Metal);
+        for (i, row) in out.chunks_exact(ldc).enumerate() {
+            for (j, &v) in row[..n].iter().enumerate() {
+                let expected = 0.5 * (k * (i % 3 + 1) * (j % 5 + 1)) as f32 + beta * 3.;
+                assert!((v - expected).abs() < 1e-3, "({i},{j}) {v} != {expected}");
+            }
+            assert!(row[n..].iter().all(|value| value.is_nan()));
+        }
+    }
+
+    let backend = workspace
+        .mul_mat_into_with(
+            a,
+            b,
+            MatrixMut::with_stride(&mut out, m, n, ldc).unwrap(),
+            GemmOptions {
+                alpha: 0.,
+                ..options
+            },
+        )
+        .unwrap();
+    assert!(matches!(backend, MetalGemmBackend::Cpu(_)));
+    for row in out.chunks_exact(ldc) {
+        assert!(row[..n].iter().all(|&value| value == 0.));
+        assert!(row[n..].iter().all(|value| value.is_nan()));
+    }
+}

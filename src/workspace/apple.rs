@@ -49,8 +49,17 @@ impl AppleGemm {
         out: &MatrixMut<'_, f32>,
         limit: usize,
     ) -> Option<RowPlan> {
-        (a.row_stride() == a.cols() && b.row_stride() == b.cols() && out.row_stride() == out.cols())
-            .then(|| f32_workers(size, limit))
+        Self::supports_f32_layout(a, b, out).then(|| f32_workers(size, limit))
+    }
+
+    #[cfg(any(feature = "threading", feature = "metal"))]
+    #[inline]
+    pub(super) fn supports_f32_layout(
+        a: &MatrixRef<'_, f32>,
+        b: &MatrixRef<'_, f32>,
+        out: &MatrixMut<'_, f32>,
+    ) -> bool {
+        a.row_stride() == a.cols() && b.row_stride() == b.cols() && out.row_stride() == out.cols()
     }
 
     /// Returns false without writing output when the SME kernel cannot run.

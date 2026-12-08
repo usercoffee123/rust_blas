@@ -13,12 +13,14 @@ path = "src/lib.rs"
 wide = "0.7"
 rayon = { version = "1.12", optional = true }
 blas-rust-sme = { path = "backends/sme", optional = true }
+blas-rust-metal = { path = "backends/metal", optional = true }
 
 [features]
 threading = ["dep:rayon", "blas-rust-sme?/threading"]
 sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]
+metal = ["dep:blas-rust-metal"]
 openblas-bench = []
 reference-blas = []
 
@@ -49,3 +51,8 @@ harness = false
 name = "threaded_gemm"
 harness = false
 required-features = ["threading", "openblas-bench"]
+
+[[bench]]
+name = "metal_gemm"
+harness = false
+required-features = ["metal"]
