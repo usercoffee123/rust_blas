@@ -124,7 +124,7 @@ impl GemmWorkspace {
             if let (Some(sme), Some(alen), Some(blen)) = (
                 self.sme.as_ref().filter(|sme| sme.supports_f64_gemm()),
                 m.checked_mul(k),
-                k.checked_mul(if tb { n.min(64) } else { 0 }),
+                k.checked_mul(if tb { n.min(32) } else { 0 }),
             ) {
                 if grow(&mut self.a_f64_scratch, alen) && grow(&mut self.b_f64_scratch, blen) {
                     let ldc = out.row_stride();

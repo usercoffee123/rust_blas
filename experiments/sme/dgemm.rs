@@ -23,6 +23,18 @@ extern "C" {
 fn main() {
     let mut ws = GemmWorkspace::prefer_sme();
     let general = std::env::args().any(|arg| arg == "--general");
+    let overwrite = std::env::args().any(|arg| arg == "--overwrite");
+    let accumulate = std::env::args().any(|arg| arg == "--accumulate");
+    assert!(!(overwrite && accumulate));
+    let (alpha, beta) = if overwrite {
+        (1., 0.)
+    } else if accumulate {
+        (0.75, -0.3)
+    } else {
+        (0.75, 0.)
+    };
+    let initial = if beta == 0. { f64::NAN } else { 0.37 };
+    println!("alpha={alpha}, beta={beta}");
     println!("M x N x K | Safe Rust | Rust + SME2 | OpenBLAS | median µs, one thread");
     let regular = [
         (32, 32, 32),
@@ -58,7 +70,8 @@ fn main() {
                 }
             };
             let opts = GemmOptions {
-                alpha: 0.75,
+                alpha,
+                beta,
                 op_a: t(ta),
                 op_b: t(tb),
                 ..Default::default()
@@ -76,7 +89,7 @@ fn main() {
                 .collect();
             let av = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
             let bv = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
-            let mut c = vec![f64::NAN; m * ldc];
+            let mut c = vec![initial; m * ldc];
             let mut run = |case, c: &mut [f64]| match case {
                 0 => black_box(av)
                     .mul_mat_into_with(
@@ -118,11 +131,15 @@ fn main() {
             run(2, &mut c);
             let expected = c.clone();
             for case in [0, 1] {
-                c.fill(f64::NAN);
+                c.fill(initial);
                 run(case, &mut c);
                 for (i, (x, y)) in c.iter().zip(&expected).enumerate() {
                     if i % ldc >= n {
-                        assert!(x.is_nan() && y.is_nan());
+                        assert!(if beta == 0. {
+                            x.is_nan() && y.is_nan()
+                        } else {
+                            *x == initial && *y == initial
+                        });
                         continue;
                     }
                     assert!(

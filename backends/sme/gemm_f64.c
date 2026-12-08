@@ -123,15 +123,16 @@ static void fringe(size_t m, size_t n, size_t k, double alpha, const double *a,
         narrow(m, n, k, alpha, a, b, beta, c, scratch, lda, ldb, ldc, ta);
         return;
     }
-    for (size_t j = 0; j < n; j += 64) {
-        const size_t cols = n - j < 64 ? n - j : 64;
+    for (size_t j = 0; j < n; j += 32) {
+        const size_t cols = n - j < 32 ? n - j : 32;
         pack_b_transposed(cols, k, b + j * ldb, ldb, bpbuf);
         narrow(m, cols, k, alpha, a, bpbuf, beta, c + j, scratch, lda, cols, ldc, ta);
     }
 }
 
-// Full output tiles use all eight double-precision ZA tiles. Pack a
-// bounded column panel for transposed B, where direct loads would be strided.
+// Full 16-by-32 output tiles use all eight double-precision ZA tiles,
+// sharing each B vector between the top and bottom halves. Transposed B
+// uses a reusable column panel so the depth loop can load contiguous rows.
 __arm_new("za") __arm_locally_streaming
 int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
                             const double *a, const double *b, double beta,
@@ -139,56 +140,84 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
                             size_t lda, size_t ldb, size_t ldc, int ta, int tb) {
     if (svcntsd() != 8)
         return 0;
-    const size_t mw = m / 8 * 8;
-    const size_t nw = n / 64 * 64;
+    const size_t mw = m / 16 * 16;
+    const size_t nw = n / 32 * 32;
     if (nw == 0) {
         fringe(m, n, k, alpha, a, b, beta, c, scratch, bpbuf, lda, ldb, ldc, ta, tb);
         return 1;
     }
     const svbool_t all = svptrue_b64();
-    for (size_t i = 0; i < mw; i += 8) {
+    for (size_t i = 0; i < mw; i += 16) {
         double *panel = scratch + i * k;
         if (ta) {
             for (size_t p = 0; p < k; ++p)
-                svst1_f64(all, panel + p * 8, svld1_f64(all, a + p * lda + i));
+                svst1_f64(all, panel + p * 16, svld1_f64(all, a + p * lda + i));
+            for (size_t p = 0; p < k; ++p)
+                svst1_f64(all, panel + p * 16 + 8, svld1_f64(all, a + p * lda + i + 8));
         } else {
             for (size_t p = 0; p < k; p += 8) {
                 const svbool_t depth = svwhilelt_b64_u64(p, k);
                 for (size_t r = 0; r < 8; ++r)
                     svld1_hor_za64(0, r, depth, a + (i + r) * lda + p);
-                for (size_t q = 0; q < 8 && q < k - p; ++q)
-                    svst1_ver_za64(0, q, all, panel + (p + q) * 8);
+                for (size_t r = 0; r < 8; ++r)
+                    svld1_hor_za64(1, r, depth, a + (i + r + 8) * lda + p);
+                for (size_t q = 0; q < 8 && q < k - p; ++q) {
+                    svst1_ver_za64(0, q, all, panel + (p + q) * 16);
+                    svst1_ver_za64(1, q, all, panel + (p + q) * 16 + 8);
+                }
             }
         }
     }
-    for (size_t j = 0; j < nw; j += 64) {
+    for (size_t j = 0; j < nw; j += 32) {
         if (tb)
-            pack_b_transposed(64, k, b + j * ldb, ldb, bpbuf);
+            pack_b_transposed(32, k, b + j * ldb, ldb, bpbuf);
         const double *rhs = tb ? bpbuf : b + j;
-        const size_t stride = tb ? 64 : ldb;
-        for (size_t i = 0; i < mw; i += 8) {
+        const size_t stride = tb ? 32 : ldb;
+        for (size_t i = 0; i < mw; i += 16) {
             const double *panel = scratch + i * k;
             svzero_za();
             for (size_t p = 0; p < k; ++p) {
-                const svfloat64_t av = svld1_f64(all, panel + p * 8);
+                const svfloat64_t av0 = svld1_f64(all, panel + p * 16);
+                const svfloat64_t av1 = svld1_f64(all, panel + p * 16 + 8);
                 const double *bp = rhs + p * stride;
-                svmopa_za64_f64_m(0, all, all, av, svld1_f64(all, bp + 0));
-                svmopa_za64_f64_m(1, all, all, av, svld1_f64(all, bp + 8));
-                svmopa_za64_f64_m(2, all, all, av, svld1_f64(all, bp + 16));
-                svmopa_za64_f64_m(3, all, all, av, svld1_f64(all, bp + 24));
-                svmopa_za64_f64_m(4, all, all, av, svld1_f64(all, bp + 32));
-                svmopa_za64_f64_m(5, all, all, av, svld1_f64(all, bp + 40));
-                svmopa_za64_f64_m(6, all, all, av, svld1_f64(all, bp + 48));
-                svmopa_za64_f64_m(7, all, all, av, svld1_f64(all, bp + 56));
+                const svfloat64_t b0 = svld1_f64(all, bp + 0);
+                svmopa_za64_f64_m(0, all, all, av0, b0);
+                svmopa_za64_f64_m(4, all, all, av1, b0);
+                const svfloat64_t b1 = svld1_f64(all, bp + 8);
+                svmopa_za64_f64_m(1, all, all, av0, b1);
+                svmopa_za64_f64_m(5, all, all, av1, b1);
+                const svfloat64_t b2 = svld1_f64(all, bp + 16);
+                svmopa_za64_f64_m(2, all, all, av0, b2);
+                svmopa_za64_f64_m(6, all, all, av1, b2);
+                const svfloat64_t b3 = svld1_f64(all, bp + 24);
+                svmopa_za64_f64_m(3, all, all, av0, b3);
+                svmopa_za64_f64_m(7, all, all, av1, b3);
+            }
+            // The overwrite case can store ZA directly without reading C
+            // or moving accumulators into vector registers to scale them.
+            if (alpha == 1. && beta == 0.) {
+                for (size_t r = 0; r < 8; ++r) {
+                    double *dst = c + (i + r) * ldc + j;
+                    double *bottom = dst + 8 * ldc;
+                    svst1_hor_za64(0, r, all, dst);
+                    svst1_hor_za64(1, r, all, dst + 8);
+                    svst1_hor_za64(2, r, all, dst + 16);
+                    svst1_hor_za64(3, r, all, dst + 24);
+                    svst1_hor_za64(4, r, all, bottom);
+                    svst1_hor_za64(5, r, all, bottom + 8);
+                    svst1_hor_za64(6, r, all, bottom + 16);
+                    svst1_hor_za64(7, r, all, bottom + 24);
+                }
+                continue;
             }
             for (size_t r = 0; r < 8; ++r) {
                 double *dst = c + (i + r) * ldc + j;
 #define WRITE(T) do { \
-    const size_t col = (T) * 8; \
+    double *out = dst + ((T) / 4) * 8 * ldc + ((T) % 4) * 8; \
     svfloat64_t z = svmul_n_f64_x(all, svread_hor_za64_f64_m(svundef_f64(), all, T, r), alpha); \
     if (beta != 0.) \
-        z = svadd_f64_x(all, z, svmul_n_f64_x(all, svld1_f64(all, dst + col), beta)); \
-    svst1_f64(all, dst + col, z); \
+        z = svadd_f64_x(all, z, svmul_n_f64_x(all, svld1_f64(all, out), beta)); \
+    svst1_f64(all, out, z); \
 } while (0)
                 WRITE(0); WRITE(1); WRITE(2); WRITE(3);
                 WRITE(4); WRITE(5); WRITE(6); WRITE(7);

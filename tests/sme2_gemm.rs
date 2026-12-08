@@ -20,7 +20,7 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
             .collect();
         let a = MatrixRef::new(&a, m, k).unwrap();
         let b = MatrixRef::new(&b, k, n).unwrap();
-        for (alpha, beta) in [(0.73, 0.), (0.73, 1.), (0.73, -0.41), (0., -0.41)] {
+        for (alpha, beta) in [(1., 0.), (0.73, 0.), (0.73, 1.), (0.73, -0.41), (0., -0.41)] {
             let mut out = vec![if beta == 0. { f64::NAN } else { 0.37 }; m * n];
             let mut expected = out.clone();
             let options = GemmOptions {
@@ -79,7 +79,7 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                 let b = fixture(br, bc, ldb, 13);
                 let av = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
                 let bv = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
-                for beta in [0., -0.41] {
+                for (alpha, beta) in [(1., 0.), (0.73, 0.), (0.73, -0.41)] {
                     let mut c = fixture(m, n, ldc, 19);
                     if beta == 0. {
                         c.fill(f64::NAN);
@@ -88,7 +88,7 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                     let options = GemmOptions {
                         op_a,
                         op_b,
-                        alpha: 0.73,
+                        alpha,
                         beta,
                     };
                     av.mul_mat_into_with(

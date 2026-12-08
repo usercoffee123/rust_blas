@@ -230,7 +230,7 @@ impl Sme {
     }
 
     /// Tries FP64 GEMM on checked row-major storage with optional transposition.
-    /// Transposed B uses a reusable K-by-min(N, 64) panel.
+    /// Transposed B uses a reusable K-by-min(N, 32) panel.
     #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_dgemm_strided(
@@ -268,7 +268,7 @@ impl Sme {
             || m.checked_mul(k) != Some(scratch.len())
             || (tb
                 && !k
-                    .checked_mul(n.min(64))
+                    .checked_mul(n.min(32))
                     .is_some_and(|v| v <= b_scratch.len()))
         {
             return Err(ShapeMismatch);

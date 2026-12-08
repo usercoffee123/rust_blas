@@ -201,7 +201,8 @@ scratch between calls. The default safe GEMM APIs are unchanged.
 
 Run `bash experiments/sme/run.sh --dgemm` on supported hardware to compare
 safe Rust, the opt-in backend, and single-threaded OpenBLAS. Add
-`--general` to exercise all transpose combinations on padded views.
+`--general` to exercise all transpose combinations on padded views. Add
+`--overwrite` for unit alpha and zero beta, or `--accumulate` for nonzero beta.
 
 
 ## Opt in to transposed FP64 GEMV on SME2
