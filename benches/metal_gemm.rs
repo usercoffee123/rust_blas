@@ -37,6 +37,25 @@ impl Case {
             beta: 0.,
         }
     }
+
+    fn rotations(self) -> [Self; 3] {
+        let Self { m, n, k, .. } = self;
+        [
+            self,
+            Self {
+                m: k,
+                n: m,
+                k: n,
+                ..self
+            },
+            Self {
+                m: n,
+                n: k,
+                k: m,
+                ..self
+            },
+        ]
+    }
 }
 
 struct Inputs {
@@ -435,11 +454,63 @@ fn tuning_cases() -> Vec<Case> {
     cases
 }
 
+fn skinny_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (short, long) in [
+        (32, 1024),
+        (32, 2048),
+        (32, 4096),
+        (64, 512),
+        (64, 1024),
+        (64, 2048),
+        (64, 4096),
+        (128, 512),
+        (128, 1024),
+        (128, 2048),
+        (256, 512),
+        (256, 1024),
+    ] {
+        cases.extend(Case::dense(short, long, long).rotations());
+    }
+    // Pad rotations around the crossover so the automatic policy must
+    // compare with portable Rust rather than the contiguous SME kernel.
+    for (short, long, ta, tb) in [
+        (64, 2048, false, false),
+        (128, 1024, true, false),
+        (256, 512, false, true),
+        (256, 1024, true, true),
+    ] {
+        cases.extend(
+            Case {
+                ta,
+                tb,
+                pad: 7,
+                alpha: 0.75,
+                beta: 0.5,
+                ..Case::dense(short, long, long)
+            }
+            .rotations(),
+        );
+    }
+    // The work floor must also hold for unequal long axes and two narrow axes.
+    for (short, middle, long) in [(31, 2048, 2048), (32, 32, 65_536), (32, 256, 8192)] {
+        cases.extend(
+            Case {
+                pad: 3,
+                ..Case::dense(short, middle, long)
+            }
+            .rotations(),
+        );
+    }
+    cases
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut reverse, mut require_metal, mut full_portable, mut extended) =
         (false, false, false, false);
     let mut tuning = false;
+    let mut skinny = false;
     let mut threads = 1usize;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -448,6 +519,7 @@ fn main() {
             "--full-portable" => full_portable = true,
             "--extended" => extended = true,
             "--tuning" => tuning = true,
+            "--skinny" => skinny = true,
             "--threads" => {
                 threads = args
                     .next()
@@ -460,13 +532,17 @@ fn main() {
                 );
             }
             "--help" => {
-                eprintln!("metal_gemm [--reverse] [--require-metal] [--full-portable] [--extended] [--tuning] [--threads N]");
+                eprintln!("metal_gemm [--reverse] [--require-metal] [--full-portable] [--extended] [--tuning | --skinny] [--threads N]");
                 return;
             }
             _ => panic!("unknown option {arg}"),
         }
     }
 
+    assert!(
+        !(tuning && skinny),
+        "--tuning and --skinny select different suites"
+    );
     if !cfg!(feature = "threading") {
         assert_eq!(
             threads, 1,
@@ -515,6 +591,8 @@ fn main() {
     }
     let mut cases = if tuning {
         tuning_cases()
+    } else if skinny {
+        skinny_cases()
     } else {
         let mut cases: Vec<_> = [
             32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,

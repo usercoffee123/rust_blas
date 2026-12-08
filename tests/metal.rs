@@ -35,6 +35,38 @@ fn small_jobs_use_the_cpu_and_validate_before_writing() {
 }
 
 #[test]
+fn high_work_thin_gemm_uses_metal_when_sme_cannot() {
+    let mut workspace = MetalWorkspace::new();
+    if !workspace.is_available() {
+        assert!(
+            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
+            "Metal device required"
+        );
+        return;
+    }
+
+    // The shape is right at the portable-work cutoff. Output padding
+    // prevents the contiguous SME fallback, even on an SME-capable host.
+    let (m, n, k) = (32, 1024, 2048);
+    let a = vec![1.; m * k];
+    let b = vec![1.; k * n];
+    let stride = n + 1;
+    let mut c = vec![f32::NAN; m * stride];
+    let backend = workspace
+        .mul_mat_into(
+            MatrixRef::new(&a, m, k).unwrap(),
+            MatrixRef::new(&b, k, n).unwrap(),
+            MatrixMut::with_stride(&mut c, m, n, stride).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(backend, MetalGemmBackend::Metal);
+    for row in c.chunks_exact(stride) {
+        assert!(row[..n].iter().all(|&value| value == k as f32));
+        assert!(row[n].is_nan());
+    }
+}
+
+#[test]
 fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
     let mut workspace = MetalWorkspace::new();
     if !workspace.is_available() {

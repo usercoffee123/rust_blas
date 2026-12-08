@@ -4,6 +4,28 @@
 
 `MetalWorkspace` uses Apple's row-major MPS GEMM through a small Objective-C bridge. It reuses three shared staging buffers and waits for GPU completion before returning CPU output. This follows the explicit-device choice in PyTorch. GPU BLAS libraries such as cuBLAS also offer device-resident APIs, which would be a better fit for a future batched or repeated-input interface. [Apple MPS GEMM](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) · [PyTorch MPS](https://docs.pytorch.org/docs/main/notes/mps.html) · [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)
 
+### Thin shapes and repeated inputs
+
+The 57-case thin-shape sweep ran in both orders with explicit CPU limits of one and four workers. The 18 newly routed padded or transposed shapes, including 32×32×65536, were 3.13–13.60× faster than one-worker portable Rust. All 228 routing comparisons selected the expected backend. The workspace's own CPU fallback always uses one worker, and the four-worker baseline still lost on all 18 shapes, with the closest case near parity. Dense SME routing did not change. These rows average the two warmed single-worker medians.
+
+| FP32 GEMM, M×N×K | Opt-in workspace | Portable Rust | OpenBLAS |
+|---|---:|---:|---:|
+| 32×32×65536, padded | 1.19 ms | 4.56 ms | 0.21 ms |
+| 64×2048×2048, padded | 1.06 ms | 9.25 ms | 0.44 ms |
+| 256×1024×1024, transposed and padded | 0.71 ms | 7.91 ms | 0.34 ms |
+
+Three additional paths were tested against the existing Metal bridge. None changes the public API.
+
+- **Prepared RHS.** A read-only shared Metal snapshot cut wall time 22–24% at 256×4096×1024 and 42% at 128×8192×4096 versus staging B for each call. The measured setup cost broke even in roughly three to four warmed calls for those shapes. At 4096³ the gain was about 3%. Private GPU storage added upload cost without a repeatable advantage over the shared snapshot. This is most useful when the same immutable B is reused and dominates staging. [Apple resource storage modes](https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus)
+- **Batching.** Sixteen 768³ jobs sharing B took about 7.4 ms when their A and C rows were stacked for one Metal GEMM, versus 12.1 ms in separate warmed Metal calls and 8.0 ms for the OpenBLAS loop. Native MPS descriptor batching with distinct B took 8.35 ms versus 8.62 ms for OpenBLAS. OpenBLAS or SME is still a better comparator than forced Metal on small packed jobs. When data is already row-contiguous and B is shared, a caller can express the stacked product using the existing API. Its normal dispatch still decides whether to offload. [Apple MPS matrix multiplication](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication)
+- **MPS NDArray.** With identical staging, FP32 identity and cancellation checks passed on all 13 shapes. Encoding and committing often saved about 10–20 µs, but there was no repeatable meaningful end-to-end gain on the core offloaded shapes. At 4096³ both paths took about 51.4 ms. The existing MPS matrix primitive stays. [Apple MPS NDArray matrix multiplication](https://developer.apple.com/documentation/metalperformanceshaders/mpsndarraymatrixmultiplication)
+
+The regular and extended GPU suites passed with SME, and a portable-only build selected the expected backend on all 57 skinny cases. Two already-offloaded padded shapes looked slower in the short extended sweep. Longer alternating baseline/candidate runs put both within 1%. The device-required tests passed.
+
+Run the skinny sweep using the benchmark command in [README.md](README.md) plus `--skinny`. The [local probe archive](target/metal-next/metal-next-results.zip) includes the stage logs, timings, and harness source. Baseline commit `51d0bca`.
+
+### Original warmed crossover
+
 These warmed end-to-end timings include host copies, command submission, and the wait. They average medians from two run orders on this M4. The CPU baselines below use a one-worker limit.
 
 | Dense FP32 | Metal workspace | Rust SME | OpenBLAS |
@@ -13,7 +35,7 @@ These warmed end-to-end timings include host copies, command submission, and the
 | 3072³ | 23.49 ms | 38.27 ms | 36.46 ms |
 | 4096³ | 54.49 ms | 96.63 ms | 94.00 ms |
 
-- For portable-only CPU alternatives, Metal now considers jobs with every dimension at least 384. Against SME, the large-shape rule is unchanged at 1024 per dimension and `M×N×K` of at least 1536³. A wide-output rule allows some smaller jobs through. Swapping M and N can change the CPU cost enough to reverse the winner.
+- For portable-only CPU alternatives, Metal considers jobs with every dimension at least 384, plus thin products with every dimension at least 32 and `M×N×K` of at least 67,108,864. Against SME, the large-shape rule stays at 1024 per dimension and `M×N×K` of at least 1536³. A wide-output rule allows some smaller jobs through. Swapping M and N can change the CPU cost enough to reverse the winner.
 - Metal initializes on the first eligible call or when explicitly probed. In three fresh processes per version, median workspace creation plus a CPU-only 16³ call dropped from 28.3 ms to 12 µs. The first GPU call still pays for GPU setup unless the device was already probed. A dense 4096³ FP32 job uses about 192 MiB of retained staging buffers in addition to caller A, B, and C. No GPU support is selected by default.
 - The device-required tests exercised transpose, alpha, beta, and padding on the GPU. The benchmark also checks output against the CPU reference before timing. [Local benchmark archive](target/metal-results/metal-gemm-results.zip)
 

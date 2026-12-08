@@ -120,14 +120,17 @@ impl Default for MetalWorkspace {
 fn worth_offloading(m: usize, n: usize, k: usize, has_sme_alternative: bool) -> bool {
     // M4 end-to-end crossover, including staging and the synchronous wait.
     let min_dim = m.min(n).min(k);
+    let work = || m.saturating_mul(n).saturating_mul(k);
     if !has_sme_alternative {
-        return min_dim >= 384;
+        // A narrow dimension is not a reason to keep a high-work GEMM on
+        // portable Rust. Keep very thin or low-work cases on the CPU.
+        return min_dim >= 384 || (min_dim >= 32 && work() >= 64 * 1024 * 1024);
     }
 
     // Wide output can pay off sooner. The same work with M and N swapped
     // is not equivalent because the SME fallback handles tall output better.
     let wide = m >= 256 && n >= 4096 && k >= 1024;
-    let large = min_dim >= 1024 && m.saturating_mul(n).saturating_mul(k) >= 1536_usize.pow(3);
+    let large = min_dim >= 1024 && work() >= 1536_usize.pow(3);
     wide || large
 }
 
@@ -154,8 +157,12 @@ mod tests {
     fn crossover_accounts_for_cpu_kernel_and_skinny_shapes() {
         assert!(!worth_offloading(1408, 1408, 1408, true));
         assert!(worth_offloading(1536, 1536, 1536, true));
-        assert!(!worth_offloading(383, 4096, 4096, false));
         assert!(worth_offloading(384, 384, 384, false));
+        assert!(worth_offloading(32, 1024, 2048, false));
+        assert!(worth_offloading(64, 2048, 2048, false));
+        assert!(!worth_offloading(32, 1023, 2048, false));
+        assert!(!worth_offloading(31, 4096, 4096, false));
+        assert!(!worth_offloading(64, 2048, 2048, true));
     }
 
     #[test]

@@ -119,6 +119,7 @@ results back to the CPU. Other APIs stay on the CPU, including FP64 GEMM.
 The optional build uses Apple Clang and the system Metal and Metal
 Performance Shaders frameworks. To measure end-to-end throughput, run
 `cargo bench --bench metal_gemm --features metal,sme -- --require-metal`.
+Add `--skinny` to measure the thin-shape crossover separately.
 
 ## Verify and benchmark
 
