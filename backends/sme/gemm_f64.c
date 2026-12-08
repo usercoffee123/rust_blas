@@ -13,29 +13,31 @@ int blas_sme2_dgemm_available(void) {
            f64;
 }
 
-// Contiguous row-major operands. Pack A in 16-row depth-major panels,
-// keeping each depth step's row vectors adjacent. Scratch is exactly m*k.
-__arm_new("za") __arm_locally_streaming
-int blas_sme2_dgemm(size_t m, size_t n, size_t k, double alpha, const double *a,
-                    const double *b, double beta, double *c, double *scratch) {
-    if (svcntsd() != 8)
-        return 0;
+// The narrow kernel also handles the rows and columns left by the wide kernel.
+static void narrow(size_t m, size_t n, size_t k, double alpha, const double *a,
+                   const double *b, double beta, double *c, double *scratch,
+                   size_t lda, size_t ldb, size_t ldc, int ta) __arm_streaming __arm_inout("za") {
     for (size_t i = 0; i < m; i += 16) {
         const size_t rows = (m - i < 16) ? m - i : 16;
         const svbool_t ar0 = svwhilelt_b64_u64(0, rows);
         const svbool_t ar1 = svwhilelt_b64_u64(8, rows);
         double *panel = scratch + i * k;
-        for (size_t p = 0; p < k; p += 8) {
-            const svbool_t depth = svwhilelt_b64_u64(p, k);
-            for (size_t r = 0; r < 8 && r < rows; ++r)
-                svld1_hor_za64(0, r, depth, a + (i + r) * k + p);
-            for (size_t r = 8; r < rows; ++r)
-                svld1_hor_za64(1, r - 8, depth, a + (i + r) * k + p);
-            for (size_t q = 0; q < 8 && p + q < k; ++q) {
-                double *out = panel + (p + q) * rows;
-                svst1_ver_za64(0, q, ar0, out);
-                if (rows > 8)
-                    svst1_ver_za64(1, q, ar1, out + 8);
+        if (ta) {
+            for (size_t p = 0; p < k; ++p)
+                __builtin_memcpy(panel + p * rows, a + p * lda + i, rows * sizeof(double));
+        } else {
+            for (size_t p = 0; p < k; p += 8) {
+                const svbool_t depth = svwhilelt_b64_u64(p, k);
+                for (size_t r = 0; r < 8 && r < rows; ++r)
+                    svld1_hor_za64(0, r, depth, a + (i + r) * lda + p);
+                for (size_t r = 8; r < rows; ++r)
+                    svld1_hor_za64(1, r - 8, depth, a + (i + r) * lda + p);
+                for (size_t q = 0; q < 8 && p + q < k; ++q) {
+                    double *out = panel + (p + q) * rows;
+                    svst1_ver_za64(0, q, ar0, out);
+                    if (rows > 8)
+                        svst1_ver_za64(1, q, ar1, out + 8);
+                }
             }
         }
 
@@ -49,7 +51,7 @@ int blas_sme2_dgemm(size_t m, size_t n, size_t k, double alpha, const double *a,
                 const svbool_t all = svptrue_b64();
                 const double *ap = panel;
                 for (size_t p = 0; p < k; ++p) {
-                    const double *bp = b + p * n + j;
+                    const double *bp = b + p * ldb + j;
                     const svfloat64_t av0 = svld1_f64(all, ap);
                     const svfloat64_t av1 = svld1_f64(all, ap + 8);
                     const svfloat64_t bv0 = svld1_f64(all, bp);
@@ -61,7 +63,7 @@ int blas_sme2_dgemm(size_t m, size_t n, size_t k, double alpha, const double *a,
                     ap += 16;
                 }
             } else for (size_t p = 0; p < k; ++p) {
-                const double *bp = b + p * n + j;
+                const double *bp = b + p * ldb + j;
                 const double *ap = panel + p * rows;
                 const svfloat64_t av0 = svld1_f64(ar0, ap);
                 const svfloat64_t bv0 = svld1_f64(bc0, bp);
@@ -76,7 +78,7 @@ int blas_sme2_dgemm(size_t m, size_t n, size_t k, double alpha, const double *a,
                 }
             }
 #define STORE(TILE, ROW, COL, PRED) do {                                     \
-    double *dst = c + (i + (ROW)) * n + j + (COL);                           \
+    double *dst = c + (i + (ROW)) * ldc + j + (COL);                           \
     svfloat64_t z = svread_hor_za64_f64_m(svundef_f64(), PRED, TILE, (ROW)%8);\
     z = svmul_n_f64_x(PRED, z, alpha);                                       \
     if (beta != 0.)                                                         \
@@ -94,5 +96,111 @@ int blas_sme2_dgemm(size_t m, size_t n, size_t k, double alpha, const double *a,
 #undef STORE
         }
     }
+}
+
+// Convert row-major B^T to a depth-major panel. A partial last group
+// writes only the live columns.
+static void pack_b_transposed(size_t cols, size_t k, const double *b, size_t ldb,
+                              double *packed) __arm_streaming __arm_inout("za") {
+    for (size_t col = 0; col < cols; col += 8) {
+        const size_t count = cols - col < 8 ? cols - col : 8;
+        const svbool_t live = svwhilelt_b64_u64(0, count);
+        for (size_t p = 0; p < k; p += 8) {
+            const svbool_t depth = svwhilelt_b64_u64(p, k);
+            for (size_t r = 0; r < count; ++r)
+                svld1_hor_za64(0, r, depth, b + (col + r) * ldb + p);
+            for (size_t q = 0; q < 8 && q < k - p; ++q)
+                svst1_ver_za64(0, q, live, packed + (p + q) * cols + col);
+        }
+    }
+}
+
+static void fringe(size_t m, size_t n, size_t k, double alpha, const double *a,
+                   const double *b, double beta, double *c, double *scratch,
+                   double *bpbuf, size_t lda, size_t ldb, size_t ldc, int ta,
+                   int tb) __arm_streaming __arm_inout("za") {
+    if (!tb) {
+        narrow(m, n, k, alpha, a, b, beta, c, scratch, lda, ldb, ldc, ta);
+        return;
+    }
+    for (size_t j = 0; j < n; j += 64) {
+        const size_t cols = n - j < 64 ? n - j : 64;
+        pack_b_transposed(cols, k, b + j * ldb, ldb, bpbuf);
+        narrow(m, cols, k, alpha, a, bpbuf, beta, c + j, scratch, lda, cols, ldc, ta);
+    }
+}
+
+// Full output tiles use all eight double-precision ZA tiles. Pack a
+// bounded column panel for transposed B, where direct loads would be strided.
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
+                            const double *a, const double *b, double beta,
+                            double *c, double *scratch, double *bpbuf,
+                            size_t lda, size_t ldb, size_t ldc, int ta, int tb) {
+    if (svcntsd() != 8)
+        return 0;
+    const size_t mw = m / 8 * 8;
+    const size_t nw = n / 64 * 64;
+    if (nw == 0) {
+        fringe(m, n, k, alpha, a, b, beta, c, scratch, bpbuf, lda, ldb, ldc, ta, tb);
+        return 1;
+    }
+    const svbool_t all = svptrue_b64();
+    for (size_t i = 0; i < mw; i += 8) {
+        double *panel = scratch + i * k;
+        if (ta) {
+            for (size_t p = 0; p < k; ++p)
+                svst1_f64(all, panel + p * 8, svld1_f64(all, a + p * lda + i));
+        } else {
+            for (size_t p = 0; p < k; p += 8) {
+                const svbool_t depth = svwhilelt_b64_u64(p, k);
+                for (size_t r = 0; r < 8; ++r)
+                    svld1_hor_za64(0, r, depth, a + (i + r) * lda + p);
+                for (size_t q = 0; q < 8 && q < k - p; ++q)
+                    svst1_ver_za64(0, q, all, panel + (p + q) * 8);
+            }
+        }
+    }
+    for (size_t j = 0; j < nw; j += 64) {
+        if (tb)
+            pack_b_transposed(64, k, b + j * ldb, ldb, bpbuf);
+        const double *rhs = tb ? bpbuf : b + j;
+        const size_t stride = tb ? 64 : ldb;
+        for (size_t i = 0; i < mw; i += 8) {
+            const double *panel = scratch + i * k;
+            svzero_za();
+            for (size_t p = 0; p < k; ++p) {
+                const svfloat64_t av = svld1_f64(all, panel + p * 8);
+                const double *bp = rhs + p * stride;
+                svmopa_za64_f64_m(0, all, all, av, svld1_f64(all, bp + 0));
+                svmopa_za64_f64_m(1, all, all, av, svld1_f64(all, bp + 8));
+                svmopa_za64_f64_m(2, all, all, av, svld1_f64(all, bp + 16));
+                svmopa_za64_f64_m(3, all, all, av, svld1_f64(all, bp + 24));
+                svmopa_za64_f64_m(4, all, all, av, svld1_f64(all, bp + 32));
+                svmopa_za64_f64_m(5, all, all, av, svld1_f64(all, bp + 40));
+                svmopa_za64_f64_m(6, all, all, av, svld1_f64(all, bp + 48));
+                svmopa_za64_f64_m(7, all, all, av, svld1_f64(all, bp + 56));
+            }
+            for (size_t r = 0; r < 8; ++r) {
+                double *dst = c + (i + r) * ldc + j;
+#define WRITE(T) do { \
+    const size_t col = (T) * 8; \
+    svfloat64_t z = svmul_n_f64_x(all, svread_hor_za64_f64_m(svundef_f64(), all, T, r), alpha); \
+    if (beta != 0.) \
+        z = svadd_f64_x(all, z, svmul_n_f64_x(all, svld1_f64(all, dst + col), beta)); \
+    svst1_f64(all, dst + col, z); \
+} while (0)
+                WRITE(0); WRITE(1); WRITE(2); WRITE(3);
+                WRITE(4); WRITE(5); WRITE(6); WRITE(7);
+#undef WRITE
+            }
+        }
+    }
+    if (nw < n)
+        fringe(m, n - nw, k, alpha, a, b + (tb ? nw * ldb : nw), beta,
+               c + nw, scratch, bpbuf, lda, ldb, ldc, ta, tb);
+    if (mw < m)
+        fringe(m - mw, nw, k, alpha, a + (ta ? mw : mw * lda), b, beta,
+               c + mw * ldc, scratch, bpbuf, lda, ldb, ldc, ta, tb);
     return 1;
 }

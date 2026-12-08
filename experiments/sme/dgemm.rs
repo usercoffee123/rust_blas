@@ -1,4 +1,4 @@
-use blas_rust::{GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef};
+use blas_rust::{GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Transpose};
 use std::{hint::black_box, time::Instant};
 
 extern "C" {
@@ -22,12 +22,9 @@ extern "C" {
 
 fn main() {
     let mut ws = GemmWorkspace::prefer_sme();
-    let opts = GemmOptions {
-        alpha: 0.75,
-        ..Default::default()
-    };
+    let general = std::env::args().any(|arg| arg == "--general");
     println!("M x N x K | Safe Rust | Rust + SME2 | OpenBLAS | median µs, one thread");
-    for (m, n, k) in [
+    let regular = [
         (32, 32, 32),
         (37, 53, 41),
         (64, 64, 64),
@@ -36,80 +33,132 @@ fn main() {
         (512, 512, 512),
         (768, 128, 256),
         (128, 768, 256),
-    ] {
-        let a: Vec<_> = (0..m * k)
-            .map(|i| ((i * 13 % 47) as f64 - 23.) / 47.)
-            .collect();
-        let b: Vec<_> = (0..k * n)
-            .map(|i| ((i * 17 % 53) as f64 - 26.) / 53.)
-            .collect();
-        let av = MatrixRef::new(&a, m, k).unwrap();
-        let bv = MatrixRef::new(&b, k, n).unwrap();
-        let mut c = vec![f64::NAN; m * n];
-        let mut run = |case, c: &mut [f64]| match case {
-            0 => black_box(av)
-                .mul_mat_into_with(black_box(bv), MatrixMut::new(c, m, n).unwrap(), opts)
-                .unwrap(),
-            1 => assert_eq!(
-                ws.multiply_f64_into_with(
-                    black_box(av),
-                    black_box(bv),
-                    MatrixMut::new(c, m, n).unwrap(),
-                    opts
-                )
-                .unwrap(),
-                GemmBackend::Sme
-            ),
-            // Views have exact contiguous extents, and C does not alias either input.
-            _ => unsafe {
-                cblas_dgemm(
-                    101,
-                    111,
-                    111,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    opts.alpha,
-                    a.as_ptr(),
-                    k as i32,
-                    b.as_ptr(),
-                    n as i32,
-                    opts.beta,
-                    c.as_mut_ptr(),
-                    n as i32,
-                )
-            },
-        };
-        run(2, &mut c);
-        let expected = c.clone();
-        for case in [0, 1] {
-            c.fill(f64::NAN);
-            run(case, &mut c);
-            for (x, y) in c.iter().zip(&expected) {
-                assert!(
-                    (x - y).abs() <= 1e-12 * (1. + y.abs()),
-                    "case {case}, {m}x{n}x{k}: {x} != {y}"
-                );
-            }
-        }
-        let mut times = [[0.; 7]; 3];
-        let reps = (8_000_000 / (m * n * k)).clamp(2, 512);
-        for round in 0..7 {
-            for offset in 0..3 {
-                let case = (round + offset) % 3;
-                let start = Instant::now();
-                for _ in 0..reps {
-                    run(case, black_box(&mut c));
+    ];
+    let general_shapes = [
+        (35, 43, 37),
+        (127, 129, 65),
+        (256, 256, 256),
+        (512, 512, 512),
+        (193, 259, 321),
+        (64, 2048, 511),
+    ];
+    let layouts: &[(bool, bool)] = if general {
+        &[(false, false), (false, true), (true, false), (true, true)]
+    } else {
+        &[(false, false)]
+    };
+    let shapes: &[(usize, usize, usize)] = if general { &general_shapes } else { &regular };
+    for &(m, n, k) in shapes {
+        for &(ta, tb) in layouts {
+            let t = |yes| {
+                if yes {
+                    Transpose::Transpose
+                } else {
+                    Transpose::None
                 }
-                times[case][round] = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            };
+            let opts = GemmOptions {
+                alpha: 0.75,
+                op_a: t(ta),
+                op_b: t(tb),
+                ..Default::default()
+            };
+            let (ar, ac) = if ta { (k, m) } else { (m, k) };
+            let (br, bc) = if tb { (n, k) } else { (k, n) };
+            let stride = |len, extra| if general { len + extra } else { len };
+            let (lda, ldb, ldc) = (stride(ac, 5), stride(bc, 3), stride(n, 7));
+
+            let a: Vec<_> = (0..ar * lda)
+                .map(|i| ((i * 13 % 47) as f64 - 23.) / 47.)
+                .collect();
+            let b: Vec<_> = (0..br * ldb)
+                .map(|i| ((i * 17 % 53) as f64 - 26.) / 53.)
+                .collect();
+            let av = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
+            let bv = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
+            let mut c = vec![f64::NAN; m * ldc];
+            let mut run = |case, c: &mut [f64]| match case {
+                0 => black_box(av)
+                    .mul_mat_into_with(
+                        black_box(bv),
+                        MatrixMut::with_stride(c, m, n, ldc).unwrap(),
+                        opts,
+                    )
+                    .unwrap(),
+                1 => assert_eq!(
+                    ws.multiply_f64_into_with(
+                        black_box(av),
+                        black_box(bv),
+                        MatrixMut::with_stride(c, m, n, ldc).unwrap(),
+                        opts
+                    )
+                    .unwrap(),
+                    GemmBackend::Sme
+                ),
+                // The views cover the strided operands, and C is disjoint.
+                _ => unsafe {
+                    cblas_dgemm(
+                        101,
+                        if ta { 112 } else { 111 },
+                        if tb { 112 } else { 111 },
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        opts.alpha,
+                        a.as_ptr(),
+                        lda as i32,
+                        b.as_ptr(),
+                        ldb as i32,
+                        opts.beta,
+                        c.as_mut_ptr(),
+                        ldc as i32,
+                    )
+                },
+            };
+            run(2, &mut c);
+            let expected = c.clone();
+            for case in [0, 1] {
+                c.fill(f64::NAN);
+                run(case, &mut c);
+                for (i, (x, y)) in c.iter().zip(&expected).enumerate() {
+                    if i % ldc >= n {
+                        assert!(x.is_nan() && y.is_nan());
+                        continue;
+                    }
+                    assert!(
+                        (x - y).abs() <= 1e-12 * (1. + y.abs()),
+                        "case {case}, {m}x{n}x{k}: {x} != {y}"
+                    );
+                }
             }
+            let mut times = [[0.; 7]; 3];
+            let reps = (8_000_000 / (m * n * k)).clamp(2, 512);
+            for round in 0..7 {
+                for offset in 0..3 {
+                    let case = (round + offset) % 3;
+                    let start = Instant::now();
+                    for _ in 0..reps {
+                        run(case, black_box(&mut c));
+                    }
+                    times[case][round] = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                }
+            }
+            for t in &mut times {
+                t.sort_by(f64::total_cmp);
+            }
+            let label = if general {
+                format!(
+                    "{}{} padded",
+                    if ta { 'T' } else { 'N' },
+                    if tb { 'T' } else { 'N' }
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "{m}x{n}x{k} {label} | {:.3} | {:.3} | {:.3}",
+                times[0][3], times[1][3], times[2][3]
+            );
         }
-        for t in &mut times {
-            t.sort_by(f64::total_cmp);
-        }
-        println!(
-            "{m}x{n}x{k} | {:.3} | {:.3} | {:.3}",
-            times[0][3], times[1][3], times[2][3]
-        );
     }
 }

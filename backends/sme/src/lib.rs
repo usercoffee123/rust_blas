@@ -45,7 +45,7 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
-    fn blas_sme2_dgemm(
+    fn blas_sme2_dgemm_strided(
         m: usize,
         n: usize,
         k: usize,
@@ -55,6 +55,12 @@ extern "C" {
         beta: f64,
         c: *mut f64,
         scratch: *mut f64,
+        b_scratch: *mut f64,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        ta: std::ffi::c_int,
+        tb: std::ffi::c_int,
     ) -> std::ffi::c_int;
 }
 
@@ -204,10 +210,66 @@ impl Sme {
         c: &mut [f64],
         scratch: &mut [f64],
     ) -> Result<bool, ShapeMismatch> {
-        if m.checked_mul(k) != Some(a.len())
-            || scratch.len() != a.len()
-            || k.checked_mul(n) != Some(b.len())
-            || m.checked_mul(n) != Some(c.len())
+        self.try_dgemm_strided(
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            b,
+            beta,
+            c,
+            scratch,
+            &mut [],
+            k,
+            n,
+            n,
+            false,
+            false,
+        )
+    }
+
+    /// Tries FP64 GEMM on checked row-major storage with optional transposition.
+    /// Transposed B uses a reusable K-by-min(N, 64) panel.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dgemm_strided(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: &[f64],
+        b: &[f64],
+        beta: f64,
+        c: &mut [f64],
+        scratch: &mut [f64],
+        b_scratch: &mut [f64],
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        ta: bool,
+        tb: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let fits = |rows: usize, cols: usize, stride: usize, len: usize| {
+            rows == 0
+                || cols == 0
+                || (stride >= cols
+                    && (rows - 1)
+                        .checked_mul(stride)
+                        .and_then(|i| i.checked_add(cols))
+                        .is_some_and(|end| end <= len))
+        };
+        let (ar, ac) = if ta { (k, m) } else { (m, k) };
+        let (br, bc) = if tb { (n, k) } else { (k, n) };
+        if !fits(ar, ac, lda, a.len())
+            || !fits(br, bc, ldb, b.len())
+            || !fits(m, n, ldc, c.len())
+            || m.checked_mul(k) != Some(scratch.len())
+            || (tb
+                && !k
+                    .checked_mul(n.min(64))
+                    .is_some_and(|v| v <= b_scratch.len()))
         {
             return Err(ShapeMismatch);
         }
@@ -218,7 +280,7 @@ impl Sme {
         // SAFETY: Checked lengths cover all accesses. C and scratch
         // are exclusively borrowed, and the OS confirmed FP64 ZA.
         return Ok(unsafe {
-            blas_sme2_dgemm(
+            blas_sme2_dgemm_strided(
                 m,
                 n,
                 k,
@@ -228,6 +290,12 @@ impl Sme {
                 beta,
                 c.as_mut_ptr(),
                 scratch.as_mut_ptr(),
+                b_scratch.as_mut_ptr(),
+                lda,
+                ldb,
+                ldc,
+                ta.into(),
+                tb.into(),
             )
         } != 0);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

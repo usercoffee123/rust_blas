@@ -25,6 +25,8 @@ pub struct GemmWorkspace {
     b_scratch: Vec<f32>,
     #[cfg(feature = "sme2-gemm")]
     a_f64_scratch: Vec<f64>,
+    #[cfg(feature = "sme2-gemm")]
+    b_f64_scratch: Vec<f64>,
 }
 
 impl GemmWorkspace {
@@ -102,8 +104,8 @@ impl GemmWorkspace {
     }
     /// Computes FP64 GEMM with reusable scratch and reports the backend.
     ///
-    /// Native SME2 requires contiguous, nontransposed operands and output.
-    /// Other layouts, small shapes and unsupported CPUs use portable Rust.
+    /// Native SME2 supports strided views and transpose options. Small
+    /// shapes and unsupported CPUs use portable Rust.
     #[cfg(feature = "sme2-gemm")]
     pub fn multiply_f64_into_with(
         &mut self,
@@ -116,33 +118,38 @@ impl GemmWorkspace {
         let (m, k) = shape(&a, options.op_a);
         let (bk, n) = shape(&b, options.op_b);
         check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
-        if options.op_a == Transpose::None
-            && options.op_b == Transpose::None
-            && options.alpha != 0.
-            && m.min(n).min(k) >= 32
-        {
-            if let (Some(sme), Some(ad), Some(bd), Some(cd)) = (
+        if options.alpha != 0. && m.min(n).min(k) >= 32 {
+            let ta = options.op_a != Transpose::None;
+            let tb = options.op_b != Transpose::None;
+            if let (Some(sme), Some(alen), Some(blen)) = (
                 self.sme.as_ref().filter(|sme| sme.supports_f64_gemm()),
-                a.contiguous_data(),
-                b.contiguous_data(),
-                out.contiguous_data_mut(),
+                m.checked_mul(k),
+                k.checked_mul(if tb { n.min(64) } else { 0 }),
             ) {
-                if grow(&mut self.a_f64_scratch, ad.len())
-                    && sme
-                        .try_dgemm(
+                if grow(&mut self.a_f64_scratch, alen) && grow(&mut self.b_f64_scratch, blen) {
+                    let ldc = out.row_stride();
+                    if sme
+                        .try_dgemm_strided(
                             m,
                             n,
                             k,
                             options.alpha,
-                            ad,
-                            bd,
+                            a.backing_slice(),
+                            b.backing_slice(),
                             options.beta,
-                            cd,
-                            &mut self.a_f64_scratch[..ad.len()],
+                            out.backing_slice_mut(),
+                            &mut self.a_f64_scratch[..alen],
+                            &mut self.b_f64_scratch[..blen],
+                            a.row_stride(),
+                            b.row_stride(),
+                            ldc,
+                            ta,
+                            tb,
                         )
                         .unwrap_or(false)
-                {
-                    return Ok(GemmBackend::Sme);
+                    {
+                        return Ok(GemmBackend::Sme);
+                    }
                 }
             }
         }

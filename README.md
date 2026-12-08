@@ -194,13 +194,14 @@ forbids `unsafe`. See the [correctness and performance results](experiments/sme/
 Enable the `sme2-gemm` feature and reuse a `GemmWorkspace::prefer_sme()`.
 Call `workspace.multiply_f64_into_with(a, b, c, options)` to compute
 `C = alpha * op(A) * op(B) + beta * C` and see which backend ran. The
-native path requires contiguous nontransposed inputs and output, dimensions
-of at least 32, and an Apple CPU with FP64 ZA and a 512-bit streaming vector
+native path accepts strides and transpose options. It requires dimensions of
+at least 32 and an Apple CPU with FP64 ZA and a 512-bit streaming vector
 length. Other cases fall back to portable Rust. The workspace reuses packing
 scratch between calls. The default safe GEMM APIs are unchanged.
 
 Run `bash experiments/sme/run.sh --dgemm` on supported hardware to compare
-safe Rust, the opt-in backend, and single-threaded OpenBLAS.
+safe Rust, the opt-in backend, and single-threaded OpenBLAS. Add
+`--general` to exercise all transpose combinations on padded views.
 
 
 ## Opt in to transposed FP64 GEMV on SME2

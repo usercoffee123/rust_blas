@@ -49,26 +49,78 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
 }
 
 #[test]
-fn dgemm_transposed_and_padded_fall_back_without_touching_padding() {
-    let a = [1.; 32 * 32];
-    let b = [0.5; 32 * 32];
-    let mut c = [f64::NAN; 32 * 33];
+fn dgemm_all_transposes_and_strides_preserve_padding() {
+    let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
     let mut workspace = GemmWorkspace::prefer_sme();
-    for op_a in [Transpose::None, Transpose::Transpose] {
-        let backend = workspace
-            .multiply_f64_into_with(
-                MatrixRef::new(&a, 32, 32).unwrap(),
-                MatrixRef::new(&b, 32, 32).unwrap(),
-                MatrixMut::with_stride(&mut c, 32, 32, 33).unwrap(),
-                GemmOptions {
-                    op_a,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(backend, GemmBackend::Portable);
-        assert!(c
-            .chunks_exact(33)
-            .all(|row| row[32].is_nan() && row[..32].iter().all(|&x| x == 16.)));
+    for (m, n, k) in [(35, 43, 37), (73, 131, 67)] {
+        for op_a in [Transpose::None, Transpose::Transpose] {
+            for op_b in [Transpose::None, Transpose::ConjugateTranspose] {
+                let (ar, ac) = if op_a == Transpose::None {
+                    (m, k)
+                } else {
+                    (k, m)
+                };
+                let (br, bc) = if op_b == Transpose::None {
+                    (k, n)
+                } else {
+                    (n, k)
+                };
+                let (lda, ldb, ldc) = (ac + 5, bc + 3, n + 7);
+                let fixture = |r, cols, ld, factor| {
+                    let mut storage = vec![f64::NAN; r * ld];
+                    for i in 0..r {
+                        for j in 0..cols {
+                            storage[i * ld + j] = (((i * factor + j * 11) % 59) as f64 - 29.) / 59.;
+                        }
+                    }
+                    storage
+                };
+                let a = fixture(ar, ac, lda, 7);
+                let b = fixture(br, bc, ldb, 13);
+                let av = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
+                let bv = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
+                for beta in [0., -0.41] {
+                    let mut c = fixture(m, n, ldc, 19);
+                    if beta == 0. {
+                        c.fill(f64::NAN);
+                    }
+                    let mut expected = c.clone();
+                    let options = GemmOptions {
+                        op_a,
+                        op_b,
+                        alpha: 0.73,
+                        beta,
+                    };
+                    av.mul_mat_into_with(
+                        bv,
+                        MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
+                        options,
+                    )
+                    .unwrap();
+                    let backend = workspace
+                        .multiply_f64_into_with(
+                            av,
+                            bv,
+                            MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                            options,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        backend,
+                        if native {
+                            GemmBackend::Sme
+                        } else {
+                            GemmBackend::Portable
+                        }
+                    );
+                    for (actual, expected) in c.chunks_exact(ldc).zip(expected.chunks_exact(ldc)) {
+                        assert!(actual[n..].iter().all(|x| x.is_nan()));
+                        for (x, y) in actual[..n].iter().zip(&expected[..n]) {
+                            assert!((x - y).abs() <= 1e-12 * (1. + y.abs()));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

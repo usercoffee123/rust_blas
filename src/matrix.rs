@@ -227,7 +227,7 @@ impl<'a, T> MatrixRef<'a, T> {
 
 #[cfg(feature = "sme")]
 impl<'a, T> MatrixRef<'a, T> {
-    #[cfg(feature = "sme2-gemv")]
+    #[cfg(any(feature = "sme2-gemv", feature = "sme2-gemm"))]
     pub(crate) fn backing_slice(&self) -> &'a [T] {
         self.data
     }
@@ -259,6 +259,11 @@ impl<T> MatrixMut<'_, T> {
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn backing_slice_mut(&mut self) -> &mut [T] {
+        self.data
     }
 
     pub(crate) fn split_rows(&mut self, row: usize) -> (MatrixMut<'_, T>, MatrixMut<'_, T>) {
