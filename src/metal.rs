@@ -53,7 +53,7 @@ impl MetalWorkspace {
     /// Whether this workspace can initialize a supported Metal device.
     /// This probes the device if it has not already been opened or checked.
     pub fn is_available(&self) -> bool {
-        self.gpu.get_or_init(Metal::detect).is_some()
+        self.gpu().is_some()
     }
 
     /// Prepares B for repeated products and retains its host view for fallback.
@@ -67,12 +67,9 @@ impl MetalWorkspace {
         let device = if b.rows() == 0 || b.cols() == 0 {
             None
         } else {
-            self.gpu
-                .get_or_init(Metal::detect)
-                .as_ref()
-                .and_then(|gpu| {
-                    gpu.prepare_rhs(b.rows(), b.cols(), b.row_stride(), b.backing_slice())
-                })
+            self.gpu().and_then(|gpu| {
+                gpu.prepare_rhs(b.rows(), b.cols(), b.row_stride(), b.backing_slice())
+            })
         };
         MetalRhs { host: b, device }
     }
@@ -125,6 +122,15 @@ impl MetalWorkspace {
         self.mul_mat(a, b.host, out.into(), options, b.device.as_ref())
     }
 
+    fn gpu(&self) -> Option<&Metal> {
+        self.gpu.get_or_init(Metal::detect).as_ref()
+    }
+
+    fn gpu_mut(&mut self) -> Option<&mut Metal> {
+        self.gpu.get_or_init(Metal::detect);
+        self.gpu.get_mut()?.as_mut()
+    }
+
     fn mul_mat(
         &mut self,
         a: MatrixRef<'_, f32>,
@@ -147,8 +153,7 @@ impl MetalWorkspace {
             && worth_offloading(m, n, k, has_sme_alternative, prepared.is_some())
         {
             check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
-            self.gpu.get_or_init(Metal::detect);
-            if let Some(gpu) = self.gpu.get_mut().and_then(Option::as_mut) {
+            if let Some(gpu) = self.gpu_mut() {
                 let params = Gemm {
                     m,
                     n,
@@ -161,15 +166,11 @@ impl MetalWorkspace {
                     alpha: options.alpha,
                     beta: options.beta,
                 };
-                let completed = if let Some(rhs) = prepared {
-                    gpu.try_gemm_prepared(params, a.backing_slice(), rhs, out.backing_slice_mut())
-                } else {
-                    gpu.try_gemm(
-                        params,
-                        a.backing_slice(),
-                        b.backing_slice(),
-                        out.backing_slice_mut(),
-                    )
+                let a = a.backing_slice();
+                let c = out.backing_slice_mut();
+                let completed = match prepared {
+                    Some(rhs) => gpu.try_gemm_prepared(params, a, rhs, c),
+                    None => gpu.try_gemm(params, a, b.backing_slice(), c),
                 };
                 if completed {
                     return Ok(MetalGemmBackend::Metal);
@@ -197,7 +198,8 @@ fn worth_offloading(
     prepared_rhs: bool,
 ) -> bool {
     // M4 end-to-end crossover, including staging and the synchronous wait.
-    let min_dim = m.min(n).min(k);
+    let min_mk = m.min(k);
+    let min_dim = min_mk.min(n);
     let work = || (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
     if !has_sme_alternative {
         // On M4, 224³ has little margin over staging and submission, while
@@ -212,18 +214,24 @@ fn worth_offloading(
         n >= 4096 && ((m >= deep_wide_rows && k >= 2048) || (m >= 256 && k >= 1024 && n % 64 == 0));
     // SME takes a different path for very narrow output. Large A can pay
     // for GPU staging even at low N, but a similarly small M or K does not.
-    let tall_thin = n >= 16 && ((n <= 32 && m.min(k) >= 3072) || (n <= 64 && m.min(k) >= 4096));
+    let tall_thin = n >= 16 && ((n <= 32 && min_mk >= 3072) || (n <= 64 && min_mk >= 4096));
     let large = min_dim >= 1024 && work() >= 1792_u64.pow(3);
     wide || tall_thin || large
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MetalGemmBackend, MetalWorkspace};
+    use super::{worth_offloading, MetalGemmBackend, MetalWorkspace};
     use crate::MatrixRef;
 
-    fn worth_offloading(m: usize, n: usize, k: usize, has_sme_alternative: bool) -> bool {
-        super::worth_offloading(m, n, k, has_sme_alternative, false)
+    fn check_routes(sme: bool, prepared: bool, cases: &[(usize, usize, usize, bool)]) {
+        for &(m, n, k, use_metal) in cases {
+            assert_eq!(
+                worth_offloading(m, n, k, sme, prepared),
+                use_metal,
+                "Metal route for {m}x{n}x{k} (SME={sme}, prepared={prepared})"
+            );
+        }
     }
 
     #[test]
@@ -287,47 +295,77 @@ mod tests {
 
     #[test]
     fn crossover_accounts_for_cpu_kernel_and_skinny_shapes() {
-        assert!(!worth_offloading(1408, 1408, 1408, true));
-        assert!(!worth_offloading(1536, 1536, 1536, true));
-        assert!(!worth_offloading(1664, 1664, 1664, true));
-        assert!(worth_offloading(1792, 1792, 1792, true));
-        assert!(!worth_offloading(224, 224, 224, false));
-        assert!(worth_offloading(256, 256, 256, false));
-        assert!(worth_offloading(16, 1024, 2048, false));
-        assert!(worth_offloading(2048, 16, 1024, false));
-        assert!(worth_offloading(1024, 2048, 16, false));
-        assert!(!worth_offloading(16, 1023, 2048, false));
-        assert!(!worth_offloading(15, 4096, 4096, false));
-        assert!(!worth_offloading(64, 2048, 2048, true));
+        check_routes(
+            true,
+            false,
+            &[
+                (1408, 1408, 1408, false),
+                (1536, 1536, 1536, false),
+                (1664, 1664, 1664, false),
+                (1792, 1792, 1792, true),
+                (64, 2048, 2048, false),
+            ],
+        );
+        check_routes(
+            false,
+            false,
+            &[
+                (224, 224, 224, false),
+                (256, 256, 256, true),
+                (16, 1024, 2048, true),
+                (2048, 16, 1024, true),
+                (1024, 2048, 16, true),
+                (16, 1023, 2048, false),
+                (15, 4096, 4096, false),
+            ],
+        );
     }
 
     #[test]
     fn wide_sme_exception_is_directional() {
-        assert!(worth_offloading(256, 4096, 1024, true));
-        assert!(!worth_offloading(257, 4097, 1025, true));
-        assert!(worth_offloading(128, 4096, 2048, true));
-        assert!(!worth_offloading(64, 4096, 2048, true));
-        assert!(!worth_offloading(4096, 256, 1024, true));
-        assert!(!worth_offloading(192, 4096, 1024, true));
-        assert!(!worth_offloading(256, 3072, 1024, true));
-        assert!(!worth_offloading(256, 4096, 768, true));
+        check_routes(
+            true,
+            false,
+            &[
+                (256, 4096, 1024, true),
+                (257, 4097, 1025, false),
+                (128, 4096, 2048, true),
+                (64, 4096, 2048, false),
+                (4096, 256, 1024, false),
+                (192, 4096, 1024, false),
+                (256, 3072, 1024, false),
+                (256, 4096, 768, false),
+            ],
+        );
     }
 
     #[test]
     fn tall_thin_sme_rule_only_applies_to_narrow_output() {
-        assert!(worth_offloading(3072, 32, 3072, true));
-        assert!(worth_offloading(4096, 64, 4096, true));
-        assert!(!worth_offloading(4096, 96, 4096, true));
-        assert!(!worth_offloading(3072, 64, 3072, true));
-        assert!(!worth_offloading(32, 3072, 3072, true));
-        assert!(!worth_offloading(3072, 3072, 32, true));
+        check_routes(
+            true,
+            false,
+            &[
+                (3072, 32, 3072, true),
+                (4096, 64, 4096, true),
+                (4096, 96, 4096, false),
+                (3072, 64, 3072, false),
+                (32, 3072, 3072, false),
+                (3072, 3072, 32, false),
+            ],
+        );
     }
 
     #[test]
     fn prepared_rhs_brings_deep_wide_jobs_across_the_sme_crossover() {
-        assert!(super::worth_offloading(64, 4096, 2048, true, true));
-        assert!(!super::worth_offloading(63, 4096, 2048, true, true));
-        assert!(!super::worth_offloading(64, 4096, 1536, true, true));
-        assert!(!super::worth_offloading(64, 3072, 2048, true, true));
+        check_routes(
+            true,
+            true,
+            &[
+                (64, 4096, 2048, true),
+                (63, 4096, 2048, false),
+                (64, 4096, 1536, false),
+                (64, 3072, 2048, false),
+            ],
+        );
     }
 }

@@ -4,6 +4,18 @@ use blas_rust::{
     GemmOptions, MatrixMut, MatrixRef, MetalGemmBackend, MetalWorkspace, OperationError, Transpose,
 };
 
+fn test_workspace() -> Option<MetalWorkspace> {
+    let workspace = MetalWorkspace::new();
+    if workspace.is_available() {
+        return Some(workspace);
+    }
+    assert!(
+        std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
+        "Metal device required"
+    );
+    None
+}
+
 #[test]
 fn small_jobs_use_the_cpu_and_validate_before_writing() {
     let mut workspace = MetalWorkspace::new();
@@ -36,14 +48,9 @@ fn small_jobs_use_the_cpu_and_validate_before_writing() {
 
 #[test]
 fn high_work_thin_gemm_uses_metal_when_sme_cannot() {
-    let mut workspace = MetalWorkspace::new();
-    if !workspace.is_available() {
-        assert!(
-            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
-            "Metal device required"
-        );
+    let Some(mut workspace) = test_workspace() else {
         return;
-    }
+    };
 
     // The shape is right at the portable-work cutoff. Output padding
     // prevents the contiguous SME fallback, even on an SME-capable host.
@@ -68,14 +75,9 @@ fn high_work_thin_gemm_uses_metal_when_sme_cannot() {
 
 #[test]
 fn prepared_deep_wide_gemm_keeps_b_and_reads_each_new_a() {
-    let mut workspace = MetalWorkspace::new();
-    if !workspace.is_available() {
-        assert!(
-            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
-            "Metal device required"
-        );
+    let Some(mut workspace) = test_workspace() else {
         return;
-    }
+    };
 
     let (m, n, k) = (64, 4096, 2048);
     let b = vec![0.5_f32; k * n];
@@ -94,14 +96,9 @@ fn prepared_deep_wide_gemm_keeps_b_and_reads_each_new_a() {
 
 #[test]
 fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
-    let mut workspace = MetalWorkspace::new();
-    if !workspace.is_available() {
-        assert!(
-            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
-            "Metal device required"
-        );
+    let Some(mut workspace) = test_workspace() else {
         return;
-    }
+    };
 
     // This layout has only a portable CPU fallback and crosses at 256.
     let (m, n, k) = (256, 263, 261);

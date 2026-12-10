@@ -8,7 +8,7 @@ mod ffi {
 
     extern "C" {
         pub(super) fn blas_rust_metal_create() -> *mut c_void;
-        pub(super) fn blas_rust_metal_destroy(context: *mut c_void);
+        pub(super) fn blas_rust_metal_destroy(object: *mut c_void);
         pub(super) fn blas_rust_metal_prepare_rhs(
             context: *mut c_void,
             rows: usize,
@@ -16,7 +16,6 @@ mod ffi {
             stride: usize,
             b: *const f32,
         ) -> *mut c_void;
-        pub(super) fn blas_rust_metal_destroy_rhs(prepared: *mut c_void);
         pub(super) fn blas_rust_metal_gemm(
             context: *mut c_void,
             m: usize,
@@ -61,6 +60,14 @@ fn matrix_fits(rows: usize, cols: usize, stride: usize, len: usize) -> bool {
             .is_some_and(|end| end <= len)
 }
 
+fn stored_shape(rows: usize, cols: usize, transpose: bool) -> (usize, usize) {
+    if transpose {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    }
+}
+
 /// FP32 GEMM parameters for row-major storage.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gemm {
@@ -93,11 +100,7 @@ impl Gemm {
     }
 
     fn rhs_shape(self) -> (usize, usize) {
-        if self.transpose_b {
-            (self.n, self.k)
-        } else {
-            (self.k, self.n)
-        }
+        stored_shape(self.k, self.n, self.transpose_b)
     }
 
     fn fits_a_c(self, a_len: usize, c_len: usize) -> bool {
@@ -111,7 +114,7 @@ impl Gemm {
         {
             return false;
         }
-        let (ar, ac) = if self.transpose_a { (k, m) } else { (m, k) };
+        let (ar, ac) = stored_shape(m, k, self.transpose_a);
         matrix_fits(ar, ac, self.lda, a_len) && matrix_fits(m, n, self.ldc, c_len)
     }
 }
@@ -266,7 +269,7 @@ impl Metal {
 impl Drop for PreparedRhs {
     fn drop(&mut self) {
         // SAFETY: The snapshot owns one retained native matrix reference.
-        unsafe { ffi::blas_rust_metal_destroy_rhs(self.matrix.as_ptr()) }
+        unsafe { ffi::blas_rust_metal_destroy(self.matrix.as_ptr()) }
     }
 }
 
@@ -294,6 +297,53 @@ mod tests {
         alpha: 1.0,
         beta: 0.0,
     };
+
+    fn test_device() -> Option<Metal> {
+        let metal = Metal::detect();
+        if std::env::var_os("BLAS_REQUIRE_METAL").is_some() {
+            assert!(metal.is_some(), "an MPS-capable Metal device is required");
+        }
+        metal
+    }
+
+    fn assert_product(params: Gemm, a: &[f32], b: &[f32], c: &[f32], old: f32) {
+        let Gemm {
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            transpose_a,
+            transpose_b,
+            alpha,
+            beta,
+        } = params;
+        let addend = if beta == 0.0 { 0.0 } else { beta * old };
+        for (i, row) in c.chunks(ldc).take(m).enumerate() {
+            for (j, &actual) in row[..n].iter().enumerate() {
+                let dot: f32 = (0..k)
+                    .map(|p| {
+                        let ai = if transpose_a {
+                            p * lda + i
+                        } else {
+                            i * lda + p
+                        };
+                        let bi = if transpose_b {
+                            j * ldb + p
+                        } else {
+                            p * ldb + j
+                        };
+                        a[ai] * b[bi]
+                    })
+                    .sum();
+                assert_eq!(actual, alpha * dot + addend, "output at ({i}, {j})");
+            }
+            for &pad in &row[n..] {
+                assert!(pad == old || (pad.is_nan() && old.is_nan()));
+            }
+        }
+    }
 
     #[test]
     fn bounds_use_stored_shapes_and_allow_no_trailing_padding() {
@@ -324,11 +374,9 @@ mod tests {
 
     #[test]
     fn metal_matches_gemm_with_padded_transposed_inputs_and_reused_output() {
-        let metal = Metal::detect();
-        if std::env::var_os("BLAS_REQUIRE_METAL").is_some() {
-            assert!(metal.is_some(), "an MPS-capable Metal device is required");
-        }
-        let Some(mut metal) = metal else { return };
+        let Some(mut metal) = test_device() else {
+            return;
+        };
 
         let a: Vec<_> = (0..57).map(|i| (i % 13) as f32 - 6.0).collect();
         let b: Vec<_> = (0..53).map(|i| (i % 11) as f32 - 5.0).collect();
@@ -348,30 +396,7 @@ mod tests {
                     let old = if beta == 0.0 { f32::NAN } else { 2.0 };
                     c.fill(old);
                     assert!(metal.try_gemm(params, &a, &b, &mut c));
-                    for i in 0..params.m {
-                        for j in 0..params.n {
-                            let sum: f32 = (0..params.k)
-                                .map(|k| {
-                                    let x = a[if transpose_a {
-                                        k * params.lda + i
-                                    } else {
-                                        i * params.lda + k
-                                    }];
-                                    let y = b[if transpose_b {
-                                        j * params.ldb + k
-                                    } else {
-                                        k * params.ldb + j
-                                    }];
-                                    x * y
-                                })
-                                .sum();
-                            let expected = 0.5 * sum + if beta == 0.0 { 0.0 } else { beta * old };
-                            assert_eq!(c[i * params.ldc + j], expected);
-                        }
-                    }
-                    for &pad in &[c[5], c[11]] {
-                        assert!(pad == old || (pad.is_nan() && old.is_nan()));
-                    }
+                    assert_product(params, &a, &b, &c, old);
                 }
             }
         }
@@ -379,11 +404,9 @@ mod tests {
 
     #[test]
     fn prepared_rhs_is_an_owned_snapshot_and_does_not_reuse_mutable_staging() {
-        let metal = Metal::detect();
-        if std::env::var_os("BLAS_REQUIRE_METAL").is_some() {
-            assert!(metal.is_some(), "an MPS-capable Metal device is required");
-        }
-        let Some(mut metal) = metal else { return };
+        let Some(mut metal) = test_device() else {
+            return;
+        };
 
         let params = Gemm {
             transpose_a: true,
@@ -430,17 +453,7 @@ mod tests {
                 ..prepared_params
             };
             assert!(metal.try_gemm_prepared(options, &a, &snapshot, &mut c));
-            for i in 0..params.m {
-                for j in 0..params.n {
-                    let dot: f32 = (0..params.k)
-                        .map(|p| a[p * params.lda + i] * original_b[j * params.ldb + p])
-                        .sum();
-                    assert_eq!(c[i * params.ldc + j], 0.5 * dot + beta * 2.0);
-                }
-            }
-            for pad in [c[5], c[11]] {
-                assert!(pad == old || (pad.is_nan() && old.is_nan()));
-            }
+            assert_product(Gemm { beta, ..params }, &a, &original_b, &c, old);
         }
 
         let before = c;

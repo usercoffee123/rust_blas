@@ -55,9 +55,10 @@ void *blas_rust_metal_create(void) {
     }
 }
 
-void blas_rust_metal_destroy(void *context) {
+// Both the workspace and a prepared RHS transfer one retained Objective-C object.
+void blas_rust_metal_destroy(void *object) {
     @autoreleasepool {
-        (void)(__bridge_transfer BLASRustMetalContext *)context;
+        (void)(__bridge_transfer id)object;
     }
 }
 
@@ -126,12 +127,6 @@ void *blas_rust_metal_prepare_rhs(void *context, size_t rows, size_t cols,
             (void)exception;
             return NULL;
         }
-    }
-}
-
-void blas_rust_metal_destroy_rhs(void *prepared) {
-    @autoreleasepool {
-        (void)(__bridge_transfer MPSMatrix *)prepared;
     }
 }
 

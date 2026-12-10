@@ -17,7 +17,7 @@ use blas_rust::{
     MetalWorkspace, Transpose,
 };
 use blas_rust_metal::{Gemm, Metal, PreparedRhs};
-use std::{hint::black_box, mem::size_of, time::Instant};
+use std::{fmt::Debug, hint::black_box, mem::size_of, str::FromStr, time::Instant};
 
 const MIB: usize = 1024 * 1024;
 
@@ -325,6 +325,17 @@ enum Backend {
 }
 
 impl Backend {
+    const ALL: &'static [Self] = &[
+        Self::Portable,
+        #[cfg(feature = "sme")]
+        Self::Sme,
+        #[cfg(feature = "openblas-bench")]
+        Self::OpenBlas,
+        Self::MetalRaw,
+        Self::MetalPolicy,
+        Self::MetalPrepared,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Portable => "portable",
@@ -336,6 +347,26 @@ impl Backend {
             Self::MetalPrepared => "metal-prepared",
             Self::MetalPolicy => "metal-policy",
         }
+    }
+
+    fn order(requested: &[String], include_prepared: bool) -> Vec<Self> {
+        for label in requested {
+            assert!(
+                Self::ALL.iter().any(|backend| backend.label() == label),
+                "backend {label} unavailable in this build"
+            );
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|backend| {
+                if requested.is_empty() {
+                    include_prepared || !matches!(backend, Self::MetalPrepared)
+                } else {
+                    requested.iter().any(|label| label == backend.label())
+                }
+            })
+            .collect()
     }
 }
 
@@ -373,6 +404,43 @@ struct Workspaces {
 }
 
 impl Workspaces {
+    fn new(order: &[Backend], require_metal: bool) -> Self {
+        let raw = if order
+            .iter()
+            .any(|backend| matches!(backend, Backend::MetalRaw | Backend::MetalPrepared))
+        {
+            let setup = Instant::now();
+            let raw = Metal::detect();
+            report_metal_setup("raw", setup, raw.is_some(), require_metal);
+            raw
+        } else {
+            None
+        };
+        let policy = MetalWorkspace::new();
+        if order
+            .iter()
+            .any(|backend| matches!(backend, Backend::MetalPolicy))
+        {
+            let setup = Instant::now();
+            report_metal_setup("policy", setup, policy.is_available(), require_metal);
+        }
+        Self {
+            portable: GemmWorkspace::portable(),
+            #[cfg(feature = "sme")]
+            sme: GemmWorkspace::prefer_sme(),
+            raw,
+            policy,
+        }
+    }
+
+    #[cfg(feature = "threading")]
+    fn set_threads(&mut self, threads: usize) {
+        let limit = std::num::NonZeroUsize::new(threads).unwrap();
+        self.portable.set_num_threads(limit).unwrap();
+        #[cfg(feature = "sme")]
+        self.sme.set_num_threads(limit).unwrap();
+    }
+
     fn run(
         &mut self,
         backend: Backend,
@@ -450,6 +518,17 @@ impl Workspaces {
             },
         }
     }
+}
+
+fn report_metal_setup(path: &str, setup: Instant, available: bool, required: bool) {
+    eprintln!(
+        "{path}_metal_available={available}, setup_us={:.3}",
+        setup.elapsed().as_secs_f64() * 1e6
+    );
+    assert!(
+        !required || available,
+        "Metal is unavailable (check hardware and sandbox)"
+    );
 }
 
 fn compare(
@@ -545,11 +624,12 @@ fn compare(
     );
 }
 
+fn square_cases(sizes: &[usize]) -> Vec<Case> {
+    sizes.iter().map(|&d| Case::dense(d, d, d)).collect()
+}
+
 fn tuning_cases() -> Vec<Case> {
-    let mut cases: Vec<_> = [320, 384, 448, 512, 1280, 1408, 1536, 1664]
-        .into_iter()
-        .map(|d| Case::dense(d, d, d))
-        .collect();
+    let mut cases = square_cases(&[320, 384, 448, 512, 1280, 1408, 1536, 1664]);
 
     // Keep the output orientation visible. Identical work at 256×4096 and
     // 4096×256 need not have the same CPU or GPU cost.
@@ -643,12 +723,9 @@ fn skinny_cases() -> Vec<Case> {
 }
 
 fn crossover_cases() -> Vec<Case> {
-    let mut cases: Vec<_> = [
+    let mut cases = square_cases(&[
         96, 128, 192, 224, 256, 288, 320, 384, 512, 1024, 1280, 1408, 1536, 1664, 1792, 1920, 2048,
-    ]
-    .into_iter()
-    .map(|d| Case::dense(d, d, d))
-    .collect();
+    ]);
 
     // Identical FLOP/operand-byte counts, different narrow axes and row copy sizes.
     for (short, long) in [(16, 2048), (32, 1024), (64, 2048), (128, 4096)] {
@@ -694,75 +771,68 @@ fn crossover_cases() -> Vec<Case> {
     cases
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let (mut reverse, mut require_metal, mut full_portable, mut extended) =
-        (false, false, false, false);
-    let mut tuning = false;
-    let mut skinny = false;
-    let mut crossover = false;
-    let mut quick = false;
-    let mut sample_ms = None;
-    let mut samples = None;
-    let mut evict_mib = 0usize;
-    let mut shapes = Vec::new();
-    let mut requested = Vec::new();
-    let mut threads = 1usize;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--reverse" => reverse = true,
-            "--require-metal" => require_metal = true,
-            "--full-portable" => full_portable = true,
-            "--extended" => extended = true,
-            "--bench" => {} // Cargo may pass this to a benchmark executable.
-            "--tuning" => tuning = true,
-            "--skinny" => skinny = true,
-            "--crossover" => crossover = true,
-            "--quick" => quick = true,
-            "--shape" => shapes.push(Case::parse(&args.next().expect("missing shape"))),
-            "--backend" => requested.push(args.next().expect("missing backend label")),
-            "--samples" => {
-                let count = args
-                    .next()
-                    .expect("missing sample count")
-                    .parse::<usize>()
-                    .expect("invalid sample count");
-                assert!(count > 0, "the sample count must be positive");
-                samples = Some(count);
-            }
-            "--sample-ms" => {
-                let ms = args
-                    .next()
-                    .expect("missing sample duration")
-                    .parse::<f64>()
-                    .expect("invalid sample duration");
-                assert!(
-                    ms.is_finite() && ms >= 0.,
-                    "sample duration must be finite and nonnegative"
-                );
-                sample_ms = Some(ms);
-            }
-            "--evict-mib" => {
-                evict_mib = args
-                    .next()
-                    .expect("missing host pressure size")
-                    .parse()
-                    .expect("invalid host pressure size");
-            }
-            "--threads" => {
-                threads = args
-                    .next()
-                    .expect("missing CPU thread count")
-                    .parse()
-                    .expect("invalid thread count");
-                assert!(
-                    threads > 0 && i32::try_from(threads).is_ok(),
-                    "thread count outside 1..=i32::MAX"
-                );
-            }
-            "--help" => {
-                eprintln!(
-                    "\
+fn regular_cases() -> Vec<Case> {
+    let mut cases = square_cases(&[
+        32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    ]);
+    cases.extend([
+        Case::dense(4096, 256, 1024),
+        Case::dense(256, 4096, 1024),
+        Case::dense(64, 4096, 4096),
+        Case::dense(4096, 64, 4096),
+        Case::dense(1024, 4096, 1024),
+        Case::dense(4096, 1024, 1024),
+        Case::dense(1536, 3072, 2048),
+    ]);
+    cases
+}
+
+fn extend_cases(cases: &mut Vec<Case>) {
+    cases.extend([Case::dense(8192, 128, 128), Case::dense(128, 8192, 128)]);
+    let mixed = Case::dense(513, 769, 521).layout("mixed");
+    cases.extend(
+        [(false, false), (false, true), (true, false), (true, true)].map(|(ta, tb)| Case {
+            ta,
+            tb,
+            ..mixed
+        }),
+    );
+    // Compare dimension rotations for padded, portable-only inputs.
+    cases.extend(
+        Case {
+            pad: 7,
+            ..Case::dense(912, 384, 384).layout("accumulate")
+        }
+        .rotations(),
+    );
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Suite {
+    #[default]
+    Regular,
+    Tuning,
+    Skinny,
+    Crossover,
+}
+
+#[derive(Default)]
+struct Options {
+    suite: Suite,
+    shapes: Vec<Case>,
+    requested: Vec<String>,
+    reverse: bool,
+    require_metal: bool,
+    full_portable: bool,
+    extended: bool,
+    quick: bool,
+    samples: Option<usize>,
+    sample_ms: Option<f64>,
+    evict_mib: usize,
+    threads: usize,
+}
+
+const HELP: &str = "\
 metal_gemm [--tuning | --skinny | --crossover | --shape MxNxK[:layout] ...]
            [--backend LABEL ...] [--require-metal] [--reverse] [--threads N]
            [--full-portable] [--extended] [--quick] [--samples N] [--sample-ms N]
@@ -773,175 +843,157 @@ Backends: portable, prefer-sme (feature sme), openblas (feature openblas-bench),
           metal-raw, metal-policy, metal-prepared (also on by default in --crossover).
 --quick uses three samples of about 3 ms each unless overridden.
 --sample-ms 0 times exactly one call per sample.
---evict-mib applies host cache pressure before each individually timed call."
-                );
-                return;
+--evict-mib applies host cache pressure before each individually timed call.";
+
+fn number<T: FromStr>(args: &mut impl Iterator<Item = String>, name: &str) -> T
+where
+    T::Err: Debug,
+{
+    args.next()
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .parse()
+        .unwrap_or_else(|error| panic!("invalid {name}: {error:?}"))
+}
+
+impl Options {
+    fn parse() -> Option<Self> {
+        let mut options = Self {
+            threads: 1,
+            ..Self::default()
+        };
+        let (mut tuning, mut skinny, mut crossover) = (false, false, false);
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--reverse" => options.reverse = true,
+                "--require-metal" => options.require_metal = true,
+                "--full-portable" => options.full_portable = true,
+                "--extended" => options.extended = true,
+                "--bench" => {} // Cargo may pass this to a benchmark executable.
+                "--tuning" => tuning = true,
+                "--skinny" => skinny = true,
+                "--crossover" => crossover = true,
+                "--quick" => options.quick = true,
+                "--shape" => options
+                    .shapes
+                    .push(Case::parse(&args.next().expect("missing shape"))),
+                "--backend" => options
+                    .requested
+                    .push(args.next().expect("missing backend label")),
+                "--samples" => {
+                    let count = number(&mut args, "sample count");
+                    assert!(count > 0, "the sample count must be positive");
+                    options.samples = Some(count);
+                }
+                "--sample-ms" => {
+                    let ms: f64 = number(&mut args, "sample duration");
+                    assert!(
+                        ms.is_finite() && ms >= 0.,
+                        "sample duration must be finite and nonnegative"
+                    );
+                    options.sample_ms = Some(ms);
+                }
+                "--evict-mib" => options.evict_mib = number(&mut args, "host pressure size"),
+                "--threads" => {
+                    options.threads = number(&mut args, "CPU thread count");
+                    assert!(
+                        options.threads > 0 && i32::try_from(options.threads).is_ok(),
+                        "thread count outside 1..=i32::MAX"
+                    );
+                }
+                "--help" => {
+                    eprintln!("{HELP}");
+                    return None;
+                }
+                _ => panic!("unknown option {arg}"),
             }
-            _ => panic!("unknown option {arg}"),
         }
+
+        assert!(
+            [tuning, skinny, crossover, !options.shapes.is_empty()]
+                .into_iter()
+                .filter(|&selected| selected)
+                .count()
+                <= 1,
+            "--tuning, --skinny, --crossover and --shape are different suite selections"
+        );
+        assert!(
+            !options.extended || options.shapes.is_empty(),
+            "--extended and --shape are mutually exclusive"
+        );
+        if !cfg!(feature = "threading") {
+            assert_eq!(
+                options.threads, 1,
+                "--threads N needs the threading feature when N > 1"
+            );
+        }
+        options.suite = match (tuning, skinny, crossover) {
+            (true, _, _) => Suite::Tuning,
+            (_, true, _) => Suite::Skinny,
+            (_, _, true) => Suite::Crossover,
+            _ => Suite::Regular,
+        };
+        Some(options)
     }
 
-    assert!(
-        [tuning, skinny, crossover, !shapes.is_empty()]
-            .into_iter()
-            .filter(|&x| x)
-            .count()
-            <= 1,
-        "--tuning, --skinny, --crossover and --shape are different suite selections"
-    );
-    assert!(
-        !extended || shapes.is_empty(),
-        "--extended and --shape are mutually exclusive"
-    );
-    if !cfg!(feature = "threading") {
-        assert_eq!(
-            threads, 1,
-            "--threads N needs the threading feature when N > 1"
-        );
+    fn cases(&mut self) -> Vec<Case> {
+        if !self.shapes.is_empty() {
+            return std::mem::take(&mut self.shapes);
+        }
+        let mut cases = match self.suite {
+            Suite::Regular => regular_cases(),
+            Suite::Tuning => tuning_cases(),
+            Suite::Skinny => skinny_cases(),
+            Suite::Crossover => crossover_cases(),
+        };
+        if self.extended {
+            extend_cases(&mut cases);
+        }
+        cases
     }
+
+    fn timing(&self) -> Timing {
+        Timing {
+            samples: self.samples.or(self.quick.then_some(3)),
+            sample_seconds: self.sample_ms.unwrap_or(if self.quick { 3. } else { 12. }) / 1000.,
+            evict: vec![
+                0;
+                self.evict_mib
+                    .checked_mul(MIB)
+                    .expect("host pressure size overflow")
+            ],
+        }
+    }
+}
+
+fn main() {
+    let Some(mut options) = Options::parse() else {
+        return;
+    };
     #[cfg(feature = "openblas-bench")]
     unsafe {
-        ffi::openblas_set_num_threads(threads as i32);
+        ffi::openblas_set_num_threads(options.threads as i32);
         let config = std::ffi::CStr::from_ptr(ffi::openblas_get_config());
         eprintln!("{}", config.to_string_lossy());
     }
-    let mut order = vec![
-        Backend::Portable,
-        #[cfg(feature = "sme")]
-        Backend::Sme,
-        #[cfg(feature = "openblas-bench")]
-        Backend::OpenBlas,
-        Backend::MetalRaw,
-        Backend::MetalPolicy,
-        Backend::MetalPrepared,
-    ];
-    for label in &requested {
-        assert!(
-            order.iter().any(|backend| backend.label() == label),
-            "backend {label} unavailable in this build"
-        );
-    }
-    if !requested.is_empty() {
-        order.retain(|backend| requested.iter().any(|label| label == backend.label()));
-    } else if !crossover {
-        order.retain(|backend| !matches!(backend, Backend::MetalPrepared));
-    }
-    let mut raw = None;
-    if order
-        .iter()
-        .any(|backend| matches!(backend, Backend::MetalRaw | Backend::MetalPrepared))
-    {
-        let setup = Instant::now();
-        raw = Metal::detect();
-        eprintln!(
-            "raw_metal_available={}, setup_us={:.3}",
-            raw.is_some(),
-            setup.elapsed().as_secs_f64() * 1e6
-        );
-        assert!(
-            !require_metal || raw.is_some(),
-            "Metal is unavailable (check hardware and sandbox)"
-        );
-    }
-    let policy = MetalWorkspace::new();
-    if order
-        .iter()
-        .any(|backend| matches!(backend, Backend::MetalPolicy))
-    {
-        let setup = Instant::now();
-        let available = policy.is_available();
-        eprintln!(
-            "policy_metal_available={available}, setup_us={:.3}",
-            setup.elapsed().as_secs_f64() * 1e6
-        );
-        assert!(
-            !require_metal || available,
-            "Metal is unavailable (check hardware and sandbox)"
-        );
-    }
-    let mut workspaces = Workspaces {
-        portable: GemmWorkspace::portable(),
-        #[cfg(feature = "sme")]
-        sme: GemmWorkspace::prefer_sme(),
-        raw,
-        policy,
-    };
+    let mut order = Backend::order(&options.requested, options.suite == Suite::Crossover);
+    let mut workspaces = Workspaces::new(&order, options.require_metal);
     #[cfg(feature = "threading")]
-    {
-        let limit = std::num::NonZeroUsize::new(threads).unwrap();
-        workspaces.portable.set_num_threads(limit).unwrap();
-        #[cfg(feature = "sme")]
-        workspaces.sme.set_num_threads(limit).unwrap();
-    }
-    let focused = !shapes.is_empty() || !requested.is_empty();
-    let mut cases = if !shapes.is_empty() {
-        shapes
-    } else if tuning {
-        tuning_cases()
-    } else if skinny {
-        skinny_cases()
-    } else if crossover {
-        crossover_cases()
-    } else {
-        let mut cases: Vec<_> = [
-            32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
-        ]
-        .into_iter()
-        .map(|n| Case::dense(n, n, n))
-        .collect();
-        cases.extend([
-            Case::dense(4096, 256, 1024),
-            Case::dense(256, 4096, 1024),
-            Case::dense(64, 4096, 4096),
-            Case::dense(4096, 64, 4096),
-            Case::dense(1024, 4096, 1024),
-            Case::dense(4096, 1024, 1024),
-            Case::dense(1536, 3072, 2048),
-        ]);
-        cases
-    };
-    if extended {
-        cases.extend([Case::dense(8192, 128, 128), Case::dense(128, 8192, 128)]);
-        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
-            cases.push(Case {
-                ta,
-                tb,
-                pad: 7,
-                alpha: 0.75,
-                beta: 0.5,
-                ..Case::dense(513, 769, 521)
-            });
-        }
-        // Compare dimension rotations for padded, portable-only inputs.
-        for (m, n, k) in [(912, 384, 384), (384, 912, 384), (384, 384, 912)] {
-            cases.push(Case {
-                pad: 7,
-                alpha: 0.75,
-                beta: 0.5,
-                ..Case::dense(m, n, k)
-            });
-        }
-    }
-    if reverse {
+    workspaces.set_threads(options.threads);
+
+    let focused = !options.shapes.is_empty() || !options.requested.is_empty();
+    let mut cases = options.cases();
+    if options.reverse {
         cases.reverse();
         order.reverse();
     }
-    let mut timing = Timing {
-        samples: samples.or(quick.then_some(3)),
-        sample_seconds: sample_ms.unwrap_or(if quick { 3. } else { 12. }) / 1000.,
-        evict: vec![
-            0;
-            evict_mib
-                .checked_mul(MIB)
-                .expect("host pressure size overflow")
-        ],
-    };
+    let mut timing = options.timing();
     println!("m,n,k,transpose_a,transpose_b,pad,alpha,beta,requested,actual,cpu_threads,first_us,median_us,gflops,max_abs_error,min_us,max_us,samples,calls_per_sample,operand_bytes,host_span_bytes,metal_copy_bytes,flops_per_operand_byte,host_evict_bytes,prepare_us");
     for case in cases {
         let input = Inputs::new(case);
         let expected = input.reference();
         for &backend in &order {
-            if !full_portable
+            if !options.full_portable
                 && !focused
                 && matches!(backend, Backend::Portable)
                 && case.work() > 2048usize.pow(3)
@@ -953,8 +1005,8 @@ Backends: portable, prefer-sme (feature sme), openblas (feature openblas-bench),
                 backend,
                 &input,
                 &expected,
-                threads,
-                require_metal,
+                options.threads,
+                options.require_metal,
                 &mut timing,
             );
         }

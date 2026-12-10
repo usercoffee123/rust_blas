@@ -10,7 +10,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 
-def tables(path, kind, pid):
+def process_rows(path, kind, pid):
+    pid = str(pid)
     for node in ET.parse(path).findall("node"):
         schema = node.find(f"schema[@name='{kind}']")
         if schema is None:
@@ -24,13 +25,13 @@ def tables(path, kind, pid):
         for row in node.findall("row"):
             fields = dict(zip(columns, map(resolve, row)))
             process = fields["process"].find("pid")
-            if process is not None and resolve(process).text == str(pid):
+            if process is not None and resolve(process).text == pid:
                 yield fields, resolve
 
 
 def gpu_summary(args, writer):
     groups = defaultdict(list)
-    for row, _ in tables(args.xml, "metal-gpu-intervals", args.pid):
+    for row, _ in process_rows(args.xml, "metal-gpu-intervals", args.pid):
         key = (row["channel-name"].text, row["state"].text)
         groups[key].append((int(row["duration"].text), row["cmdbuffer-id"].text))
     if not groups:
@@ -50,11 +51,11 @@ def cpu_summary(args, writer):
         tuple(shlex.split(t.get("pmc-events", "")))
         for t in ET.parse(args.toc).findall(".//table[@schema='counters-profile']")
     }
-    if len(event_sets) != 1 or not next(iter(event_sets)):
+    events = next(iter(event_sets)) if len(event_sets) == 1 else ()
+    if not events:
         raise SystemExit("Need a trace with one nonempty CPU counter event set")
-    events = next(iter(event_sets))
     groups = {}
-    for row, resolve in tables(args.xml, "counters-profile", args.pid):
+    for row, resolve in process_rows(args.xml, "counters-profile", args.pid):
         if row["thread-state"].get("fmt") != "Running":
             continue
         stack = [resolve(f).get("name", "?") for f in row["stack"].findall("frame")]
@@ -62,7 +63,7 @@ def cpu_summary(args, writer):
             continue
         core = row["core"].get("fmt", "?").split("(", 1)[-1].rstrip(")")
         key = (core, stack[0] if stack else "?")
-        record = groups.setdefault(key, [0, 0, *([0] * len(events))])
+        record = groups.setdefault(key, [0] * (2 + len(events)))
         record[0] += 1
         data = row["counters-array"]
         if data.tag != "pmc-events":
@@ -83,19 +84,16 @@ def cpu_summary(args, writer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="kind", required=True)
-    gpu = subparsers.add_parser("gpu")
-    cpu = subparsers.add_parser("cpu")
-    for subparser in (gpu, cpu):
+    for kind, summarize in (("gpu", gpu_summary), ("cpu", cpu_summary)):
+        subparser = subparsers.add_parser(kind)
         subparser.add_argument("xml", help="XML table export")
         subparser.add_argument("--pid", type=int, required=True, help="traced process ID")
-    cpu.add_argument("--toc", required=True, help="XML table of contents from the same trace")
-    cpu.add_argument("--stack", help="only include stacks containing this function substring")
+        subparser.set_defaults(summarize=summarize)
+        if kind == "cpu":
+            subparser.add_argument("--toc", required=True, help="XML table of contents from the same trace")
+            subparser.add_argument("--stack", help="only include stacks containing this function substring")
     args = parser.parse_args()
-    writer = csv.writer(sys.stdout)
-    if args.kind == "gpu":
-        gpu_summary(args, writer)
-    else:
-        cpu_summary(args, writer)
+    args.summarize(args, csv.writer(sys.stdout))
 
 
 if __name__ == "__main__":
