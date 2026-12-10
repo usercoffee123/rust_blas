@@ -528,6 +528,32 @@ fn dense_f32_gemv_handles_padded_rows_and_tails() {
 }
 
 #[test]
+fn transposed_f32_tiles_handle_padded_rows_and_both_tails() {
+    let (m, n, stride) = (9, 67, 72);
+    let mut data = vec![f32::NAN; m * stride];
+    for i in 0..m {
+        for j in 0..n {
+            data[i * stride + j] = ((i * 7 + j * 11) % 19) as f32 / 16. - 0.5;
+        }
+    }
+    let a = MatrixRef::with_stride(&data, m, n, stride).unwrap();
+    let x: Vec<_> = (0..m).map(|i| (i as f32 - 4.) / 8.).collect();
+    for op in [T, H] {
+        for (beta, initial) in [(0., f32::NAN), (-0.5, 4.)] {
+            let mut y = vec![initial; n];
+            gemv(op, 0.75, a, &x, beta, &mut y).unwrap();
+            for (j, got) in y.into_iter().enumerate() {
+                let mut expected = if beta == 0. { 0. } else { beta * initial };
+                for (i, &xi) in x.iter().enumerate() {
+                    expected += 0.75 * xi * data[i * stride + j];
+                }
+                assert_eq!(got, expected, "column {j}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dense_symv_tiles_and_tails_do_not_read_unstored_data() {
     for n in [16, 17, 23, 32, 35] {
         let stride = n + 3;

@@ -274,49 +274,56 @@ pub(crate) fn dot_f64(x: &[f64], y: &[f64]) -> f64 {
     result
 }
 
-#[inline]
-pub(crate) fn asum_f32(x: &[f32]) -> f32 {
-    let chunks = x.chunks_exact(16);
-    let tail = chunks.remainder();
-    let mut sum0 = f32x4::splat(0.0);
-    let mut sum1 = f32x4::splat(0.0);
-    let mut sum2 = f32x4::splat(0.0);
-    let mut sum3 = f32x4::splat(0.0);
-    for chunk in chunks {
-        sum0 += load_f32(&chunk[0..4]).abs();
-        sum1 += load_f32(&chunk[4..8]).abs();
-        sum2 += load_f32(&chunk[8..12]).abs();
-        sum3 += load_f32(&chunk[12..16]).abs();
-    }
-    let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
-    let mut result = ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
-    for value in tail {
-        result += value.abs();
-    }
-    result
+macro_rules! real_asum {
+    ($name:ident, $real:ty, $vec:ident, $width:literal, $load:ident) => {
+        #[inline]
+        pub(crate) fn $name(x: &[$real]) -> $real {
+            // For short FP32 inputs the extra accumulators and horizontal
+            // reduction cost more than the wider loop saves.
+            if $width == 4 && x.len() <= 32 {
+                let chunks = x.chunks_exact(4 * $width);
+                let tail = chunks.remainder();
+                let mut sums = [$vec::ZERO; 4];
+                for chunk in chunks {
+                    for (sum, values) in sums.iter_mut().zip(chunk.chunks_exact($width)) {
+                        *sum += $load(values).abs();
+                    }
+                }
+                let mut result = (sums[0] + sums[1] + sums[2] + sums[3]).reduce_add();
+                for value in tail {
+                    result += value.abs();
+                }
+                return result;
+            }
+            let chunks = x.chunks_exact(8 * $width);
+            let mut tail = chunks.remainder();
+            // Eight independent additions hide reduction latency on
+            // cache-resident vectors. Keep the final reduction balanced.
+            let mut sums = [$vec::ZERO; 8];
+            for chunk in chunks {
+                for (sum, values) in sums.iter_mut().zip(chunk.chunks_exact($width)) {
+                    *sum += $load(values).abs();
+                }
+            }
+            if tail.len() >= 4 * $width {
+                let (group, remaining) = tail.split_at(4 * $width);
+                for (sum, values) in sums.iter_mut().zip(group.chunks_exact($width)) {
+                    *sum += $load(values).abs();
+                }
+                tail = remaining;
+            }
+            let lo = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+            let hi = (sums[4] + sums[5]) + (sums[6] + sums[7]);
+            let mut result = (lo + hi).reduce_add();
+            for value in tail {
+                result += value.abs();
+            }
+            result
+        }
+    };
 }
-
-#[inline]
-pub(crate) fn asum_f64(x: &[f64]) -> f64 {
-    let chunks = x.chunks_exact(8);
-    let tail = chunks.remainder();
-    let mut sum0 = f64x2::splat(0.0);
-    let mut sum1 = f64x2::splat(0.0);
-    let mut sum2 = f64x2::splat(0.0);
-    let mut sum3 = f64x2::splat(0.0);
-    for chunk in chunks {
-        sum0 += load_f64(&chunk[0..2]).abs();
-        sum1 += load_f64(&chunk[2..4]).abs();
-        sum2 += load_f64(&chunk[4..6]).abs();
-        sum3 += load_f64(&chunk[6..8]).abs();
-    }
-    let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
-    let mut result = lanes[0] + lanes[1];
-    for value in tail {
-        result += value.abs();
-    }
-    result
-}
+real_asum!(asum_f32, f32, f32x4, 4, load_f32);
+real_asum!(asum_f64, f64, f64x2, 2, load_f64);
 
 // NEON fast_max propagates NaNs, so we can detect them after the tree and
 // rescan only the affected block. Other backends may drop NaNs arbitrarily,

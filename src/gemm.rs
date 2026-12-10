@@ -308,12 +308,15 @@ macro_rules! packed_complex_gemm {
             } else {
                 a.rows()
             };
-            if m < 64 || k < 32 || n < 32 {
+            let fused = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+            let min_rows = if fused { 32 } else { 64 };
+            if m < min_rows || k < 32 || n < 32 {
                 return false;
             }
-            // The small untransposed kernel already amortizes its RHS
-            // panels. A whole-operand copy needs more work to pay for itself.
-            if (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
+            // On AArch64 the fused complex microkernel amortizes panel packing
+            // and even a transpose copy on smaller matrices. Elsewhere the
+            // copy needs more work to pay for itself.
+            if !fused && (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
                 return false;
             }
             let a_storage;

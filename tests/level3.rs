@@ -910,8 +910,12 @@ fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
 
 #[test]
 fn packed_complex_transpose_and_adjoint_handle_padded_rectangles() {
+    check_complex_transpose_and_adjoint_padded(65, 67, 69);
+    check_complex_transpose_and_adjoint_padded(33, 35, 37);
+}
+
+fn check_complex_transpose_and_adjoint_padded(m: usize, k: usize, n: usize) {
     let z = Complex64::new;
-    let (m, k, n) = (65, 67, 69);
     let poison = z(f64::NAN, f64::NAN);
     let a_value = |i, p| z(((i + 7 * p) % 11) as f64 - 5.0, ((i + p) % 3) as f64);
     let b_value = |p, j| z(((p + 3 * j) % 17) as f64 - 8.0, ((p + j) % 5) as f64);

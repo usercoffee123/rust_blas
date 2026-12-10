@@ -529,6 +529,26 @@ mod private {
         fn four_row_dot(rows: [&[Self]; 4], x: &[Self]) -> Option<[Self; 4]> {
             Some(simd::four_row_dot_f32(rows, x))
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        fn gemv_transposed(
+            alpha: Self,
+            a: MatrixRef<'_, Self>,
+            x: &[Self],
+            y: &mut [Self],
+        ) -> bool {
+            // A hot working set benefits from keeping four scaled rows'
+            // updates in registers. Preserve the single-row stream for
+            // matrices larger than 16 MiB, where it has better locality.
+            const MAX_TILED_ELEMENTS: usize = 4 * 1024 * 1024;
+            if a.rows() < 4
+                || a.cols() < 32
+                || a.rows().saturating_mul(a.cols()) > MAX_TILED_ELEMENTS
+            {
+                return false;
+            }
+            crate::gemv::transposed_f32(alpha, a, x, y);
+            true
+        }
         fn packed_gemm(
             alpha: Self,
             a: MatrixRef<'_, Self>,

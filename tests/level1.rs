@@ -382,6 +382,27 @@ fn complex_single_dot_cancels_large_products_before_they_overflow_the_sum() {
 }
 
 #[test]
+fn real_abs_sum_handles_unaligned_vectors_tails_and_nonfinite_values() {
+    for n in [0, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 16_387] {
+        let mut y: Vec<_> = (0..n + 1).map(|i| (i % 15) as f64 - 7.0).collect();
+        let mut x: Vec<_> = y.iter().map(|&v| v as f32).collect();
+        let expected = y[1..].iter().map(|v| v.abs()).sum::<f64>();
+        assert_eq!(x[1..].abs_sum(), expected as f32);
+        assert_eq!(y[1..].abs_sum(), expected);
+        if n != 0 {
+            x[n] = f32::NEG_INFINITY;
+            y[n] = f64::NEG_INFINITY;
+            assert_eq!(x[1..].abs_sum(), f32::INFINITY);
+            assert_eq!(y[1..].abs_sum(), f64::INFINITY);
+            x[n / 2 + 1] = f32::NAN;
+            y[n / 2 + 1] = f64::NAN;
+            assert!(x[1..].abs_sum().is_nan());
+            assert!(y[1..].abs_sum().is_nan());
+        }
+    }
+}
+
+#[test]
 fn complex_givens_handles_normal_and_extreme_scales() {
     macro_rules! check {
         ($complex:ident, $real:ty) => {{
