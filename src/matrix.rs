@@ -225,6 +225,12 @@ macro_rules! view {
                 self.layout.cols
             }
 
+            /// Stored dimensions as `(rows, columns)`, without padding.
+            #[inline]
+            pub fn shape(&self) -> (usize, usize) {
+                (self.rows(), self.cols())
+            }
+
             /// Distance in elements between the starts of successive rows.
             #[inline]
             pub fn row_stride(&self) -> usize {
@@ -252,6 +258,14 @@ view!(MatrixRef, &'a [T]);
 view!(MatrixMut, &'a mut [T]);
 
 impl<'a, T> MatrixRef<'a, T> {
+    #[inline]
+    pub(crate) fn op_shape(&self, op: Transpose) -> (usize, usize) {
+        match op {
+            Transpose::None => self.shape(),
+            Transpose::Transpose | Transpose::ConjugateTranspose => (self.cols(), self.rows()),
+        }
+    }
+
     pub(crate) fn submatrix(
         &self,
         rows: std::ops::Range<usize>,
@@ -428,14 +442,17 @@ impl<T> IndexMut<(usize, usize)> for MatrixMut<'_, T> {
 
 mod private {
     use crate::{
-        gemm, simd, Complex32, Complex64, GemmBackend, GemmOptions, GemmWorkspace, MatrixMut,
-        MatrixRef, MatrixScalar, OperationError, Side, Transpose, Triangle,
+        gemm, level3::gemm_checked, ops::GemmSize, simd, Complex32, Complex64, GemmBackend,
+        GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, MatrixScalar, OperationError, Side,
+        Transpose, Triangle,
     };
 
     pub trait Scalar: Sized {
+        // Keep the old entry point callable through a MatrixScalar bound.
+        #[doc(hidden)]
         #[inline]
         fn workspace_gemm(
-            _workspace: &mut GemmWorkspace,
+            workspace: &mut GemmWorkspace,
             a: MatrixRef<'_, Self>,
             b: MatrixRef<'_, Self>,
             out: MatrixMut<'_, Self>,
@@ -444,8 +461,24 @@ mod private {
         where
             Self: MatrixScalar,
         {
-            a.mul_mat_into_with(b, out, options)?;
-            Ok(GemmBackend::Portable)
+            workspace.mul_mat_into_with(a, b, out, options)
+        }
+
+        #[doc(hidden)]
+        #[inline]
+        fn workspace_gemm_checked(
+            _workspace: &mut GemmWorkspace,
+            size: GemmSize,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> GemmBackend
+        where
+            Self: MatrixScalar,
+        {
+            gemm_checked(size, a, b, out, options);
+            GemmBackend::Portable
         }
 
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
@@ -496,18 +529,19 @@ mod private {
 
     impl Scalar for f32 {
         #[inline]
-        fn workspace_gemm(
+        fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,
+            size: GemmSize,
             a: MatrixRef<'_, Self>,
             b: MatrixRef<'_, Self>,
             out: MatrixMut<'_, Self>,
             options: GemmOptions<Self>,
-        ) -> Result<GemmBackend, OperationError> {
+        ) -> GemmBackend {
             if options == GemmOptions::default() {
-                workspace.multiply_into(a, b, out)
+                workspace.overwrite_f32_checked(size, a, b, out)
             } else {
-                a.mul_mat_into_with(b, out, options)?;
-                Ok(GemmBackend::Portable)
+                gemm_checked(size, a, b, out, options);
+                GemmBackend::Portable
             }
         }
 
@@ -564,14 +598,15 @@ mod private {
 
     impl Scalar for f64 {
         #[inline]
-        fn workspace_gemm(
+        fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,
+            size: GemmSize,
             a: MatrixRef<'_, Self>,
             b: MatrixRef<'_, Self>,
             out: MatrixMut<'_, Self>,
             options: GemmOptions<Self>,
-        ) -> Result<GemmBackend, OperationError> {
-            workspace.multiply_f64_into_with(a, b, out, options)
+        ) -> GemmBackend {
+            workspace.multiply_f64_checked(size, a, b, out, options)
         }
 
         const FUSED_SYMV: bool = true;

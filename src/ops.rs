@@ -1,6 +1,8 @@
 //! Named options and shape diagnostics for the matrix convenience methods.
 
-use crate::{level2, level3, MatrixError, MatrixOutput, MatrixRef, MatrixScalar, Transpose};
+use crate::{
+    level2, level3, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Transpose,
+};
 use std::fmt;
 
 /// Why a checked matrix operation could not run.
@@ -121,22 +123,54 @@ impl<T: MatrixScalar> Default for GemvOptions<T> {
     }
 }
 
-pub(crate) fn check_gemm(
-    a: (usize, usize),
-    b: (usize, usize),
-    actual: (usize, usize),
-) -> Result<(), OperationError> {
-    if a.1 != b.0 {
+#[derive(Clone, Copy)]
+pub struct GemmSize {
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+}
+
+impl GemmSize {
+    #[inline]
+    pub(crate) fn from_inputs<T>(
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        op_a: Transpose,
+        op_b: Transpose,
+    ) -> (Self, usize) {
+        let (m, k) = a.op_shape(op_a);
+        let (b_rows, n) = b.op_shape(op_b);
+        (Self { m, n, k }, b_rows)
+    }
+
+    #[cfg(any(feature = "threading", feature = "sme2-gemm"))]
+    pub(crate) fn with_rows(self, m: usize) -> Self {
+        Self { m, ..self }
+    }
+}
+
+/// Resolves inferred output storage and validates its shape before dispatch.
+#[inline]
+pub(crate) fn prepare_gemm<'out, T>(
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    out: MatrixOutput<'out, T>,
+    options: &GemmOptions<T>,
+) -> Result<(GemmSize, MatrixMut<'out, T>), OperationError> {
+    let (size, b_rows) = GemmSize::from_inputs(a, b, options.op_a, options.op_b);
+    let expected = (size.m, size.n);
+    let out = out.into_view(size.m, size.n)?;
+    if size.k != b_rows {
         return Err(OperationError::InnerDimension {
-            a_cols: a.1,
-            b_rows: b.0,
+            a_cols: size.k,
+            b_rows,
         });
     }
-    let expected = (a.0, b.1);
+    let actual = out.shape();
     if expected != actual {
         return Err(OperationError::OutputShape { expected, actual });
     }
-    Ok(())
+    Ok((size, out))
 }
 
 fn check_gemv(rows: usize, cols: usize, x: usize, y: usize) -> Result<(), OperationError> {
@@ -167,19 +201,8 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
     where
         T: 'out,
     {
-        let a = level3::shape(&self, options.op_a);
-        let b = level3::shape(&rhs, options.op_b);
-        let out = out.into().into_view(a.0, b.1)?;
-        check_gemm(a, b, (out.rows(), out.cols()))?;
-        level3::gemm(
-            options.alpha,
-            self,
-            options.op_a,
-            rhs,
-            options.op_b,
-            options.beta,
-            out,
-        )?;
+        let (size, out) = prepare_gemm(self, rhs, out.into(), &options)?;
+        level3::gemm_checked(size, self, rhs, out, options);
         Ok(())
     }
 
@@ -194,9 +217,9 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
         y: &mut [T],
         options: GemvOptions<T>,
     ) -> Result<(), OperationError> {
-        let (rows, cols) = level3::shape(&self, options.op);
+        let (rows, cols) = self.op_shape(options.op);
         check_gemv(rows, cols, x.len(), y.len())?;
-        level2::gemv(options.op, options.alpha, self, x, options.beta, y)?;
+        level2::gemv_checked(options.op, options.alpha, self, x, options.beta, y);
         Ok(())
     }
 }
@@ -225,7 +248,7 @@ impl MatrixRef<'_, f64> {
         options: GemvOptions<f64>,
         sme: Option<&crate::sme::Sme>,
     ) -> Result<GemvBackend, OperationError> {
-        let (rows, cols) = level3::shape(&self, options.op);
+        let (rows, cols) = self.op_shape(options.op);
         check_gemv(rows, cols, x.len(), y.len())?;
         if let Some(sme) = sme.filter(|_| options.op != Transpose::None) {
             let ran = sme
@@ -244,7 +267,7 @@ impl MatrixRef<'_, f64> {
                 return Ok(GemvBackend::Sme2);
             }
         }
-        level2::gemv(options.op, options.alpha, self, x, options.beta, y)?;
+        level2::gemv_checked(options.op, options.alpha, self, x, options.beta, y);
         Ok(GemvBackend::Portable)
     }
 }

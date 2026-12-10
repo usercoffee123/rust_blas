@@ -5,9 +5,10 @@
 //! written. Matrix views may use padded rows.
 
 use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm, try_packed_symm};
+use crate::ops::GemmSize;
 use crate::{
-    Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
-    Triangle,
+    Diagonal, GemmOptions, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side,
+    Transpose, Triangle,
 };
 
 impl<T: MatrixScalar> MatrixRef<'_, T> {
@@ -53,14 +54,6 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
             T::zero(),
             out,
         )
-    }
-}
-
-#[inline]
-pub(crate) fn shape<T>(a: &MatrixRef<'_, T>, op: Transpose) -> (usize, usize) {
-    match op {
-        Transpose::None => (a.rows(), a.cols()),
-        Transpose::Transpose | Transpose::ConjugateTranspose => (a.cols(), a.rows()),
     }
 }
 
@@ -111,23 +104,50 @@ pub fn gemm<T: MatrixScalar>(
     b: MatrixRef<'_, T>,
     op_b: Transpose,
     beta: T,
-    mut c: MatrixMut<'_, T>,
+    c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    let (m, k) = shape(&a, op_a);
-    let (bk, n) = shape(&b, op_b);
-    if k != bk || (m, n) != (c.rows(), c.cols()) {
+    let (size, b_rows) = GemmSize::from_inputs(a, b, op_a, op_b);
+    if size.k != b_rows || (size.m, size.n) != c.shape() {
         return Err(MatrixError::ShapeMismatch);
     }
+    gemm_checked(
+        size,
+        a,
+        b,
+        c,
+        GemmOptions {
+            alpha,
+            beta,
+            op_a,
+            op_b,
+        },
+    );
+    Ok(())
+}
+
+/// Computes a product whose input and output shapes have already been checked.
+pub(crate) fn gemm_checked<T: MatrixScalar>(
+    GemmSize { m, n, k }: GemmSize,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    mut c: MatrixMut<'_, T>,
+    GemmOptions {
+        alpha,
+        beta,
+        op_a,
+        op_b,
+    }: GemmOptions<T>,
+) {
     if m == 0 || n == 0 {
-        return Ok(());
+        return;
     }
     if alpha == T::zero() || k == 0 {
         scale(&mut c, beta);
-        return Ok(());
+        return;
     }
 
     if try_packed_gemm(alpha, a, op_a, b, op_b, beta, &mut c) {
-        return Ok(());
+        return;
     }
 
     if matches!(op_b, Transpose::None) {
@@ -228,7 +248,6 @@ pub fn gemm<T: MatrixScalar>(
             }
         }
     }
-    Ok(())
 }
 
 #[inline]
@@ -440,8 +459,8 @@ fn rank_update<T: MatrixScalar>(
     mut c: MatrixMut<'_, T>,
     hermitian: bool,
 ) -> Result<(), MatrixError> {
-    let (n, k) = shape(&a, op);
-    if (n, n) != (c.rows(), c.cols()) || b.as_ref().is_some_and(|b| shape(b, op) != (n, k)) {
+    let (n, k) = a.op_shape(op);
+    if (n, n) != c.shape() || b.is_some_and(|b| b.op_shape(op) != (n, k)) {
         return Err(MatrixError::ShapeMismatch);
     }
     if (alpha == T::zero() || k == 0) && beta == T::one() {
@@ -851,51 +870,9 @@ pub fn trmm<T: MatrixScalar>(
     side: Side,
     triangle: Triangle,
     diagonal: Diagonal,
-    mut b: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    let dim = square_size(&a, &b, side)?;
-    if b.rows() == 0 || b.cols() == 0 {
-        return Ok(());
-    }
-    if alpha == T::zero() {
-        scale(&mut b, T::zero());
-        return Ok(());
-    }
-    let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
-    match side {
-        Side::Left
-            if crate::matrix::use_tiled_triangular_left::<T>()
-                && op == Transpose::None
-                && dim >= 128
-                && b.cols() >= 64 =>
-        {
-            return triangular_left_blocked::<T, false>(alpha, &a, upper, diagonal, &mut b);
-        }
-        Side::Left => triangular_left::<T, false>(alpha, &a, op, upper, diagonal, &mut b),
-        Side::Right
-            if crate::matrix::use_tiled_triangular_left::<T>()
-                && op == Transpose::None
-                && (32..=256).contains(&dim)
-                && b.rows() >= 16 =>
-        {
-            triangular_right_via_transpose::<T, false>(alpha, &a, upper, diagonal, &mut b);
-        }
-        Side::Right => {
-            for index in 0..dim {
-                let j = reverse_if(index, dim, upper);
-                let peers = if upper { 0..j } else { j + 1..dim };
-                let diag = op_diagonal(&a, op, diagonal, j);
-                for i in 0..b.rows() {
-                    let mut v = b[(i, j)] * diag;
-                    for p in peers.clone() {
-                        v = v + b[(i, p)] * read(&a, op, p, j);
-                    }
-                    b[(i, j)] = alpha * v;
-                }
-            }
-        }
-    }
-    Ok(())
+    triangular::<T, false>(alpha, a, op, side, triangle, diagonal, b)
 }
 
 /// Solves `op(A) * X = alpha * B` (left side) or
@@ -904,6 +881,18 @@ pub fn trmm<T: MatrixScalar>(
 /// A zero non-unit diagonal is rejected before writing any elements. If
 /// `alpha` is zero, the output is set to zero without reading `A` or `B`.
 pub fn trsm<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    op: Transpose,
+    side: Side,
+    triangle: Triangle,
+    diagonal: Diagonal,
+    b: MatrixMut<'_, T>,
+) -> Result<(), MatrixError> {
+    triangular::<T, true>(alpha, a, op, side, triangle, diagonal, b)
+}
+
+fn triangular<T: MatrixScalar, const SOLVE: bool>(
     alpha: T,
     a: MatrixRef<'_, T>,
     op: Transpose,
@@ -921,43 +910,43 @@ pub fn trsm<T: MatrixScalar>(
         return Ok(());
     }
     let unit = matches!(diagonal, Diagonal::Unit);
-    if !unit {
+    if SOLVE && !unit {
         for i in 0..dim {
             if op_diagonal(&a, op, diagonal, i) == T::zero() {
                 return Err(MatrixError::Singular { index: i });
             }
         }
     }
-    let upper = matches!(logical_triangle(triangle, op), Triangle::Upper);
+    let upper = logical_triangle(triangle, op) == Triangle::Upper;
+    let tiled = crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None;
     match side {
-        Side::Left
-            if crate::matrix::use_tiled_triangular_left::<T>()
-                && op == Transpose::None
-                && dim >= 128
-                && b.cols() >= 64 =>
-        {
-            return triangular_left_blocked::<T, true>(alpha, &a, upper, diagonal, &mut b);
+        Side::Left if tiled && dim >= 128 && b.cols() >= 64 => {
+            return triangular_left_blocked::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b);
         }
-        Side::Left => triangular_left::<T, true>(alpha, &a, op, upper, diagonal, &mut b),
-        Side::Right
-            if crate::matrix::use_tiled_triangular_left::<T>()
-                && op == Transpose::None
-                && (32..=256).contains(&dim)
-                && b.rows() >= 16 =>
-        {
-            triangular_right_via_transpose::<T, true>(alpha, &a, upper, diagonal, &mut b);
+        Side::Left => triangular_left::<T, SOLVE>(alpha, &a, op, upper, diagonal, &mut b),
+        Side::Right if tiled && (32..=256).contains(&dim) && b.rows() >= 16 => {
+            triangular_right_via_transpose::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b);
         }
         Side::Right => {
             for index in 0..dim {
-                let j = reverse_if(index, dim, !upper);
+                // Multiply reads original peers. Solve reads already solved peers.
+                let j = reverse_if(index, dim, upper != SOLVE);
                 let peers = if upper { 0..j } else { j + 1..dim };
                 let diag = op_diagonal(&a, op, diagonal, j);
                 for i in 0..b.rows() {
-                    let mut v = alpha * b[(i, j)];
+                    let rhs = b[(i, j)];
+                    let mut v = if SOLVE { alpha * rhs } else { rhs * diag };
                     for p in peers.clone() {
-                        v = v - b[(i, p)] * read(&a, op, p, j);
+                        let peer = b[(i, p)] * read(&a, op, p, j);
+                        v = if SOLVE { v - peer } else { v + peer };
                     }
-                    b[(i, j)] = if unit { v } else { v / diag };
+                    b[(i, j)] = if !SOLVE {
+                        alpha * v
+                    } else if unit {
+                        v
+                    } else {
+                        v / diag
+                    };
                 }
             }
         }

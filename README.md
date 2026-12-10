@@ -32,13 +32,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Get a new vector or matrix | `a.mul_vec(&x)?` or `a.mul_mat(b)?` |
 | Write to a buffer you already have | `a.mul_vec_into(&x, &mut y)?` or `a.mul_mat_into(b, &mut c)?` |
 | Transpose or scale | `mul_vec_into_with` and `GemvOptions`, or `mul_mat_into_with` and `GemmOptions` |
-| Handle padded rows | `MatrixRef::with_stride` for input and `MatrixMut::with_stride` for output |
+| Use padded rows | `MatrixRef::with_stride` for input and `MatrixMut::with_stride` for output |
 | Use a strided vector | `Strided::every(&x, step)?`, or `Strided::new` for a signed stride and explicit length |
 | Solve triangular systems or use structured matrices | The routines in [`level2`](src/level2.rs) and [`level3`](src/level3.rs) |
 
-Matrix views take the **stored row-major shape**, even when a transpose is
-requested. A dense GEMM output buffer gets its shape from the effective input
-shapes. Excess output elements and row padding are left alone.
+Both matrix views take and report the **stored row-major shape**. Use
+`shape()` to get `(rows, columns)`. A transpose option changes how an
+operation reads the view, not the shape you pass to its constructor.
+
+For GEMM, pass a mutable slice, array, or `Vec` to infer the output shape
+from the effective inputs. Pass a `MatrixMut` if you want to supply the
+shape explicitly or preserve padding between rows. Either way, extra
+elements and padding are left alone.
 
 ```rust
 use blas_rust::prelude::*;
@@ -72,9 +77,11 @@ and leaves the output unchanged.
 
 ## Reuse a workspace for GEMM
 
-Use the same calls for FP32, FP64, and complex values. A workspace selects
-an eligible native backend when enabled and keeps its scratch for later calls.
-It returns the backend used, which you can ignore with `?`.
+Use `GemmWorkspace::new()` with the same `mul_mat_into` and
+`mul_mat_into_with` methods for FP32, FP64, and complex values.
+The workspace selects an eligible native backend when enabled and keeps its
+scratch for later calls. It returns the backend used, which you can ignore
+with `?`. You do not need the precision-specific workspace methods.
 
 ```rust
 use blas_rust::prelude::*;
@@ -97,8 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Enable `threading` and call `gemm.set_num_threads` with a
   `NonZeroUsize` to set the worker limit for supported real GEMM paths.
   The default is one worker.
-- For an explicit portable workspace, use `GemmWorkspace::portable()`.
-  The methods on `MatrixRef` use portable Rust.
+- Use `GemmWorkspace::portable()` to skip native detection and stay on
+  portable Rust. `GemmWorkspace::default()` also does this. The ordinary
+  multiplication methods on `MatrixRef` do not use a native backend.
 - Advanced SME APIs include reusable packed operands and optional transposed
   FP64 GEMV (`sme2-gemv`). They require supported Apple Silicon and Clang
   with Arm SME support. See [the SME experiments](experiments/sme/README.md).

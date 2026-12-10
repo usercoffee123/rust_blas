@@ -88,7 +88,8 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
             y.fill(T::zero());
             return Ok(());
         }
-        gemv(Transpose::None, T::one(), self, x, T::zero(), y)
+        gemv_checked(Transpose::None, T::one(), self, x, T::zero(), y);
+        Ok(())
     }
 }
 
@@ -104,24 +105,34 @@ pub fn gemv<T: MatrixScalar>(
     beta: T,
     y: &mut [T],
 ) -> Result<()> {
-    let (m, n) = (a.rows(), a.cols());
-    if transposed(trans) {
-        lengths(x.len(), y.len(), m, n)?;
-    } else {
-        lengths(x.len(), y.len(), n, m)?;
-    }
+    let (rows, cols) = a.op_shape(trans);
+    lengths(x.len(), y.len(), cols, rows)?;
+    gemv_checked(trans, alpha, a, x, beta, y);
+    Ok(())
+}
+
+/// Computes a product whose vector lengths have already been checked.
+pub(crate) fn gemv_checked<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: &[T],
+    beta: T,
+    y: &mut [T],
+) {
+    let (m, n) = a.shape();
     if m == 0 || n == 0 {
-        return Ok(());
+        return;
     }
     if alpha == T::zero() {
         scale_y(y, beta);
-        return Ok(());
+        return;
     }
 
     if transposed(trans) {
         scale_y(y, beta);
         if crate::matrix::try_gemv_transposed(alpha, a, x, y) {
-            return Ok(());
+            return;
         }
         for (i, &xi) in x.iter().enumerate() {
             let ax = alpha * xi;
@@ -148,7 +159,6 @@ pub fn gemv<T: MatrixScalar>(
             update_y(yi, alpha * sum, beta);
         }
     }
-    Ok(())
 }
 
 /// Strided version of [`gemv`] for checked positive or negative vector strides.
@@ -162,13 +172,9 @@ pub fn gemv_strided<T: MatrixScalar>(
     beta: T,
     mut y: StridedMut<'_, T>,
 ) -> Result<()> {
-    let (m, n) = (a.rows(), a.cols());
-    if transposed(trans) {
-        lengths(x.len(), y.len(), m, n)?;
-    } else {
-        lengths(x.len(), y.len(), n, m)?;
-    }
-    if m == 0 || n == 0 {
+    let (rows, cols) = a.op_shape(trans);
+    lengths(x.len(), y.len(), cols, rows)?;
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
     if alpha == T::zero() || transposed(trans) {

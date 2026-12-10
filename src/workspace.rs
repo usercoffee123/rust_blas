@@ -4,7 +4,9 @@
 //! workspace validates operands, schedules row plans, and owns the fallback.
 
 use crate::{
-    ops::check_gemm, GemmOptions, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, OperationError,
+    level3::gemm_checked,
+    ops::{prepare_gemm, GemmSize},
+    GemmOptions, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, OperationError,
 };
 
 #[cfg(feature = "sme")]
@@ -19,23 +21,17 @@ pub enum GemmBackend {
     Sme,
 }
 
-/// Reusable workspace for matrix multiplication with reusable scratch.
+/// Reuses packing buffers and worker threads across matrix products.
 ///
-/// Create one with [`Self::new`] and reuse it with [`Self::mul_mat_into`].
-/// Use [`Self::portable`] to disable native acceleration explicitly.
+/// Use [`Self::new`] to select an eligible native backend, or
+/// [`Self::portable`] to disable native acceleration. [`Default`] is also
+/// portable and does not probe the CPU.
 #[derive(Default)]
 pub struct GemmWorkspace {
     #[cfg(feature = "threading")]
     parallel: Option<ParallelGemm>,
     #[cfg(feature = "sme")]
     apple: Option<apple::AppleGemm>,
-}
-
-#[derive(Clone, Copy)]
-struct GemmSize {
-    m: usize,
-    n: usize,
-    k: usize,
 }
 
 #[cfg(feature = "threading")]
@@ -90,38 +86,38 @@ impl ParallelGemm {
                 MatrixRef<'_, T>,
                 MatrixMut<'_, T>,
                 GemmOptions<T>,
-            ) -> Result<GemmBackend, OperationError>
+            ) -> GemmBackend
             + Sync,
-    ) -> Result<GemmBackend, OperationError> {
+    ) -> GemmBackend {
         use rayon::prelude::*;
         let RowPlan {
             workers,
             row_multiple,
         } = plan;
-        let rows = out.rows();
-        let blocks = rows.div_ceil(row_multiple);
+        let blocks = out.rows().div_ceil(row_multiple);
+        let (blocks_per_job, extra) = (blocks / workers, blocks % workers);
         let mut output = out;
         let mut jobs = Vec::with_capacity(workers);
         let mut first = 0;
         for i in 0..workers {
             // Only the last shard can end inside the backend's row tile.
-            let end = ((i + 1) * (blocks / workers) + (i + 1).min(blocks % workers))
+            let count = (blocks_per_job + usize::from(i < extra))
                 .saturating_mul(row_multiple)
-                .min(rows);
-            let count = end - first;
+                .min(output.rows());
+            let end = first + count;
             let (tile, rest) = output.into_split_rows(count);
             output = rest;
             jobs.push((operand_rows(a, options.op_a, first..end), tile));
-            first += count;
+            first = end;
         }
         // Scratch belongs to each job, not to a global lock or shared buffer.
         let backend = self.pool.install(|| {
             jobs.into_par_iter()
                 .zip(self.workers[..workers].par_iter_mut())
-                .map(|((ar, tile), work)| kernel(work, ar, b, tile, options).map(Some))
-                .try_reduce(|| None, |a, b| Ok(merge_reports(a, b)))
-        })?;
-        Ok(backend.unwrap_or(GemmBackend::Portable))
+                .map(|((ar, tile), work)| Some(kernel(work, ar, b, tile, options)))
+                .reduce(|| None, merge_reports)
+        });
+        backend.unwrap_or(GemmBackend::Portable)
     }
 }
 
@@ -153,7 +149,15 @@ impl GemmWorkspace {
     /// Falls back to portable Rust when native support is unavailable.
     #[inline]
     pub fn new() -> Self {
-        Self::prefer_sme()
+        #[cfg(feature = "sme")]
+        {
+            Self {
+                apple: apple::AppleGemm::detect(),
+                ..Self::portable()
+            }
+        }
+        #[cfg(not(feature = "sme"))]
+        Self::portable()
     }
 
     /// Overwrites a row-major buffer with A × B and reports the backend.
@@ -181,30 +185,31 @@ impl GemmWorkspace {
         out: impl Into<MatrixOutput<'out, T>>,
         options: GemmOptions<T>,
     ) -> Result<GemmBackend, OperationError> {
-        use crate::level3::shape;
-        let out = out
-            .into()
-            .into_view(shape(&a, options.op_a).0, shape(&b, options.op_b).1)?;
-        T::workspace_gemm(self, a, b, out, options)
+        let (size, out) = prepare_gemm(a, b, out.into(), &options)?;
+        Ok(self.mul_mat_checked(size, a, b, out, options))
     }
 
-    /// Uses the portable Rust implementation on every platform.
+    #[inline]
+    pub(crate) fn mul_mat_checked<T: MatrixScalar>(
+        &mut self,
+        size: GemmSize,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        out: MatrixMut<'_, T>,
+        options: GemmOptions<T>,
+    ) -> GemmBackend {
+        T::workspace_gemm_checked(self, size, a, b, out, options)
+    }
+
+    /// Uses the portable Rust implementation on every platform. This is
+    /// also the behavior of [`Default`].
     pub fn portable() -> Self {
         Self::default()
     }
 
-    /// Uses SME when built with that feature and the current CPU supports it.
-    /// Unsupported features, CPUs and matrix layouts use portable Rust.
+    /// Equivalent to [`Self::new`], with an explicit preference for SME.
     pub fn prefer_sme() -> Self {
-        #[cfg(feature = "sme")]
-        {
-            Self {
-                apple: apple::AppleGemm::detect(),
-                ..Self::default()
-            }
-        }
-        #[cfg(not(feature = "sme"))]
-        Self::portable()
+        Self::new()
     }
 
     #[cfg(all(feature = "metal", feature = "sme"))]
@@ -258,28 +263,35 @@ impl GemmWorkspace {
             .expect("a workspace has at least one worker")
     }
 
-    /// Overwrites C with A × B and reports which backend was selected.
-    ///
-    /// SME needs contiguous views. The workspace grows its scratch buffers
-    /// on demand and reuses them for subsequent calls. If allocation fails,
-    /// or an operand is padded, it uses portable Rust. Shape errors leave C
-    /// unchanged. [`Self::mul_mat_into`] also accepts dense buffers and other types.
+    /// FP32 view-only form of [`Self::mul_mat_into`].
     pub fn multiply_into(
         &mut self,
         a: MatrixRef<'_, f32>,
         b: MatrixRef<'_, f32>,
         out: MatrixMut<'_, f32>,
     ) -> Result<GemmBackend, OperationError> {
-        let size = GemmSize {
-            m: a.rows(),
-            n: b.cols(),
-            k: a.cols(),
-        };
-        check_gemm(
-            (size.m, size.k),
-            (b.rows(), size.n),
-            (out.rows(), out.cols()),
-        )?;
+        self.mul_mat_into(a, b, out)
+    }
+
+    /// FP64 view-only form of [`Self::mul_mat_into_with`].
+    pub fn multiply_f64_into_with(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        b: MatrixRef<'_, f64>,
+        out: MatrixMut<'_, f64>,
+        options: GemmOptions<f64>,
+    ) -> Result<GemmBackend, OperationError> {
+        self.mul_mat_into_with(a, b, out, options)
+    }
+
+    pub(crate) fn overwrite_f32_checked(
+        &mut self,
+        size: GemmSize,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        out: MatrixMut<'_, f32>,
+    ) -> GemmBackend {
+        let options = GemmOptions::default();
         #[cfg(feature = "threading")]
         if let Some(pool) = &mut self.parallel {
             let limit = pool.workers.len();
@@ -292,14 +304,9 @@ impl GemmWorkspace {
             #[cfg(not(feature = "sme"))]
             let plan = RowPlan::portable(size, limit);
             if plan.workers > 1 {
-                return pool.run(
-                    a,
-                    b,
-                    out,
-                    GemmOptions::default(),
-                    plan,
-                    |ws, a, b, out, _| ws.multiply_into(a, b, out),
-                );
+                return pool.run(a, b, out, options, plan, |ws, a, b, out, _| {
+                    ws.overwrite_f32_checked(size.with_rows(out.rows()), a, b, out)
+                });
             }
         }
         #[cfg(feature = "sme")]
@@ -314,31 +321,23 @@ impl GemmWorkspace {
                     #[cfg(feature = "threading")]
                     self.parallel.as_ref().map(|p| &p.pool),
                 ) {
-                    return Ok(GemmBackend::Sme);
+                    return GemmBackend::Sme;
                 }
             }
             out
         };
-        a.mul_mat_into(b, out)?;
-        Ok(GemmBackend::Portable)
+        gemm_checked(size, a, b, out, options);
+        GemmBackend::Portable
     }
-    /// Computes FP64 GEMM with reusable scratch and reports the backend.
-    ///
-    /// Native SME2 supports strided views and transpose options. Small
-    /// shapes and unsupported CPUs use portable Rust. For new code, use
-    /// [`Self::mul_mat_into_with`] for the same operation on any scalar type.
-    pub fn multiply_f64_into_with(
+
+    pub(crate) fn multiply_f64_checked(
         &mut self,
+        size: GemmSize,
         a: MatrixRef<'_, f64>,
         b: MatrixRef<'_, f64>,
         out: MatrixMut<'_, f64>,
-        options: crate::GemmOptions<f64>,
-    ) -> Result<GemmBackend, OperationError> {
-        use crate::level3::shape;
-        let (m, k) = shape(&a, options.op_a);
-        let (bk, n) = shape(&b, options.op_b);
-        let size = GemmSize { m, n, k };
-        check_gemm((size.m, size.k), (bk, size.n), (out.rows(), out.cols()))?;
+        options: GemmOptions<f64>,
+    ) -> GemmBackend {
         #[cfg(feature = "threading")]
         if let Some(pool) = &mut self.parallel {
             let limit = pool.workers.len();
@@ -352,7 +351,7 @@ impl GemmWorkspace {
             let plan = RowPlan::portable(size, limit);
             if plan.workers > 1 && options.alpha != 0. {
                 return pool.run(a, b, out, options, plan, |ws, a, b, out, options| {
-                    ws.multiply_f64_into_with(a, b, out, options)
+                    ws.multiply_f64_checked(size.with_rows(out.rows()), a, b, out, options)
                 });
             }
         }
@@ -362,6 +361,7 @@ impl GemmWorkspace {
             .as_ref()
             .and_then(|apple| apple.f64_slab_rows(size, options.alpha))
         {
+            let m = size.m;
             let mut out = out;
             let mut backend = None;
             for start in (0..m).step_by(slab_rows) {
@@ -369,10 +369,10 @@ impl GemmWorkspace {
                 let (tile, rest) = out.into_split_rows(rows);
                 out = rest;
                 let ar = operand_rows(a, options.op_a, start..start + rows);
-                let used = self.multiply_f64_into_with(ar, b, tile, options)?;
+                let used = self.multiply_f64_checked(size.with_rows(rows), ar, b, tile, options);
                 backend = merge_reports(backend, Some(used));
             }
-            return Ok(backend.unwrap_or(GemmBackend::Portable));
+            return backend.unwrap_or(GemmBackend::Portable);
         }
         #[cfg(feature = "sme2-gemm")]
         let out = {
@@ -382,12 +382,12 @@ impl GemmWorkspace {
                 .as_mut()
                 .is_some_and(|apple| apple.try_f64(size, a, b, &mut out, options))
             {
-                return Ok(GemmBackend::Sme);
+                return GemmBackend::Sme;
             }
             out
         };
-        a.mul_mat_into_with(b, out, options)?;
-        Ok(GemmBackend::Portable)
+        gemm_checked(size, a, b, out, options);
+        GemmBackend::Portable
     }
 }
 

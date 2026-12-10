@@ -88,6 +88,50 @@ fn named_options_use_effective_shapes_and_preserve_output_on_errors() {
 }
 
 #[test]
+fn matrix_methods_and_workspace_agree_on_gemm_output_validation() {
+    let a = MatrixRef::new(&[1.0_f32; 6], 2, 3).unwrap();
+    let b = MatrixRef::new(&[2.0_f32; 12], 4, 3).unwrap();
+    assert_eq!(a.shape(), (2, 3));
+    assert_eq!(b.shape(), (4, 3));
+
+    let mut workspace = GemmWorkspace::portable();
+    let mut output = [7.; 8];
+    let mut too_short = [9.; 1];
+    let options = GemmOptions::default();
+    let invalid_layout = OperationError::Matrix(MatrixError::InvalidLayout);
+    assert_eq!(
+        a.mul_mat_into_with(b, &mut too_short, options),
+        Err(invalid_layout)
+    );
+    assert_eq!(
+        workspace.mul_mat_into_with(a, b, &mut too_short, options),
+        Err(invalid_layout)
+    );
+    let view = MatrixMut::new(&mut output, 4, 2).unwrap();
+    assert_eq!(view.shape(), (4, 2));
+    let inner_dimension = OperationError::InnerDimension {
+        a_cols: 3,
+        b_rows: 4,
+    };
+    assert_eq!(workspace.mul_mat_into(a, b, view), Err(inner_dimension));
+
+    let options = GemmOptions {
+        op_b: Transpose::Transpose,
+        ..options
+    };
+    let view = MatrixMut::new(&mut output, 4, 2).unwrap();
+    assert_eq!(
+        workspace.mul_mat_into_with(a, b, view, options),
+        Err(OperationError::OutputShape {
+            expected: (2, 4),
+            actual: (4, 2)
+        })
+    );
+    assert_eq!(output, [7.; 8]);
+    assert_eq!(too_short, [9.]);
+}
+
+#[test]
 fn workspace_reports_backend_and_handles_padded_views() {
     let a = MatrixRef::new(&[1.0_f32, 2., 3., 4., 5., 6., 99.], 2, 3).unwrap();
     let b = MatrixRef::new(&[1., 0., 0., 1., 1., 1.], 3, 2).unwrap();

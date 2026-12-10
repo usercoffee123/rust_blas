@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use blas_rust_metal::{Gemm, Metal, PreparedRhs};
 
 use crate::{
-    level3::shape, ops::check_gemm, GemmBackend, GemmOptions, GemmWorkspace, MatrixOutput,
-    MatrixRef, OperationError, Transpose,
+    ops::{prepare_gemm, GemmSize},
+    GemmBackend, GemmOptions, GemmWorkspace, MatrixOutput, MatrixRef, OperationError, Transpose,
 };
 
 /// Backend used by a [`MetalWorkspace`] call.
@@ -139,9 +139,8 @@ impl MetalWorkspace {
         options: GemmOptions<f32>,
         prepared: Option<&PreparedRhs>,
     ) -> Result<MetalGemmBackend, OperationError> {
-        let (m, k) = shape(&a, options.op_a);
-        let (bk, n) = shape(&b, options.op_b);
-        let mut out = out.into_view(m, n)?;
+        let (size, mut out) = prepare_gemm(a, b, out, &options)?;
+        let GemmSize { m, n, k } = size;
         #[cfg(feature = "sme")]
         let has_sme_alternative = self.cpu.can_use_sme_f32(&a, &b, &out, options);
         #[cfg(not(feature = "sme"))]
@@ -152,7 +151,6 @@ impl MetalWorkspace {
             && options.beta.is_finite()
             && worth_offloading(m, n, k, has_sme_alternative, prepared.is_some())
         {
-            check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
             if let Some(gpu) = self.gpu_mut() {
                 let params = Gemm {
                     m,
@@ -178,9 +176,9 @@ impl MetalWorkspace {
             }
         }
 
-        self.cpu
-            .mul_mat_into_with(a, b, out, options)
-            .map(MetalGemmBackend::Cpu)
+        Ok(MetalGemmBackend::Cpu(
+            self.cpu.mul_mat_checked(size, a, b, out, options),
+        ))
     }
 }
 
@@ -246,6 +244,27 @@ mod tests {
         ));
         assert_eq!(output, [6.]);
         assert!(workspace.gpu.get().is_none());
+    }
+
+    #[test]
+    fn invalid_offload_candidate_does_not_probe_metal() {
+        let mut workspace = MetalWorkspace::new();
+        let a = vec![1.; 256 * 256];
+        let b = vec![2.; 255 * 256];
+        let mut out = vec![7.; 256 * 256];
+        assert_eq!(
+            workspace.mul_mat_into(
+                MatrixRef::new(&a, 256, 256).unwrap(),
+                MatrixRef::new(&b, 255, 256).unwrap(),
+                &mut out,
+            ),
+            Err(crate::OperationError::InnerDimension {
+                a_cols: 256,
+                b_rows: 255,
+            })
+        );
+        assert!(workspace.gpu.get().is_none());
+        assert!(out.iter().all(|&value| value == 7.));
     }
 
     #[test]

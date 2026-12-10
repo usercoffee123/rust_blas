@@ -171,6 +171,37 @@ fn mutable_strided_iter_stops_at_the_view_endpoint() {
 }
 
 #[test]
+fn strided_views_accept_empty_boundaries_and_reject_negative_overruns() {
+    let mut data = [1, 2, 3];
+    let end = data.len();
+    assert!(Strided::new(&data, end, -1, 0).unwrap().is_empty());
+    assert_eq!(
+        StridedMut::new(&mut data, end, -1, 0)
+            .unwrap()
+            .iter_mut()
+            .len(),
+        0
+    );
+    assert_eq!(
+        Strided::every(&data, 4)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(
+        Strided::new(&data, 1, -2, 2).unwrap_err(),
+        StrideError::OutOfBounds {
+            data_len: 3,
+            start: 1,
+            stride: -2,
+            len: 2
+        }
+    );
+}
+
+#[test]
 fn complex_level1_dot_products_and_norm() {
     let x = [Complex32::new(1.0, 2.0), Complex32::new(-1.0, 1.0)];
     let y = [Complex32::new(3.0, 1.0), Complex32::new(2.0, -1.0)];

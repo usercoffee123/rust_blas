@@ -49,16 +49,16 @@ fn span(
     if stride == 0 {
         return Err(StrideError::ZeroStride);
     }
+    let out_of_bounds = StrideError::OutOfBounds {
+        data_len,
+        start,
+        stride,
+        len,
+    };
     if len == 0 {
-        if start > data_len {
-            return Err(StrideError::OutOfBounds {
-                data_len,
-                start,
-                stride,
-                len,
-            });
-        }
-        return Ok(start..start);
+        return (start <= data_len)
+            .then_some(start..start)
+            .ok_or(out_of_bounds);
     }
 
     let offset = (len - 1)
@@ -69,20 +69,10 @@ fn span(
             .checked_add(offset)
             .ok_or(StrideError::LengthOverflow)?
     } else {
-        start.checked_sub(offset).ok_or(StrideError::OutOfBounds {
-            data_len,
-            start,
-            stride,
-            len,
-        })?
+        start.checked_sub(offset).ok_or(out_of_bounds)?
     };
     if start >= data_len || last >= data_len {
-        return Err(StrideError::OutOfBounds {
-            data_len,
-            start,
-            stride,
-            len,
-        });
+        return Err(out_of_bounds);
     }
     Ok(start.min(last)..start.max(last) + 1)
 }
@@ -92,14 +82,6 @@ fn step_value(step: usize) -> Result<isize, StrideError> {
         return Err(StrideError::ZeroStride);
     }
     isize::try_from(step).map_err(|_| StrideError::LengthOverflow)
-}
-
-fn every_len(len: usize, step: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        1 + (len - 1) / step
-    }
 }
 
 /// An immutable view over a nonzero-stride vector in a slice.
@@ -140,10 +122,11 @@ impl<'a, T> Strided<'a, T> {
 
     /// Selects the first element and every `step`th element after it.
     pub fn every(data: &'a [T], step: usize) -> Result<Self, StrideError> {
+        let stride = step_value(step)?;
         Ok(Self {
             data,
-            stride: step_value(step)?,
-            len: every_len(data.len(), step),
+            stride,
+            len: data.len().div_ceil(step),
         })
     }
 
@@ -214,7 +197,7 @@ impl<'a, T> StridedMut<'a, T> {
     /// Selects the first element and every `step`th element after it.
     pub fn every(data: &'a mut [T], step: usize) -> Result<Self, StrideError> {
         let stride = step_value(step)?;
-        let len = every_len(data.len(), step);
+        let len = data.len().div_ceil(step);
         Ok(Self { data, stride, len })
     }
 
