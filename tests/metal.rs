@@ -47,7 +47,7 @@ fn high_work_thin_gemm_uses_metal_when_sme_cannot() {
 
     // The shape is right at the portable-work cutoff. Output padding
     // prevents the contiguous SME fallback, even on an SME-capable host.
-    let (m, n, k) = (32, 1024, 2048);
+    let (m, n, k) = (16, 1024, 2048);
     let a = vec![1.; m * k];
     let b = vec![1.; k * n];
     let stride = n + 1;
@@ -67,6 +67,32 @@ fn high_work_thin_gemm_uses_metal_when_sme_cannot() {
 }
 
 #[test]
+fn prepared_deep_wide_gemm_keeps_b_and_reads_each_new_a() {
+    let mut workspace = MetalWorkspace::new();
+    if !workspace.is_available() {
+        assert!(
+            std::env::var_os("BLAS_REQUIRE_METAL").is_none(),
+            "Metal device required"
+        );
+        return;
+    }
+
+    let (m, n, k) = (64, 4096, 2048);
+    let b = vec![0.5_f32; k * n];
+    let rhs = workspace.prepare_rhs(MatrixRef::new(&b, k, n).unwrap());
+    let mut a = vec![1.; m * k];
+    let mut out = vec![f32::NAN; m * n];
+    for value in [1., 2.] {
+        a.fill(value);
+        let backend = workspace
+            .mul_mat_into_prepared_rhs(MatrixRef::new(&a, m, k).unwrap(), &rhs, &mut out)
+            .unwrap();
+        assert_eq!(backend, MetalGemmBackend::Metal);
+        assert!(out.iter().all(|&entry| entry == value * 0.5 * k as f32));
+    }
+}
+
+#[test]
 fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
     let mut workspace = MetalWorkspace::new();
     if !workspace.is_available() {
@@ -77,8 +103,8 @@ fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
         return;
     }
 
-    // This layout has only a portable CPU fallback and crosses at 384.
-    let (m, n, k) = (384, 391, 389);
+    // This layout has only a portable CPU fallback and crosses at 256.
+    let (m, n, k) = (256, 263, 261);
     let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
     let mut a = vec![f32::NAN; k * lda];
     let mut b = vec![f32::NAN; n * ldb];
@@ -112,18 +138,19 @@ fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
     );
     assert!(out.iter().all(|v| v.is_nan()));
 
-    for beta in [-0.25, 0.] {
+    let prepared = workspace.prepare_rhs(b);
+    for (beta, reuse_b) in [(-0.25, false), (0., false), (-0.25, true), (0., true)] {
         for row in out.chunks_exact_mut(ldc) {
             row[..n].fill(if beta == 0. { f32::NAN } else { 3. });
         }
-        let backend = workspace
-            .mul_mat_into_with(
-                a,
-                b,
-                MatrixMut::with_stride(&mut out, m, n, ldc).unwrap(),
-                GemmOptions { beta, ..options },
-            )
-            .unwrap();
+        let output = MatrixMut::with_stride(&mut out, m, n, ldc).unwrap();
+        let options = GemmOptions { beta, ..options };
+        let backend = if reuse_b {
+            workspace.mul_mat_into_with_prepared_rhs(a, &prepared, output, options)
+        } else {
+            workspace.mul_mat_into_with(a, b, output, options)
+        }
+        .unwrap();
         assert_eq!(backend, MetalGemmBackend::Metal);
         for (i, row) in out.chunks_exact(ldc).enumerate() {
             for (j, &v) in row[..n].iter().enumerate() {

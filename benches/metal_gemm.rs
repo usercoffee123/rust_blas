@@ -1,5 +1,12 @@
 //! End-to-end, host-slice FP32 GEMM comparison. Run separately from other
 //! benchmarks. Metal timings include staging, submission, waiting, and readback.
+//! `operand_bytes` counts one logical A/B/C set, and `host_span_bytes` includes
+//! its row padding. Neither counts workspace allocations or benchmark copies.
+//! `metal_copy_bytes` is the per-call staging payload, not a cache counter.
+//! For prepared RHS, `prepare_us` measures allocation and the one-time B copy.
+//!
+//! Run `cargo bench --bench metal_gemm --features metal,sme -- --help`
+//! for focused shapes, sample controls, and the host cache pressure probe.
 
 #[cfg(feature = "openblas-bench")]
 #[path = "support/level3_ffi.rs"]
@@ -9,8 +16,10 @@ use blas_rust::{
     GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, MetalGemmBackend,
     MetalWorkspace, Transpose,
 };
-use blas_rust_metal::{Gemm, Metal};
-use std::{hint::black_box, time::Instant};
+use blas_rust_metal::{Gemm, Metal, PreparedRhs};
+use std::{hint::black_box, mem::size_of, time::Instant};
+
+const MIB: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -55,6 +64,51 @@ impl Case {
                 ..self
             },
         ]
+    }
+
+    fn layout(self, name: &str) -> Self {
+        let (ta, tb, pad, alpha, beta) = match name {
+            "nn" => (false, false, 0, 1., 0.),
+            "nt" => (false, true, 0, 1., 0.),
+            "tn" => (true, false, 0, 1., 0.),
+            "tt" => (true, true, 0, 1., 0.),
+            "padded" => (false, false, 7, 1., 0.),
+            "mixed" => (true, true, 7, 0.75, 0.5),
+            "accumulate" => (false, false, 0, 0.75, 0.5),
+            _ => panic!("unknown layout {name}"),
+        };
+        Self {
+            ta,
+            tb,
+            pad,
+            alpha,
+            beta,
+            ..self
+        }
+    }
+
+    fn parse(arg: &str) -> Self {
+        let (dims, layout) = arg.split_once(':').unwrap_or((arg, "nn"));
+        let mut axes = dims.split('x');
+        let [m, n, k] = std::array::from_fn(|_| {
+            axes.next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&dim| dim > 0 && i32::try_from(dim).is_ok())
+                .unwrap_or_else(|| panic!("expected positive MxNxK[:layout], got {arg}"))
+        });
+        assert!(
+            axes.next().is_none(),
+            "expected exactly three axes, got {arg}"
+        );
+        Case::dense(m, n, k).layout(layout)
+    }
+
+    fn flops(self) -> f64 {
+        2. * self.m as f64 * self.n as f64 * self.k as f64
+    }
+
+    fn work(self) -> usize {
+        self.m.saturating_mul(self.n).saturating_mul(self.k)
     }
 }
 
@@ -121,6 +175,16 @@ impl Inputs {
         self.case.n + self.case.pad
     }
 
+    fn footprint(&self) -> (usize, usize, usize) {
+        let Case { m, n, k, beta, .. } = self.case;
+        let operand_bytes = size_of::<f32>() * (m * k + k * n + m * n);
+        let host_span_bytes = size_of::<f32>() * (self.a.len() + self.b.len() + self.seed.len());
+        // Logical payload only: A and B upload, C readback, and optionally
+        // C upload. Excludes buffer padding, C clearing and GPU accesses.
+        let metal_copy_bytes = operand_bytes + usize::from(beta != 0.) * m * n * size_of::<f32>();
+        (operand_bytes, host_span_bytes, metal_copy_bytes)
+    }
+
     fn a_view(&self) -> MatrixRef<'_, f32> {
         MatrixRef::with_stride(black_box(&self.a), self.ar, self.ac, self.lda()).unwrap()
     }
@@ -156,7 +220,7 @@ impl Inputs {
         }
     }
 
-    fn raw_gemm(&self, metal: &mut Metal, c: &mut [f32]) -> bool {
+    fn raw_params(&self) -> Gemm {
         let Case {
             m,
             n,
@@ -167,23 +231,18 @@ impl Inputs {
             beta,
             ..
         } = self.case;
-        metal.try_gemm(
-            Gemm {
-                m,
-                n,
-                k,
-                lda: self.lda(),
-                ldb: self.ldb(),
-                ldc: self.ldc(),
-                transpose_a: ta,
-                transpose_b: tb,
-                alpha,
-                beta,
-            },
-            black_box(&self.a),
-            black_box(&self.b),
-            black_box(c),
-        )
+        Gemm {
+            m,
+            n,
+            k,
+            lda: self.lda(),
+            ldb: self.ldb(),
+            ldc: self.ldc(),
+            transpose_a: ta,
+            transpose_b: tb,
+            alpha,
+            beta,
+        }
     }
 
     #[cfg(feature = "openblas-bench")]
@@ -261,6 +320,7 @@ enum Backend {
     #[cfg(feature = "openblas-bench")]
     OpenBlas,
     MetalRaw,
+    MetalPrepared,
     MetalPolicy,
 }
 
@@ -273,8 +333,27 @@ impl Backend {
             #[cfg(feature = "openblas-bench")]
             Self::OpenBlas => "openblas",
             Self::MetalRaw => "metal-raw",
+            Self::MetalPrepared => "metal-prepared",
             Self::MetalPolicy => "metal-policy",
         }
+    }
+}
+
+struct Timing {
+    samples: Option<usize>,
+    sample_seconds: f64,
+    evict: Vec<u8>,
+}
+
+impl Timing {
+    fn precondition(&mut self) {
+        // Touch one byte every 64 bytes outside the measured interval. This
+        // does not guarantee a cold cache or specifically target GPU caches.
+        let scratch = black_box(self.evict.as_mut_slice());
+        for byte in scratch.iter_mut().step_by(64) {
+            *byte = byte.wrapping_add(1);
+        }
+        black_box(scratch);
     }
 }
 
@@ -294,7 +373,13 @@ struct Workspaces {
 }
 
 impl Workspaces {
-    fn run(&mut self, backend: Backend, input: &Inputs, c: &mut [f32]) -> &'static str {
+    fn run(
+        &mut self,
+        backend: Backend,
+        input: &Inputs,
+        prepared: Option<&PreparedRhs>,
+        c: &mut [f32],
+    ) -> &'static str {
         match backend {
             Backend::Portable => cpu_label(
                 self.portable
@@ -323,7 +408,28 @@ impl Workspaces {
                 "openblas"
             }
             Backend::MetalRaw => {
-                if self.raw.as_mut().is_some_and(|raw| input.raw_gemm(raw, c)) {
+                if self.raw.as_mut().is_some_and(|raw| {
+                    raw.try_gemm(
+                        input.raw_params(),
+                        black_box(&input.a),
+                        black_box(&input.b),
+                        black_box(c),
+                    )
+                }) {
+                    "metal"
+                } else {
+                    "unavailable"
+                }
+            }
+            Backend::MetalPrepared => {
+                if self.raw.as_mut().zip(prepared).is_some_and(|(raw, rhs)| {
+                    raw.try_gemm_prepared(
+                        input.raw_params(),
+                        black_box(&input.a),
+                        black_box(rhs),
+                        black_box(c),
+                    )
+                }) {
                     "metal"
                 } else {
                     "unavailable"
@@ -353,6 +459,7 @@ fn compare(
     expected: &[f32],
     threads: usize,
     require_metal: bool,
+    timing: &mut Timing,
 ) {
     let Case {
         m,
@@ -366,19 +473,40 @@ fn compare(
     } = input.case;
     let name = backend.label();
     let threads = match backend {
-        Backend::MetalRaw => 0,
+        Backend::MetalRaw | Backend::MetalPrepared => 0,
         Backend::MetalPolicy => 1,
         _ => threads,
     };
+    let (prepared, prepare_us) = if matches!(backend, Backend::MetalPrepared) {
+        let start = Instant::now();
+        let rhs = workspaces
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.prepare_rhs(input.br, input.bc, input.ldb(), black_box(&input.b)));
+        let us = rhs.as_ref().map(|_| start.elapsed().as_secs_f64() * 1e6);
+        (rhs, us)
+    } else {
+        (None, None)
+    };
+    let prepared = prepared.as_ref();
+    let prepare_us = prepare_us.map(|us| format!("{us:.3}")).unwrap_or_default();
     let mut c = input.seed.clone();
+    timing.precondition();
     let start = Instant::now();
-    let actual = workspaces.run(backend, input, &mut c);
+    let actual = workspaces.run(backend, input, prepared, &mut c);
     let first_us = start.elapsed().as_secs_f64() * 1e6;
     let prefix = format!("{m},{n},{k},{ta},{tb},{pad},{alpha},{beta},{name},{actual},{threads}");
+    let (operand_bytes, host_span_bytes, mut metal_copy_bytes) = input.footprint();
+    if matches!(backend, Backend::MetalPrepared) {
+        metal_copy_bytes -= k * n * size_of::<f32>();
+    }
+    let flops_per_operand_byte = input.case.flops() / operand_bytes as f64;
+    let evict_bytes = timing.evict.len();
+    let footprint = format!("{operand_bytes},{host_span_bytes},{metal_copy_bytes},{flops_per_operand_byte:.3},{evict_bytes},{prepare_us}");
     if actual == "unavailable" {
         assert_eq!(c, input.seed, "failed Metal execution changed C");
         assert!(!require_metal, "Metal declined {m}x{n}x{k} ({ta},{tb})");
-        println!("{prefix},,,,");
+        println!("{prefix},,,,,,,,,{footprint}");
         return;
     }
     let max_error = input.verify(&c, expected, name);
@@ -386,24 +514,33 @@ fn compare(
     // warm call cost. Workspaces persist across all calls and shapes.
     let warm_start = Instant::now();
     for _ in 0..2 {
-        assert_eq!(workspaces.run(backend, input, &mut c), actual);
+        assert_eq!(workspaces.run(backend, input, prepared, &mut c), actual);
     }
     let warm = (warm_start.elapsed().as_secs_f64() / 2.).max(1e-9);
-    let iterations = (0.012 / warm).clamp(1., 250.) as usize;
-    let mut samples = [0.; 5];
-    let samples = &mut samples[..if warm > 0.08 { 3 } else { 5 }];
-    for sample in samples.iter_mut() {
+    let iterations = if timing.evict.is_empty() {
+        (timing.sample_seconds / warm).clamp(1., 250.) as usize
+    } else {
+        1
+    };
+    let count = timing.samples.unwrap_or(if warm > 0.08 { 3 } else { 5 });
+    let mut samples = vec![0.; count];
+    for sample in &mut samples {
+        timing.precondition();
         let start = Instant::now();
         for _ in 0..iterations {
-            assert_eq!(black_box(workspaces.run(backend, input, &mut c)), actual);
+            assert_eq!(
+                black_box(workspaces.run(backend, input, prepared, &mut c)),
+                actual
+            );
         }
         *sample = start.elapsed().as_secs_f64() / iterations as f64;
     }
     samples.sort_unstable_by(f64::total_cmp);
-    let elapsed = samples[samples.len() / 2];
-    let gflops = 2. * m as f64 * n as f64 * k as f64 / elapsed / 1e9;
+    let elapsed = (samples[(count - 1) / 2] + samples[count / 2]) / 2.;
+    let gflops = input.case.flops() / elapsed / 1e9;
+    let (min_us, max_us) = (samples[0] * 1e6, samples[count - 1] * 1e6);
     println!(
-        "{prefix},{first_us:.3},{:.3},{gflops:.2},{max_error:.6}",
+        "{prefix},{first_us:.3},{:.3},{gflops:.2},{max_error:.6},{min_us:.3},{max_us:.3},{count},{iterations},{footprint}",
         elapsed * 1e6
     );
 }
@@ -505,12 +642,71 @@ fn skinny_cases() -> Vec<Case> {
     cases
 }
 
+fn crossover_cases() -> Vec<Case> {
+    let mut cases: Vec<_> = [
+        96, 128, 192, 224, 256, 288, 320, 384, 512, 1024, 1280, 1408, 1536, 1664, 1792, 1920, 2048,
+    ]
+    .into_iter()
+    .map(|d| Case::dense(d, d, d))
+    .collect();
+
+    // Identical FLOP/operand-byte counts, different narrow axes and row copy sizes.
+    for (short, long) in [(16, 2048), (32, 1024), (64, 2048), (128, 4096)] {
+        cases.extend(Case::dense(short, long, long).rotations());
+    }
+    for (short, middle, long) in [
+        (16, 1024, 2048),
+        (24, 1024, 2048),
+        (31, 2048, 2048),
+        (32, 256, 8192),
+    ] {
+        cases.extend(Case::dense(short, middle, long).rotations());
+        cases.extend(
+            Case::dense(short, middle, long)
+                .layout("padded")
+                .rotations(),
+        );
+    }
+    cases.extend([
+        Case::dense(256, 3072, 1024),
+        Case::dense(256, 4096, 1024),
+        Case::dense(4096, 256, 1024),
+        Case::dense(256, 4096, 2048),
+        Case::dense(64, 4096, 2048),
+        Case::dense(128, 4096, 2048),
+        Case::dense(3072, 32, 3072),
+        Case::dense(4096, 64, 4096),
+        Case::dense(4096, 96, 4096),
+    ]);
+
+    // Separate transpose, stride padding and beta costs from GEMM work.
+    for d in [128, 192, 224, 288, 320] {
+        let base = Case::dense(d, d, d);
+        cases.extend(["nt", "padded"].map(|l| base.layout(l)));
+    }
+    for (m, n, k) in [(256, 256, 256), (384, 384, 384), (257, 4097, 1025)] {
+        let base = Case::dense(m, n, k);
+        if m != n {
+            cases.push(base);
+        }
+        cases.extend(["nt", "tn", "tt", "padded", "accumulate", "mixed"].map(|l| base.layout(l)));
+    }
+    cases
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut reverse, mut require_metal, mut full_portable, mut extended) =
         (false, false, false, false);
     let mut tuning = false;
     let mut skinny = false;
+    let mut crossover = false;
+    let mut quick = false;
+    let mut sample_ms = None;
+    let mut samples = None;
+    let mut evict_mib = 0usize;
+    let mut shapes = Vec::new();
+    let mut requested = Vec::new();
     let mut threads = 1usize;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -518,8 +714,41 @@ fn main() {
             "--require-metal" => require_metal = true,
             "--full-portable" => full_portable = true,
             "--extended" => extended = true,
+            "--bench" => {} // Cargo may pass this to a benchmark executable.
             "--tuning" => tuning = true,
             "--skinny" => skinny = true,
+            "--crossover" => crossover = true,
+            "--quick" => quick = true,
+            "--shape" => shapes.push(Case::parse(&args.next().expect("missing shape"))),
+            "--backend" => requested.push(args.next().expect("missing backend label")),
+            "--samples" => {
+                let count = args
+                    .next()
+                    .expect("missing sample count")
+                    .parse::<usize>()
+                    .expect("invalid sample count");
+                assert!(count > 0, "the sample count must be positive");
+                samples = Some(count);
+            }
+            "--sample-ms" => {
+                let ms = args
+                    .next()
+                    .expect("missing sample duration")
+                    .parse::<f64>()
+                    .expect("invalid sample duration");
+                assert!(
+                    ms.is_finite() && ms >= 0.,
+                    "sample duration must be finite and nonnegative"
+                );
+                sample_ms = Some(ms);
+            }
+            "--evict-mib" => {
+                evict_mib = args
+                    .next()
+                    .expect("missing host pressure size")
+                    .parse()
+                    .expect("invalid host pressure size");
+            }
             "--threads" => {
                 threads = args
                     .next()
@@ -532,7 +761,20 @@ fn main() {
                 );
             }
             "--help" => {
-                eprintln!("metal_gemm [--reverse] [--require-metal] [--full-portable] [--extended] [--tuning | --skinny] [--threads N]");
+                eprintln!(
+                    "\
+metal_gemm [--tuning | --skinny | --crossover | --shape MxNxK[:layout] ...]
+           [--backend LABEL ...] [--require-metal] [--reverse] [--threads N]
+           [--full-portable] [--extended] [--quick] [--samples N] [--sample-ms N]
+           [--evict-mib N]
+
+Layouts: nn (default), nt, tn, tt, padded, accumulate, mixed.
+Backends: portable, prefer-sme (feature sme), openblas (feature openblas-bench),
+          metal-raw, metal-policy, metal-prepared (also on by default in --crossover).
+--quick uses three samples of about 3 ms each unless overridden.
+--sample-ms 0 times exactly one call per sample.
+--evict-mib applies host cache pressure before each individually timed call."
+                );
                 return;
             }
             _ => panic!("unknown option {arg}"),
@@ -540,8 +782,16 @@ fn main() {
     }
 
     assert!(
-        !(tuning && skinny),
-        "--tuning and --skinny select different suites"
+        [tuning, skinny, crossover, !shapes.is_empty()]
+            .into_iter()
+            .filter(|&x| x)
+            .count()
+            <= 1,
+        "--tuning, --skinny, --crossover and --shape are different suite selections"
+    );
+    assert!(
+        !extended || shapes.is_empty(),
+        "--extended and --shape are mutually exclusive"
     );
     if !cfg!(feature = "threading") {
         assert_eq!(
@@ -555,23 +805,57 @@ fn main() {
         let config = std::ffi::CStr::from_ptr(ffi::openblas_get_config());
         eprintln!("{}", config.to_string_lossy());
     }
-    let setup = Instant::now();
-    let raw = Metal::detect();
-    eprintln!(
-        "raw_metal_available={}, setup_us={:.3}",
-        raw.is_some(),
-        setup.elapsed().as_secs_f64() * 1e6
-    );
-    let setup = Instant::now();
-    let policy = MetalWorkspace::new();
-    eprintln!(
-        "policy_metal_available={}, setup_us={:.3}",
-        policy.is_available(),
-        setup.elapsed().as_secs_f64() * 1e6
-    );
-    if require_metal {
+    let mut order = vec![
+        Backend::Portable,
+        #[cfg(feature = "sme")]
+        Backend::Sme,
+        #[cfg(feature = "openblas-bench")]
+        Backend::OpenBlas,
+        Backend::MetalRaw,
+        Backend::MetalPolicy,
+        Backend::MetalPrepared,
+    ];
+    for label in &requested {
         assert!(
-            raw.is_some() && policy.is_available(),
+            order.iter().any(|backend| backend.label() == label),
+            "backend {label} unavailable in this build"
+        );
+    }
+    if !requested.is_empty() {
+        order.retain(|backend| requested.iter().any(|label| label == backend.label()));
+    } else if !crossover {
+        order.retain(|backend| !matches!(backend, Backend::MetalPrepared));
+    }
+    let mut raw = None;
+    if order
+        .iter()
+        .any(|backend| matches!(backend, Backend::MetalRaw | Backend::MetalPrepared))
+    {
+        let setup = Instant::now();
+        raw = Metal::detect();
+        eprintln!(
+            "raw_metal_available={}, setup_us={:.3}",
+            raw.is_some(),
+            setup.elapsed().as_secs_f64() * 1e6
+        );
+        assert!(
+            !require_metal || raw.is_some(),
+            "Metal is unavailable (check hardware and sandbox)"
+        );
+    }
+    let policy = MetalWorkspace::new();
+    if order
+        .iter()
+        .any(|backend| matches!(backend, Backend::MetalPolicy))
+    {
+        let setup = Instant::now();
+        let available = policy.is_available();
+        eprintln!(
+            "policy_metal_available={available}, setup_us={:.3}",
+            setup.elapsed().as_secs_f64() * 1e6
+        );
+        assert!(
+            !require_metal || available,
             "Metal is unavailable (check hardware and sandbox)"
         );
     }
@@ -589,10 +873,15 @@ fn main() {
         #[cfg(feature = "sme")]
         workspaces.sme.set_num_threads(limit).unwrap();
     }
-    let mut cases = if tuning {
+    let focused = !shapes.is_empty() || !requested.is_empty();
+    let mut cases = if !shapes.is_empty() {
+        shapes
+    } else if tuning {
         tuning_cases()
     } else if skinny {
         skinny_cases()
+    } else if crossover {
+        crossover_cases()
     } else {
         let mut cases: Vec<_> = [
             32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
@@ -633,27 +922,29 @@ fn main() {
             });
         }
     }
-    let mut order = [
-        Backend::Portable,
-        #[cfg(feature = "sme")]
-        Backend::Sme,
-        #[cfg(feature = "openblas-bench")]
-        Backend::OpenBlas,
-        Backend::MetalRaw,
-        Backend::MetalPolicy,
-    ];
     if reverse {
         cases.reverse();
         order.reverse();
     }
-    println!("m,n,k,transpose_a,transpose_b,pad,alpha,beta,requested,actual,cpu_threads,first_us,median_us,gflops,max_abs_error");
+    let mut timing = Timing {
+        samples: samples.or(quick.then_some(3)),
+        sample_seconds: sample_ms.unwrap_or(if quick { 3. } else { 12. }) / 1000.,
+        evict: vec![
+            0;
+            evict_mib
+                .checked_mul(MIB)
+                .expect("host pressure size overflow")
+        ],
+    };
+    println!("m,n,k,transpose_a,transpose_b,pad,alpha,beta,requested,actual,cpu_threads,first_us,median_us,gflops,max_abs_error,min_us,max_us,samples,calls_per_sample,operand_bytes,host_span_bytes,metal_copy_bytes,flops_per_operand_byte,host_evict_bytes,prepare_us");
     for case in cases {
         let input = Inputs::new(case);
         let expected = input.reference();
-        for backend in order {
+        for &backend in &order {
             if !full_portable
+                && !focused
                 && matches!(backend, Backend::Portable)
-                && case.m * case.n * case.k > 2048usize.pow(3)
+                && case.work() > 2048usize.pow(3)
             {
                 continue;
             }
@@ -664,6 +955,7 @@ fn main() {
                 &expected,
                 threads,
                 require_metal,
+                &mut timing,
             );
         }
     }

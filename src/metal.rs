@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use blas_rust_metal::{Gemm, Metal};
+use blas_rust_metal::{Gemm, Metal, PreparedRhs};
 
 use crate::{
     level3::shape, ops::check_gemm, GemmBackend, GemmOptions, GemmWorkspace, MatrixOutput,
@@ -18,6 +18,16 @@ pub enum MetalGemmBackend {
     Cpu(GemmBackend),
 }
 
+/// An immutable right-hand operand for repeated FP32 GEMM calls.
+///
+/// Created by [`MetalWorkspace::prepare_rhs`]. The host view stays borrowed
+/// for CPU fallback. When preparation succeeds, a Metal buffer holds a copy
+/// of its elements so subsequent calls do not need to stage B again.
+pub struct MetalRhs<'a> {
+    host: MatrixRef<'a, f32>,
+    device: Option<PreparedRhs>,
+}
+
 /// Opt-in workspace for offloading large FP32 products to Metal on Apple Silicon.
 ///
 /// Calls take ordinary row-major CPU views and return with the result on the
@@ -31,7 +41,8 @@ pub struct MetalWorkspace {
 
 impl MetalWorkspace {
     /// Prepares the CPU fallback. The Metal device is opened lazily on the
-    /// first eligible job or an explicit call to [`Self::is_available`].
+    /// first eligible job or a call to [`Self::is_available`] or
+    /// [`Self::prepare_rhs`] with a nonempty operand.
     pub fn new() -> Self {
         Self {
             gpu: OnceLock::new(),
@@ -43,6 +54,27 @@ impl MetalWorkspace {
     /// This probes the device if it has not already been opened or checked.
     pub fn is_available(&self) -> bool {
         self.gpu.get_or_init(Metal::detect).is_some()
+    }
+
+    /// Prepares B for repeated products and retains its host view for fallback.
+    ///
+    /// With Metal available, this initializes the device if needed and makes
+    /// a one-time copy into a shared Metal buffer, excluding host row padding.
+    /// If the device or allocation is unavailable, the returned operand still
+    /// works. The borrow prevents B from changing until the operand is dropped.
+    /// Prepare the stored orientation and pass `op_b` at multiplication time.
+    pub fn prepare_rhs<'a>(&self, b: MatrixRef<'a, f32>) -> MetalRhs<'a> {
+        let device = if b.rows() == 0 || b.cols() == 0 {
+            None
+        } else {
+            self.gpu
+                .get_or_init(Metal::detect)
+                .as_ref()
+                .and_then(|gpu| {
+                    gpu.prepare_rhs(b.rows(), b.cols(), b.row_stride(), b.backing_slice())
+                })
+        };
+        MetalRhs { host: b, device }
     }
 
     /// Computes `C = A × B` and reports the backend used.
@@ -66,9 +98,44 @@ impl MetalWorkspace {
         out: impl Into<MatrixOutput<'out, f32>>,
         options: GemmOptions<f32>,
     ) -> Result<MetalGemmBackend, OperationError> {
+        self.mul_mat(a, b, out.into(), options, None)
+    }
+
+    /// Computes `C = A × B` with a reusable right-hand operand.
+    pub fn mul_mat_into_prepared_rhs<'out>(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        b: &MetalRhs<'_>,
+        out: impl Into<MatrixOutput<'out, f32>>,
+    ) -> Result<MetalGemmBackend, OperationError> {
+        self.mul_mat_into_with_prepared_rhs(a, b, out, GemmOptions::default())
+    }
+
+    /// Computes `C = alpha × op(A) × op(B) + beta × C` using a prepared B.
+    ///
+    /// The workspace still selects the CPU for jobs unlikely to benefit from
+    /// Metal, and falls back to the host view if a GPU call fails.
+    pub fn mul_mat_into_with_prepared_rhs<'out>(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        b: &MetalRhs<'_>,
+        out: impl Into<MatrixOutput<'out, f32>>,
+        options: GemmOptions<f32>,
+    ) -> Result<MetalGemmBackend, OperationError> {
+        self.mul_mat(a, b.host, out.into(), options, b.device.as_ref())
+    }
+
+    fn mul_mat(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        out: MatrixOutput<'_, f32>,
+        options: GemmOptions<f32>,
+        prepared: Option<&PreparedRhs>,
+    ) -> Result<MetalGemmBackend, OperationError> {
         let (m, k) = shape(&a, options.op_a);
         let (bk, n) = shape(&b, options.op_b);
-        let mut out = out.into().into_view(m, n)?;
+        let mut out = out.into_view(m, n)?;
         #[cfg(feature = "sme")]
         let has_sme_alternative = self.cpu.can_use_sme_f32(&a, &b, &out, options);
         #[cfg(not(feature = "sme"))]
@@ -77,7 +144,7 @@ impl MetalWorkspace {
         if options.alpha != 0.
             && options.alpha.is_finite()
             && options.beta.is_finite()
-            && worth_offloading(m, n, k, has_sme_alternative)
+            && worth_offloading(m, n, k, has_sme_alternative, prepared.is_some())
         {
             check_gemm((m, k), (bk, n), (out.rows(), out.cols()))?;
             self.gpu.get_or_init(Metal::detect);
@@ -94,12 +161,17 @@ impl MetalWorkspace {
                     alpha: options.alpha,
                     beta: options.beta,
                 };
-                if gpu.try_gemm(
-                    params,
-                    a.backing_slice(),
-                    b.backing_slice(),
-                    out.backing_slice_mut(),
-                ) {
+                let completed = if let Some(rhs) = prepared {
+                    gpu.try_gemm_prepared(params, a.backing_slice(), rhs, out.backing_slice_mut())
+                } else {
+                    gpu.try_gemm(
+                        params,
+                        a.backing_slice(),
+                        b.backing_slice(),
+                        out.backing_slice_mut(),
+                    )
+                };
+                if completed {
                     return Ok(MetalGemmBackend::Metal);
                 }
             }
@@ -117,27 +189,42 @@ impl Default for MetalWorkspace {
     }
 }
 
-fn worth_offloading(m: usize, n: usize, k: usize, has_sme_alternative: bool) -> bool {
+fn worth_offloading(
+    m: usize,
+    n: usize,
+    k: usize,
+    has_sme_alternative: bool,
+    prepared_rhs: bool,
+) -> bool {
     // M4 end-to-end crossover, including staging and the synchronous wait.
     let min_dim = m.min(n).min(k);
-    let work = || m.saturating_mul(n).saturating_mul(k);
+    let work = || (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
     if !has_sme_alternative {
-        // A narrow dimension is not a reason to keep a high-work GEMM on
-        // portable Rust. Keep very thin or low-work cases on the CPU.
-        return min_dim >= 384 || (min_dim >= 32 && work() >= 64 * 1024 * 1024);
+        // On M4, 224³ has little margin over staging and submission, while
+        // 256³ and high-work shapes with each dimension >= 16 pay for them.
+        return min_dim >= 256 || (min_dim >= 16 && work() >= 32 * 1024 * 1024);
     }
 
-    // Wide output can pay off sooner. The same work with M and N swapped
-    // is not equivalent because the SME fallback handles tall output better.
-    let wide = m >= 256 && n >= 4096 && k >= 1024;
-    let large = min_dim >= 1024 && work() >= 1536_usize.pow(3);
-    wide || large
+    // Wide output can pay off sooner, particularly with deep K. Near the
+    // shallower crossover, odd widths were less consistent against SME.
+    let deep_wide_rows = if prepared_rhs { 64 } else { 128 };
+    let wide =
+        n >= 4096 && ((m >= deep_wide_rows && k >= 2048) || (m >= 256 && k >= 1024 && n % 64 == 0));
+    // SME takes a different path for very narrow output. Large A can pay
+    // for GPU staging even at low N, but a similarly small M or K does not.
+    let tall_thin = n >= 16 && ((n <= 32 && m.min(k) >= 3072) || (n <= 64 && m.min(k) >= 4096));
+    let large = min_dim >= 1024 && work() >= 1792_u64.pow(3);
+    wide || tall_thin || large
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{worth_offloading, MetalGemmBackend, MetalWorkspace};
+    use super::{MetalGemmBackend, MetalWorkspace};
     use crate::MatrixRef;
+
+    fn worth_offloading(m: usize, n: usize, k: usize, has_sme_alternative: bool) -> bool {
+        super::worth_offloading(m, n, k, has_sme_alternative, false)
+    }
 
     #[test]
     fn cpu_only_jobs_do_not_probe_metal() {
@@ -154,23 +241,93 @@ mod tests {
     }
 
     #[test]
+    fn prepared_operand_uses_host_view_when_metal_is_unavailable() {
+        let mut workspace = MetalWorkspace::new();
+        assert!(workspace.gpu.set(None).is_ok());
+        let a = MatrixRef::new(&[2., 3.], 1, 2).unwrap();
+        let b = MatrixRef::with_stride(&[1., 2., -9., 3., 4.], 2, 2, 3).unwrap();
+        let rhs = workspace.prepare_rhs(b);
+        let mut out = [10., 20.];
+        assert!(matches!(
+            workspace
+                .mul_mat_into_with_prepared_rhs(
+                    a,
+                    &rhs,
+                    &mut out,
+                    crate::GemmOptions {
+                        op_b: crate::Transpose::Transpose,
+                        alpha: 0.5,
+                        beta: 0.5,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            MetalGemmBackend::Cpu(_)
+        ));
+        assert_eq!(out, [9., 19.]);
+
+        let bad_a = MatrixRef::new(&[2.], 1, 1).unwrap();
+        assert_eq!(
+            workspace.mul_mat_into_prepared_rhs(bad_a, &rhs, &mut out),
+            Err(crate::OperationError::InnerDimension {
+                a_cols: 1,
+                b_rows: 2,
+            })
+        );
+        assert_eq!(out, [9., 19.]);
+    }
+
+    #[test]
+    fn empty_prepared_operand_does_not_probe_metal() {
+        let workspace = MetalWorkspace::new();
+        let rhs = workspace.prepare_rhs(MatrixRef::new(&[], 0, 4).unwrap());
+        assert!(rhs.device.is_none());
+        assert!(workspace.gpu.get().is_none());
+    }
+
+    #[test]
     fn crossover_accounts_for_cpu_kernel_and_skinny_shapes() {
         assert!(!worth_offloading(1408, 1408, 1408, true));
-        assert!(worth_offloading(1536, 1536, 1536, true));
-        assert!(worth_offloading(384, 384, 384, false));
-        assert!(worth_offloading(32, 1024, 2048, false));
-        assert!(worth_offloading(64, 2048, 2048, false));
-        assert!(!worth_offloading(32, 1023, 2048, false));
-        assert!(!worth_offloading(31, 4096, 4096, false));
+        assert!(!worth_offloading(1536, 1536, 1536, true));
+        assert!(!worth_offloading(1664, 1664, 1664, true));
+        assert!(worth_offloading(1792, 1792, 1792, true));
+        assert!(!worth_offloading(224, 224, 224, false));
+        assert!(worth_offloading(256, 256, 256, false));
+        assert!(worth_offloading(16, 1024, 2048, false));
+        assert!(worth_offloading(2048, 16, 1024, false));
+        assert!(worth_offloading(1024, 2048, 16, false));
+        assert!(!worth_offloading(16, 1023, 2048, false));
+        assert!(!worth_offloading(15, 4096, 4096, false));
         assert!(!worth_offloading(64, 2048, 2048, true));
     }
 
     #[test]
     fn wide_sme_exception_is_directional() {
         assert!(worth_offloading(256, 4096, 1024, true));
+        assert!(!worth_offloading(257, 4097, 1025, true));
+        assert!(worth_offloading(128, 4096, 2048, true));
+        assert!(!worth_offloading(64, 4096, 2048, true));
         assert!(!worth_offloading(4096, 256, 1024, true));
         assert!(!worth_offloading(192, 4096, 1024, true));
         assert!(!worth_offloading(256, 3072, 1024, true));
         assert!(!worth_offloading(256, 4096, 768, true));
+    }
+
+    #[test]
+    fn tall_thin_sme_rule_only_applies_to_narrow_output() {
+        assert!(worth_offloading(3072, 32, 3072, true));
+        assert!(worth_offloading(4096, 64, 4096, true));
+        assert!(!worth_offloading(4096, 96, 4096, true));
+        assert!(!worth_offloading(3072, 64, 3072, true));
+        assert!(!worth_offloading(32, 3072, 3072, true));
+        assert!(!worth_offloading(3072, 3072, 32, true));
+    }
+
+    #[test]
+    fn prepared_rhs_brings_deep_wide_jobs_across_the_sme_crossover() {
+        assert!(super::worth_offloading(64, 4096, 2048, true, true));
+        assert!(!super::worth_offloading(63, 4096, 2048, true, true));
+        assert!(!super::worth_offloading(64, 4096, 1536, true, true));
+        assert!(!super::worth_offloading(64, 3072, 2048, true, true));
     }
 }

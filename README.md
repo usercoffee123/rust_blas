@@ -116,10 +116,36 @@ The first eligible job initializes Metal. Call `is_available()` to check
 the device and pay that setup cost ahead of time. Reuse the workspace to
 reuse the GPU buffers. Calls are synchronous and include staging and copying
 results back to the CPU. Other APIs stay on the CPU, including FP64 GEMM.
+
+If several products share the same large B, prepare it once. This saves the
+B copy on each Metal call at the cost of an upfront copy and a retained
+Metal buffer. A and C still go through host staging and the normal CPU
+fallback remains available. For a one-off product, use `mul_mat_into`.
+
+```rust
+# #[cfg(feature = "metal")]
+# fn run() -> Result<(), Box<dyn std::error::Error>> {
+use blas_rust::{MatrixRef, MetalWorkspace};
+
+let (m, n, k) = (256, 4096, 1024);
+let weights = vec![0.25_f32; k * n];
+let mut workspace = MetalWorkspace::new();
+let rhs = workspace.prepare_rhs(MatrixRef::new(&weights, k, n)?);
+let mut output = vec![0.; m * n];
+for value in [1.0, 2.0, 3.0, 4.0] {
+    let batch = vec![value; m * k];
+    workspace.mul_mat_into_prepared_rhs(MatrixRef::new(&batch, m, k)?, &rhs, &mut output)?;
+}
+# Ok(())
+# }
+```
+
 The optional build uses Apple Clang and the system Metal and Metal
-Performance Shaders frameworks. To measure end-to-end throughput, run
-`cargo bench --bench metal_gemm --features metal,sme -- --require-metal`.
-Add `--skinny` to measure the thin-shape crossover separately.
+Performance Shaders frameworks. Measure the shape and layout crossover with
+`cargo bench --bench metal_gemm --features metal,sme -- --require-metal --crossover`.
+Use `--shape 256x4096x1024 --backend metal-raw --backend metal-prepared` to
+compare ordinary and prepared calls for one shape. See the [profiling guide](experiments/metal/README.md)
+for cache-pressure runs and Instruments traces.
 
 ## Verify and benchmark
 

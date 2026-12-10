@@ -23,7 +23,7 @@ pub use matrix::{
     Triangle,
 };
 #[cfg(feature = "metal")]
-pub use metal::{MetalGemmBackend, MetalWorkspace};
+pub use metal::{MetalGemmBackend, MetalRhs, MetalWorkspace};
 #[cfg(feature = "sme2-gemv")]
 pub use ops::GemvBackend;
 pub use ops::{GemmOptions, GemvOptions, OperationError};

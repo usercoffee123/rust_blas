@@ -4,7 +4,58 @@
 
 `MetalWorkspace` uses Apple's row-major MPS GEMM through a small Objective-C bridge. It reuses three shared staging buffers and waits for GPU completion before returning CPU output. This follows the explicit-device choice in PyTorch. GPU BLAS libraries such as cuBLAS also offer device-resident APIs, which would be a better fit for a future batched or repeated-input interface. [Apple MPS GEMM](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) · [PyTorch MPS](https://docs.pytorch.org/docs/main/notes/mps.html) · [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)
 
-### Thin shapes and repeated inputs
+### Prepared RHS and the revised crossover
+
+On the 10-core M4 MacBook Air, the right-hand copy was the best optimization
+target when B was large and reused. `prepare_rhs` adds one copy into a shared
+Metal buffer. Later calls still stage A and return C to the host. The
+immutable host view is kept for CPU fallback. Nothing is cached by slice address.
+
+| FP32 GEMM, M×N×K | Rust CPU, one worker | Ordinary Metal | Prepared Metal | B copy skipped per call |
+|---|---:|---:|---:|---:|
+| 256×4096×1024 | 4.20–4.30 ms | 3.92–3.95 ms | 3.46–3.50 ms | 16 MiB |
+| 64×4096×2048 | 2.82–2.92 ms | 2.91–2.93 ms | 2.03–2.05 ms | 32 MiB |
+| 128×4096×2048 | 5.77–5.88 ms | 4.28–4.34 ms | 3.35–3.48 ms | 32 MiB |
+| 128×8192×4096 | 23.56–24.47 ms | 10.39–16.10 ms | 4.86–5.07 ms | 128 MiB |
+
+Ranges are warmed medians in forward and reverse order. The one-time
+preparation paid back by the third warmed call for these shapes, compared with
+ordinary Metal. At 4096³ the gain was under 3%, and at 2048³ it was not
+repeatable across run orders. Preparing every RHS is not a general win.
+
+The one-worker CPU is still the comparison for dispatch. In the matched
+84-case crossover sweep, the 19 newly offloaded portable layouts were
+1.56–14.99× faster than portable Rust in the two warmed run orders. That
+includes padded 256³ and padded 16×1024×2048 and its rotations. Dense 256³
+still runs on SME when available. Against SME, ordinary Metal now takes
+some deep, wide jobs and large jobs with very narrow output, while prepared
+B brings 64×4096×2048 across the boundary. Dense 1536³ and 1664³ were less
+consistent on Metal and now stay on SME. Dense 1792³ was 1.12–1.19× faster
+on Metal in the focused retest. The wide rule near the shallower boundary
+keeps unaligned widths such as 4097 on SME.
+
+The attached CPU profile of warmed 2048³ put 489 of 525 active bridge samples
+in copies or clears. At 128×4096×2048, preparing B reduced sampled copy/clear
+stacks per call from 0.88 to 0.11 and the logical copy payload from 35 MiB
+to 3 MiB. The 2048³ matrices total 48 MiB, before the separate shared staging
+allocation, compared with 16 MiB of P-cluster CPU L2. Neither footprint nor
+CPU samples measure GPU cache residency. The Instruments GPU cache-counter
+tables were empty, so no GPU cache hit rate is reported.
+
+With a 64 MiB scratch walk before each timed call, padded 256³ was near
+parity with portable Rust. Prepared 128×4096×2048 still beat ordinary Metal
+in both orders, while 2048³ remained variable. The scratch walk adds host
+cache pressure, but can also affect scheduling between GPU calls.
+
+Run `cargo bench --bench metal_gemm --features metal,sme -- --require-metal --crossover`
+and repeat with `--reverse`. The prepared comparison uses `--backend metal-raw
+--backend metal-prepared` and repeatable `--shape` flags. See the
+[profiling guide](experiments/metal/README.md). The local
+[timing CSVs](target/metal-iteration/) include both orders and the baseline
+from `540bc0b`. The default, Metal-only, combined native, and device-required
+tests passed. Nine focused backend selections were also checked on the device.
+
+### Previous thin-shape and repeated-input experiments
 
 The 57-case thin-shape sweep ran in both orders with explicit CPU limits of one and four workers. The 18 newly routed padded or transposed shapes, including 32×32×65536, were 3.13–13.60× faster than one-worker portable Rust. All 228 routing comparisons selected the expected backend. The workspace's own CPU fallback always uses one worker, and the four-worker baseline still lost on all 18 shapes, with the closest case near parity. Dense SME routing did not change. These rows average the two warmed single-worker medians.
 
