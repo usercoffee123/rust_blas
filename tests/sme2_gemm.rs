@@ -80,7 +80,7 @@ fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
 fn dgemm_all_transposes_and_strides_preserve_padding() {
     let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
     let mut workspace = GemmWorkspace::prefer_sme();
-    for (m, n, k) in [(35, 43, 37), (73, 131, 67)] {
+    for (m, n, k) in [(35, 43, 37), (73, 131, 67), (128, 137, 64)] {
         for op_a in [Transpose::None, Transpose::Transpose] {
             for op_b in [Transpose::None, Transpose::ConjugateTranspose] {
                 let (ar, ac) = if op_a == Transpose::None {
@@ -95,7 +95,8 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                 };
                 let (lda, ldb, ldc) = (ac + 5, bc + 3, n + 7);
                 let fixture = |r, cols, ld, factor| {
-                    let mut storage = vec![f64::NAN; r * ld];
+                    // Views need not have padding after their last row.
+                    let mut storage = vec![f64::NAN; (r - 1) * ld + cols];
                     for i in 0..r {
                         for j in 0..cols {
                             storage[i * ld + j] = (((i * factor + j * 11) % 59) as f64 - 29.) / 59.;
@@ -107,7 +108,7 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                 let b = fixture(br, bc, ldb, 13);
                 let av = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
                 let bv = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
-                for (alpha, beta) in [(1., 0.), (0.73, 0.), (0.73, -0.41)] {
+                for (alpha, beta) in [(1., 0.), (0.73, 0.), (1., 1.), (0.73, -0.41)] {
                     let mut c = fixture(m, n, ldc, 19);
                     if beta == 0. {
                         c.fill(f64::NAN);
@@ -141,7 +142,7 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                             GemmBackend::Portable
                         }
                     );
-                    for (actual, expected) in c.chunks_exact(ldc).zip(expected.chunks_exact(ldc)) {
+                    for (actual, expected) in c.chunks(ldc).zip(expected.chunks(ldc)) {
                         assert!(actual[n..].iter().all(|x| x.is_nan()));
                         for (x, y) in actual[..n].iter().zip(&expected[..n]) {
                             assert!((x - y).abs() <= 1e-12 * (1. + y.abs()));
@@ -150,5 +151,57 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn dgemm_scaled_output_above_scratch_cap_keeps_native_tail() {
+    if !Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
+        return;
+    }
+    // The output exceeds 4 MiB. A maximal 240-row slab would leave only
+    // 17 rows, below the native kernel's minimum. Both slabs must stay native.
+    let (m, n, k) = (257, 2049, 32);
+    let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
+    let left = |i| (i % 7) as f64 - 3.;
+    let right = |j| (j % 5) as f64 - 2.;
+    let a: Vec<_> = (0..k * lda)
+        .map(|p| if p % lda < m { left(p % lda) } else { f64::NAN })
+        .collect();
+    let b: Vec<_> = (0..n * ldb)
+        .map(|p| {
+            if p % ldb < k {
+                right(p / ldb)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let mut c = vec![f64::NAN; (m - 1) * ldc + n];
+    for (i, row) in c.chunks_mut(ldc).enumerate() {
+        row[..n].fill(i as f64);
+    }
+    let options = GemmOptions {
+        alpha: 1.25,
+        beta: -0.5,
+        op_a: Transpose::Transpose,
+        op_b: Transpose::Transpose,
+    };
+    assert_eq!(
+        GemmWorkspace::prefer_sme()
+            .mul_mat_into_with(
+                MatrixRef::with_stride(&a, k, m, lda).unwrap(),
+                MatrixRef::with_stride(&b, n, k, ldb).unwrap(),
+                MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                options,
+            )
+            .unwrap(),
+        GemmBackend::Sme
+    );
+    for (i, row) in c.chunks(ldc).enumerate() {
+        for (j, &x) in row[..n].iter().enumerate() {
+            assert_eq!(x, 1.25 * k as f64 * left(i) * right(j) - 0.5 * i as f64);
+        }
+        assert!(row[n..].iter().all(|x| x.is_nan()));
     }
 }

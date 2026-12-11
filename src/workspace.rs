@@ -356,21 +356,28 @@ impl GemmWorkspace {
             }
         }
         #[cfg(feature = "sme2-gemm")]
-        if let Some(slab_rows) = self
+        if let Some((slab_rows, balance_tail)) = self
             .apple
             .as_ref()
-            .and_then(|apple| apple.f64_slab_rows(size, options.alpha))
+            .and_then(|apple| apple.f64_slab_rows(size, options))
         {
             let m = size.m;
             let mut out = out;
             let mut backend = None;
-            for start in (0..m).step_by(slab_rows) {
-                let rows = (m - start).min(slab_rows);
+            let mut start = 0;
+            while start < m {
+                let remaining = m - start;
+                let rows = if balance_tail && remaining > slab_rows && remaining - slab_rows < 32 {
+                    remaining / 32 * 16
+                } else {
+                    remaining.min(slab_rows)
+                };
                 let (tile, rest) = out.into_split_rows(rows);
                 out = rest;
                 let ar = operand_rows(a, options.op_a, start..start + rows);
                 let used = self.multiply_f64_checked(size.with_rows(rows), ar, b, tile, options);
                 backend = merge_reports(backend, Some(used));
+                start += rows;
             }
             return backend.unwrap_or(GemmBackend::Portable);
         }

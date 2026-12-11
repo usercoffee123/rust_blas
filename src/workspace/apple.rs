@@ -7,6 +7,9 @@ use crate::sme::Sme;
 #[cfg(feature = "sme2-gemm")]
 use crate::{GemmOptions, Transpose};
 
+#[cfg(feature = "sme2-gemm")]
+const MAX_F64_PRODUCT_ELEMENTS: usize = 4 * 1024 * 1024 / size_of::<f64>();
+
 pub(super) struct AppleGemm {
     sme: Sme,
     a_f32: Vec<f32>,
@@ -15,6 +18,8 @@ pub(super) struct AppleGemm {
     a_f64: Vec<f64>,
     #[cfg(feature = "sme2-gemm")]
     b_f64: Vec<f64>,
+    #[cfg(feature = "sme2-gemm")]
+    product_f64: Vec<f64>,
 }
 
 impl AppleGemm {
@@ -31,6 +36,8 @@ impl AppleGemm {
             a_f64: Vec::new(),
             #[cfg(feature = "sme2-gemm")]
             b_f64: Vec::new(),
+            #[cfg(feature = "sme2-gemm")]
+            product_f64: Vec::new(),
         }
     }
 
@@ -137,14 +144,30 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn f64_slab_rows(&self, size: GemmSize, alpha: f64) -> Option<usize> {
+    pub(super) fn f64_slab_rows(
+        &self,
+        size: GemmSize,
+        options: GemmOptions<f64>,
+    ) -> Option<(usize, bool)> {
+        if options.alpha == 0. || !self.supports_f64(size) {
+            return None;
+        }
         // Keep packed A within a few MiB rather than scanning the whole
         // operand for every output column tile.
-        (alpha != 0.
-            && size.m > 512
-            && size.m.saturating_mul(size.k) >= 1024 * 1024
-            && self.supports_f64(size))
-        .then_some(384)
+        let rows = if size.m > 512 && size.m.saturating_mul(size.k) >= 1024 * 1024 {
+            384
+        } else {
+            size.m
+        };
+        if options.beta != 0. {
+            let limit = MAX_F64_PRODUCT_ELEMENTS / size.n;
+            if rows > limit && limit >= 64 {
+                // Give the driver two native-sized tiles to share a short
+                // tail, rather than sending those last rows to portable GEMM.
+                return Some((limit / 16 * 16, true));
+            }
+        }
+        (rows < size.m).then_some((rows, false))
     }
 
     /// Returns false without writing output when the SME2 kernel cannot run.
@@ -170,29 +193,72 @@ impl AppleGemm {
         ) else {
             return false;
         };
+        if !grow(&mut self.a_f64, alen) || !grow(&mut self.b_f64, blen) {
+            return false;
+        }
+        let sme = &self.sme;
+        let a_scratch = &mut self.a_f64[..alen];
+        let b_scratch = &mut self.b_f64[..blen];
+        let mut run = |alpha, beta, c: &mut [f64], ldc| {
+            sme.try_dgemm_strided(
+                m,
+                n,
+                k,
+                alpha,
+                a.backing_slice(),
+                b.backing_slice(),
+                beta,
+                c,
+                a_scratch,
+                b_scratch,
+                a.row_stride(),
+                b.row_stride(),
+                ldc,
+                ta,
+                tb,
+            )
+            .unwrap_or(false)
+        };
+        let GemmOptions { alpha, beta, .. } = options;
         let ldc = out.row_stride();
-        grow(&mut self.a_f64, alen)
-            && grow(&mut self.b_f64, blen)
-            && self
-                .sme
-                .try_dgemm_strided(
-                    m,
-                    n,
-                    k,
-                    options.alpha,
-                    a.backing_slice(),
-                    b.backing_slice(),
-                    options.beta,
-                    out.backing_slice_mut(),
-                    &mut self.a_f64[..alen],
-                    &mut self.b_f64[..blen],
-                    a.row_stride(),
-                    b.row_stride(),
-                    ldc,
-                    ta,
-                    tb,
-                )
-                .unwrap_or(false)
+        if beta == 0. {
+            if alpha != 1. && m.saturating_mul(n) < 64 * 64 {
+                return run(alpha, beta, out.backing_slice_mut(), ldc);
+            }
+            if !run(1., 0., out.backing_slice_mut(), ldc) {
+                return false;
+            }
+            if alpha != 1. {
+                for i in 0..m {
+                    for x in out.row_mut(i) {
+                        *x *= alpha;
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Store the complete inner product directly from ZA, then scale and
+        // add C outside streaming mode. Retain the in-kernel path for large
+        // outputs or if the reusable temporary cannot be allocated.
+        if let Some(len) = m
+            .checked_mul(n)
+            .filter(|&len| len <= MAX_F64_PRODUCT_ELEMENTS)
+        {
+            if grow(&mut self.product_f64, len) {
+                let product = &mut self.product_f64[..len];
+                if !run(1., 0., product, n) {
+                    return false;
+                }
+                for (i, row) in product.chunks_exact(n).enumerate() {
+                    for (c, &x) in out.row_mut(i).iter_mut().zip(row) {
+                        *c = alpha * x + beta * *c;
+                    }
+                }
+                return true;
+            }
+        }
+        run(alpha, beta, out.backing_slice_mut(), ldc)
     }
 }
 
