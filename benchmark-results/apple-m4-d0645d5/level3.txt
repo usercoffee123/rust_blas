@@ -1,0 +1,94 @@
+OpenBLAS: OpenBLAS 0.3.34.dev NO_LAPACK NO_LAPACKE NO_AFFINITY VORTEXM4 MAX_THREADS=10 (single-threaded)
+Level 3 medians of three samples. Triangular timings include RHS reset.
+
+m=32, k=32, n=32, iterations=128
+    sgemm NN: Rust   26.87 GFLOP/s | CBLAS  473.72 GFLOP/s | Rust / CBLAS time  17.63x
+    sgemm NT: Rust   18.39 GFLOP/s | CBLAS  278.07 GFLOP/s | Rust / CBLAS time  15.12x
+    sgemm TN: Rust   28.51 GFLOP/s | CBLAS  370.10 GFLOP/s | Rust / CBLAS time  12.98x
+    sgemm TT: Rust   28.86 GFLOP/s | CBLAS  296.07 GFLOP/s | Rust / CBLAS time  10.26x
+    dgemm NN: Rust   15.60 GFLOP/s | CBLAS  160.80 GFLOP/s | Rust / CBLAS time  10.31x
+    dgemm NT: Rust   11.28 GFLOP/s | CBLAS  136.86 GFLOP/s | Rust / CBLAS time  12.14x
+    dgemm TN: Rust   16.09 GFLOP/s | CBLAS  214.86 GFLOP/s | Rust / CBLAS time  13.36x
+    dgemm TT: Rust   18.72 GFLOP/s | CBLAS  171.20 GFLOP/s | Rust / CBLAS time   9.14x
+    cgemm NN: Rust   69.25 GFLOP/s | CBLAS  183.82 GFLOP/s | Rust / CBLAS time   2.65x
+    cgemm NT: Rust   67.22 GFLOP/s | CBLAS  134.82 GFLOP/s | Rust / CBLAS time   2.01x
+    cgemm TN: Rust   67.50 GFLOP/s | CBLAS  136.38 GFLOP/s | Rust / CBLAS time   2.02x
+    cgemm TT: Rust   61.31 GFLOP/s | CBLAS  135.30 GFLOP/s | Rust / CBLAS time   2.21x
+    zgemm NN: Rust   37.46 GFLOP/s | CBLAS   90.43 GFLOP/s | Rust / CBLAS time   2.41x
+    zgemm NT: Rust   38.09 GFLOP/s | CBLAS   83.06 GFLOP/s | Rust / CBLAS time   2.18x
+    zgemm TN: Rust   38.47 GFLOP/s | CBLAS   86.83 GFLOP/s | Rust / CBLAS time   2.26x
+    zgemm TT: Rust   35.79 GFLOP/s | CBLAS   82.48 GFLOP/s | Rust / CBLAS time   2.30x
+       dsymm: Rust   15.11 GFLOP/s | CBLAS   83.89 GFLOP/s | Rust / CBLAS time   5.55x
+       zhemm: Rust   38.54 GFLOP/s | CBLAS   84.46 GFLOP/s | Rust / CBLAS time   2.19x
+       dsyrk: Rust   10.11 GFLOP/s | CBLAS   21.90 GFLOP/s | Rust / CBLAS time   2.17x
+      dsyr2k: Rust   10.57 GFLOP/s | CBLAS   23.95 GFLOP/s | Rust / CBLAS time   2.27x
+       zherk: Rust   21.17 GFLOP/s | CBLAS   32.94 GFLOP/s | Rust / CBLAS time   1.56x
+      zher2k: Rust   21.42 GFLOP/s | CBLAS   45.37 GFLOP/s | Rust / CBLAS time   2.12x
+       dtrmm: Rust   27.50 GFLOP/s | CBLAS   33.19 GFLOP/s | Rust / CBLAS time   1.21x
+ dtrmm right: Rust   12.34 GFLOP/s | CBLAS   32.80 GFLOP/s | Rust / CBLAS time   2.66x
+       dtrsm: Rust   28.70 GFLOP/s | CBLAS   13.22 GFLOP/s | Rust / CBLAS time   0.46x
+ dtrsm right: Rust   12.39 GFLOP/s | CBLAS   11.10 GFLOP/s | Rust / CBLAS time   0.90x
+
+m=127, k=65, n=129, iterations=7
+    sgemm NN: Rust   46.70 GFLOP/s | CBLAS 1111.17 GFLOP/s | Rust / CBLAS time  23.79x
+    sgemm NT: Rust   45.11 GFLOP/s | CBLAS  964.39 GFLOP/s | Rust / CBLAS time  21.38x
+    sgemm TN: Rust   46.53 GFLOP/s | CBLAS 1132.26 GFLOP/s | Rust / CBLAS time  24.33x
+    sgemm TT: Rust   45.01 GFLOP/s | CBLAS 1037.12 GFLOP/s | Rust / CBLAS time  23.04x
+    dgemm NN: Rust   31.96 GFLOP/s | CBLAS  345.03 GFLOP/s | Rust / CBLAS time  10.80x
+    dgemm NT: Rust   31.47 GFLOP/s | CBLAS  346.04 GFLOP/s | Rust / CBLAS time  11.00x
+    dgemm TN: Rust   30.55 GFLOP/s | CBLAS  417.51 GFLOP/s | Rust / CBLAS time  13.67x
+    dgemm TT: Rust   29.50 GFLOP/s | CBLAS  382.27 GFLOP/s | Rust / CBLAS time  12.96x
+    cgemm NN: Rust   77.83 GFLOP/s | CBLAS  384.94 GFLOP/s | Rust / CBLAS time   4.95x
+    cgemm NT: Rust   72.23 GFLOP/s | CBLAS  384.84 GFLOP/s | Rust / CBLAS time   5.33x
+    cgemm TN: Rust   76.33 GFLOP/s | CBLAS  367.36 GFLOP/s | Rust / CBLAS time   4.81x
+    cgemm TT: Rust   73.14 GFLOP/s | CBLAS  363.07 GFLOP/s | Rust / CBLAS time   4.96x
+    zgemm NN: Rust   40.34 GFLOP/s | CBLAS  167.79 GFLOP/s | Rust / CBLAS time   4.16x
+    zgemm NT: Rust   39.71 GFLOP/s | CBLAS  167.47 GFLOP/s | Rust / CBLAS time   4.22x
+    zgemm TN: Rust   39.63 GFLOP/s | CBLAS  167.35 GFLOP/s | Rust / CBLAS time   4.22x
+    zgemm TT: Rust   39.17 GFLOP/s | CBLAS  166.19 GFLOP/s | Rust / CBLAS time   4.24x
+
+m=256, k=256, n=256, iterations=3
+    sgemm NN: Rust   72.18 GFLOP/s | CBLAS 1741.82 GFLOP/s | Rust / CBLAS time  24.13x
+    sgemm NT: Rust   68.48 GFLOP/s | CBLAS 1652.47 GFLOP/s | Rust / CBLAS time  24.13x
+    sgemm TN: Rust   72.33 GFLOP/s | CBLAS 1815.09 GFLOP/s | Rust / CBLAS time  25.09x
+    sgemm TT: Rust   70.56 GFLOP/s | CBLAS 1674.23 GFLOP/s | Rust / CBLAS time  23.73x
+    dgemm NN: Rust   42.99 GFLOP/s | CBLAS  474.64 GFLOP/s | Rust / CBLAS time  11.04x
+    dgemm NT: Rust   41.09 GFLOP/s | CBLAS  456.44 GFLOP/s | Rust / CBLAS time  11.11x
+    dgemm TN: Rust   42.64 GFLOP/s | CBLAS  473.80 GFLOP/s | Rust / CBLAS time  11.11x
+    dgemm TT: Rust   40.64 GFLOP/s | CBLAS  455.83 GFLOP/s | Rust / CBLAS time  11.22x
+    cgemm NN: Rust   86.27 GFLOP/s | CBLAS  960.41 GFLOP/s | Rust / CBLAS time  11.13x
+    cgemm NT: Rust   84.16 GFLOP/s | CBLAS  954.72 GFLOP/s | Rust / CBLAS time  11.34x
+    cgemm TN: Rust   83.80 GFLOP/s | CBLAS  971.22 GFLOP/s | Rust / CBLAS time  11.59x
+    cgemm TT: Rust   82.30 GFLOP/s | CBLAS  963.67 GFLOP/s | Rust / CBLAS time  11.71x
+    zgemm NN: Rust   42.72 GFLOP/s | CBLAS  308.94 GFLOP/s | Rust / CBLAS time   7.23x
+    zgemm NT: Rust   42.32 GFLOP/s | CBLAS  311.42 GFLOP/s | Rust / CBLAS time   7.36x
+    zgemm TN: Rust   42.31 GFLOP/s | CBLAS  307.90 GFLOP/s | Rust / CBLAS time   7.28x
+    zgemm TT: Rust   41.82 GFLOP/s | CBLAS  306.81 GFLOP/s | Rust / CBLAS time   7.34x
+       dsymm: Rust   36.53 GFLOP/s | CBLAS  289.19 GFLOP/s | Rust / CBLAS time   7.92x
+       zhemm: Rust   42.76 GFLOP/s | CBLAS  309.84 GFLOP/s | Rust / CBLAS time   7.25x
+       dsyrk: Rust   14.05 GFLOP/s | CBLAS  201.74 GFLOP/s | Rust / CBLAS time  14.36x
+      dsyr2k: Rust   14.13 GFLOP/s | CBLAS  270.63 GFLOP/s | Rust / CBLAS time  19.16x
+       zherk: Rust   21.52 GFLOP/s | CBLAS  285.02 GFLOP/s | Rust / CBLAS time  13.25x
+      zher2k: Rust   21.78 GFLOP/s | CBLAS  284.90 GFLOP/s | Rust / CBLAS time  13.08x
+       dtrmm: Rust   33.35 GFLOP/s | CBLAS  209.13 GFLOP/s | Rust / CBLAS time   6.27x
+ dtrmm right: Rust   25.72 GFLOP/s | CBLAS  260.95 GFLOP/s | Rust / CBLAS time  10.15x
+       dtrsm: Rust   32.56 GFLOP/s | CBLAS  137.28 GFLOP/s | Rust / CBLAS time   4.22x
+ dtrsm right: Rust   25.37 GFLOP/s | CBLAS  128.52 GFLOP/s | Rust / CBLAS time   5.07x
+
+m=512, k=512, n=512, iterations=3
+    sgemm NN: Rust   72.91 GFLOP/s | CBLAS 1805.28 GFLOP/s | Rust / CBLAS time  24.76x
+    sgemm NT: Rust   69.90 GFLOP/s | CBLAS 1734.80 GFLOP/s | Rust / CBLAS time  24.82x
+    sgemm TN: Rust   72.19 GFLOP/s | CBLAS 1772.34 GFLOP/s | Rust / CBLAS time  24.55x
+    sgemm TT: Rust   70.70 GFLOP/s | CBLAS 1732.93 GFLOP/s | Rust / CBLAS time  24.51x
+    dgemm NN: Rust   43.22 GFLOP/s | CBLAS  487.45 GFLOP/s | Rust / CBLAS time  11.28x
+    dgemm NT: Rust   42.80 GFLOP/s | CBLAS  477.51 GFLOP/s | Rust / CBLAS time  11.16x
+    dgemm TN: Rust   40.45 GFLOP/s | CBLAS  474.71 GFLOP/s | Rust / CBLAS time  11.74x
+    dgemm TT: Rust   41.36 GFLOP/s | CBLAS  474.06 GFLOP/s | Rust / CBLAS time  11.46x
+    cgemm NN: Rust   79.29 GFLOP/s | CBLAS 1267.95 GFLOP/s | Rust / CBLAS time  15.99x
+    cgemm NT: Rust   78.68 GFLOP/s | CBLAS 1263.72 GFLOP/s | Rust / CBLAS time  16.06x
+    cgemm TN: Rust   80.74 GFLOP/s | CBLAS 1272.54 GFLOP/s | Rust / CBLAS time  15.76x
+    cgemm TT: Rust   77.22 GFLOP/s | CBLAS 1268.34 GFLOP/s | Rust / CBLAS time  16.42x
+    zgemm NN: Rust   40.01 GFLOP/s | CBLAS  379.93 GFLOP/s | Rust / CBLAS time   9.50x
+    zgemm NT: Rust   39.43 GFLOP/s | CBLAS  386.41 GFLOP/s | Rust / CBLAS time   9.80x
+    zgemm TN: Rust   39.27 GFLOP/s | CBLAS  379.43 GFLOP/s | Rust / CBLAS time   9.66x
+    zgemm TT: Rust   38.52 GFLOP/s | CBLAS  373.93 GFLOP/s | Rust / CBLAS time   9.71x

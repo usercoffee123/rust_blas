@@ -1,0 +1,11 @@
+recording,backend,p_samples,p_running_fraction,ipc,estimated_instructions_per_call,estimated_walks_per_call,ARM_L1D_CACHE_REFILL_per_1000_inst,L1D_CACHE_MISS_LD_per_1000_inst,L1D_TLB_MISS_per_1000_inst,L2_TLB_MISS_DATA_per_1000_inst,MMU_TABLE_WALK_DATA_per_1000_inst,top_running_leaf,top_leaf_p_fraction
+pmu-complex-512,portable,4481,0.99578,5.739,643065553,5253.974,5.16233,40.94530,4.81923,0.00816,0.00817,_RINvNtCsgGEwTzeWwvI_9blas_rust4gemm8gemm_c64Kj80_EB4_,0.97255
+pmu-complex-513,portable,4481,0.99666,4.093,1163921374,11788.616,2.67594,18.71974,0.72688,0.01012,0.01013,_RNvMNtNtCsjSAAZcmtVt9_4core3ptr7mut_ptrONtNtCsgGEwTzeWwvI_9blas_rust7complex9Complex643addCsbYrQ4DekuQf_12parity_probe,0.69047
+pmu-dot-adjacent,strided,4414,0.98176,0.758,48170,8014.353,165.86711,194.01747,2109.51773,166.37719,166.37751,_RNvXs_NtNtCsgGEwTzeWwvI_9blas_rust4real1dINtNtB8_7strided7StrideddENtNtB8_6vector6Vector3dot,0.64681
+pmu-dot-page,strided,4482,0.99622,0.491,50003,8323.353,168.26574,360.87976,2691.02197,166.45630,166.45651,_RNvXs_NtNtCsgGEwTzeWwvI_9blas_rust4real1dINtNtB8_7strided7StrideddENtNtB8_6vector6Vector3dot,0.67425
+pmu-gemv-openblas,openblas,4500,1.00000,2.066,91856,0.357,0.39525,0.00411,81.24658,0.00385,0.00389,gvn_sme2,0.97289
+pmu-gemv-portable,portable,4474,0.99533,4.367,1606441,24.599,16.14111,168.93479,0.41555,0.01529,0.01531,_RNvNtCsgGEwTzeWwvI_9blas_rust4simd19gemv_transposed_f64,0.99821
+pmu-gemv-sme2,sme2,4500,1.00000,2.212,90050,0.329,0.00088,0.00264,78.80761,0.00361,0.00365,unresolved native PC,0.07133
+pmu-tall-dense,native,4500,1.00000,1.244,958488110,97295.936,0.00008,0.00020,8.93755,0.10279,0.10151,blas_sme2_dgemm_strided,1.00000
+pmu-tall-openblas,openblas,4501,1.00000,1.332,646630729,31707.869,0.00010,47.03757,6.21633,0.04901,0.04904,s2_k_1_8_0,0.85648
+pmu-tall-padded,native,4416,0.98549,0.828,822423530,142300.371,0.00014,0.00034,134.40629,0.17458,0.17303,blas_sme2_dgemm_strided,1.00000

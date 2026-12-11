@@ -1,0 +1,377 @@
+Rust BLAS-1 vs OpenBLAS 0.3.34.dev NO_LAPACK NO_LAPACKE NO_AFFINITY VORTEXM4 MAX_THREADS=10 (single-threaded; median of 3 samples)
+
+size=256, iterations=31250
+            s axpy: Rust    0.132 ns/element | OpenBLAS    0.154 | 0.86x
+            s copy: Rust    0.092 ns/element | OpenBLAS    0.148 | 0.62x
+            s swap: Rust    0.127 ns/element | OpenBLAS    0.160 | 0.80x
+            s scal: Rust    0.078 ns/element | OpenBLAS    0.069 | 1.13x
+             s dot: Rust    0.071 ns/element | OpenBLAS    0.086 | 0.82x
+            s asum: Rust    0.049 ns/element | OpenBLAS    0.051 | 0.97x
+            s nrm2: Rust    0.781 ns/element | OpenBLAS    0.791 | 0.99x
+           s iamax: Rust    0.057 ns/element | OpenBLAS    0.116 | 0.49x
+             s rot: Rust    0.096 ns/element | OpenBLAS    0.072 | 1.34x
+            s rotg: Rust    1.472 ns/element | OpenBLAS    3.817 | 0.39x
+            s rotm: Rust    0.086 ns/element | OpenBLAS    0.072 | 1.19x
+           s rotmg: Rust    1.187 ns/element | OpenBLAS    3.906 | 0.30x
+            d axpy: Rust    0.094 ns/element | OpenBLAS    0.096 | 0.98x
+            d copy: Rust    0.077 ns/element | OpenBLAS    0.140 | 0.55x
+            d swap: Rust    0.131 ns/element | OpenBLAS    0.196 | 0.67x
+            d scal: Rust    0.075 ns/element | OpenBLAS    0.070 | 1.07x
+             d dot: Rust    0.094 ns/element | OpenBLAS    0.103 | 0.91x
+            d asum: Rust    0.061 ns/element | OpenBLAS    0.062 | 0.98x
+            d nrm2: Rust    0.754 ns/element | OpenBLAS    0.743 | 1.01x
+           d iamax: Rust    0.088 ns/element | OpenBLAS    0.113 | 0.78x
+             d rot: Rust    0.194 ns/element | OpenBLAS    0.156 | 1.24x
+            d rotg: Rust    1.842 ns/element | OpenBLAS    3.634 | 0.51x
+            d rotm: Rust    0.148 ns/element | OpenBLAS    0.133 | 1.11x
+           d rotmg: Rust    1.831 ns/element | OpenBLAS    4.365 | 0.42x
+            sdsdot: Rust    0.121 ns/element | OpenBLAS    0.132 | 0.91x
+             dsdot: Rust    0.121 ns/element | OpenBLAS    0.129 | 0.94x
+            c axpy: Rust    0.214 ns/element | OpenBLAS    0.192 | 1.12x
+            c copy: Rust    0.085 ns/element | OpenBLAS    0.144 | 0.59x
+            c swap: Rust    0.135 ns/element | OpenBLAS    3.944 | 0.03x
+            c scal: Rust    0.143 ns/element | OpenBLAS    0.153 | 0.94x
+       c real-scal: Rust    0.083 ns/element | OpenBLAS    0.153 | 0.54x
+            c dotu: Rust    0.166 ns/element | OpenBLAS    0.152 | 1.09x
+            c dotc: Rust    0.166 ns/element | OpenBLAS    0.153 | 1.09x
+            c asum: Rust    0.063 ns/element | OpenBLAS    0.065 | 0.97x
+            c nrm2: Rust    1.312 ns/element | OpenBLAS    1.519 | 0.86x
+           c iamax: Rust    0.141 ns/element | OpenBLAS    0.114 | 1.23x
+             c rot: Rust    0.193 ns/element | OpenBLAS    0.138 | 1.40x
+            c rotg: Rust    1.033 ns/element | OpenBLAS    4.192 | 0.25x
+            z axpy: Rust    0.435 ns/element | OpenBLAS    0.346 | 1.26x
+            z copy: Rust    0.151 ns/element | OpenBLAS    0.271 | 0.56x
+            z swap: Rust    0.255 ns/element | OpenBLAS    0.380 | 0.67x
+            z scal: Rust    0.301 ns/element | OpenBLAS    0.308 | 0.98x
+       z real-scal: Rust    0.145 ns/element | OpenBLAS    0.310 | 0.47x
+            z dotu: Rust    0.371 ns/element | OpenBLAS    0.286 | 1.30x
+            z dotc: Rust    0.371 ns/element | OpenBLAS    0.285 | 1.30x
+            z asum: Rust    0.123 ns/element | OpenBLAS    0.123 | 1.00x
+            z nrm2: Rust    1.326 ns/element | OpenBLAS    1.516 | 0.87x
+           z iamax: Rust    0.185 ns/element | OpenBLAS    0.146 | 1.27x
+             z rot: Rust    0.381 ns/element | OpenBLAS    0.267 | 1.43x
+            z rotg: Rust    1.644 ns/element | OpenBLAS    4.168 | 0.39x
+
+size=16384, iterations=488
+            s axpy: Rust    0.045 ns/element | OpenBLAS    0.078 | 0.57x
+            s copy: Rust    0.032 ns/element | OpenBLAS    0.066 | 0.49x
+            s swap: Rust    0.069 ns/element | OpenBLAS    0.159 | 0.43x
+            s scal: Rust    0.032 ns/element | OpenBLAS    0.038 | 0.84x
+             s dot: Rust    0.047 ns/element | OpenBLAS    0.052 | 0.89x
+            s asum: Rust    0.030 ns/element | OpenBLAS    0.031 | 0.95x
+            s nrm2: Rust    0.780 ns/element | OpenBLAS    0.874 | 0.89x
+           s iamax: Rust    0.042 ns/element | OpenBLAS    0.032 | 1.31x
+             s rot: Rust    0.093 ns/element | OpenBLAS    0.073 | 1.27x
+            s rotg: Rust    1.449 ns/element | OpenBLAS    3.999 | 0.36x
+            s rotm: Rust    0.067 ns/element | OpenBLAS    0.064 | 1.03x
+           s rotmg: Rust    1.309 ns/element | OpenBLAS    3.880 | 0.34x
+            d axpy: Rust    0.158 ns/element | OpenBLAS    0.172 | 0.92x
+            d copy: Rust    0.065 ns/element | OpenBLAS    0.119 | 0.54x
+            d swap: Rust    0.211 ns/element | OpenBLAS    0.425 | 0.50x
+            d scal: Rust    0.069 ns/element | OpenBLAS    0.072 | 0.96x
+             d dot: Rust    0.131 ns/element | OpenBLAS    0.142 | 0.93x
+            d asum: Rust    0.061 ns/element | OpenBLAS    0.061 | 1.00x
+            d nrm2: Rust    0.694 ns/element | OpenBLAS    0.870 | 0.80x
+           d iamax: Rust    0.075 ns/element | OpenBLAS    0.066 | 1.13x
+             d rot: Rust    0.222 ns/element | OpenBLAS    0.268 | 0.83x
+            d rotg: Rust    1.810 ns/element | OpenBLAS    3.621 | 0.50x
+            d rotm: Rust    0.221 ns/element | OpenBLAS    0.217 | 1.01x
+           d rotmg: Rust    1.860 ns/element | OpenBLAS    4.395 | 0.42x
+            sdsdot: Rust    0.121 ns/element | OpenBLAS    0.177 | 0.69x
+             dsdot: Rust    0.122 ns/element | OpenBLAS    0.164 | 0.74x
+            c axpy: Rust    0.215 ns/element | OpenBLAS    0.201 | 1.07x
+            c copy: Rust    0.065 ns/element | OpenBLAS    0.121 | 0.53x
+            c swap: Rust    0.207 ns/element | OpenBLAS    0.374 | 0.55x
+            c scal: Rust    0.152 ns/element | OpenBLAS    0.155 | 0.98x
+       c real-scal: Rust    0.067 ns/element | OpenBLAS    0.155 | 0.43x
+            c dotu: Rust    0.155 ns/element | OpenBLAS    0.143 | 1.08x
+            c dotc: Rust    0.155 ns/element | OpenBLAS    0.144 | 1.07x
+            c asum: Rust    0.061 ns/element | OpenBLAS    0.061 | 1.00x
+            c nrm2: Rust    1.364 ns/element | OpenBLAS    1.987 | 0.69x
+           c iamax: Rust    0.071 ns/element | OpenBLAS    0.063 | 1.13x
+             c rot: Rust    0.220 ns/element | OpenBLAS    0.219 | 1.00x
+            c rotg: Rust    1.025 ns/element | OpenBLAS    4.355 | 0.24x
+            z axpy: Rust    0.431 ns/element | OpenBLAS    0.369 | 1.17x
+            z copy: Rust    0.197 ns/element | OpenBLAS    0.261 | 0.76x
+            z swap: Rust    0.418 ns/element | OpenBLAS    0.778 | 0.54x
+            z scal: Rust    0.307 ns/element | OpenBLAS    0.313 | 0.98x
+       z real-scal: Rust    0.216 ns/element | OpenBLAS    0.312 | 0.69x
+            z dotu: Rust    0.376 ns/element | OpenBLAS    0.289 | 1.30x
+            z dotc: Rust    0.376 ns/element | OpenBLAS    0.289 | 1.30x
+            z asum: Rust    0.137 ns/element | OpenBLAS    0.129 | 1.06x
+            z nrm2: Rust    1.294 ns/element | OpenBLAS    1.700 | 0.76x
+           z iamax: Rust    0.168 ns/element | OpenBLAS    0.138 | 1.22x
+             z rot: Rust    0.439 ns/element | OpenBLAS    0.441 | 1.00x
+            z rotg: Rust    1.451 ns/element | OpenBLAS    3.928 | 0.37x
+
+size=1048576, iterations=8
+            s axpy: Rust    0.080 ns/element | OpenBLAS    0.097 | 0.82x
+            s copy: Rust    0.046 ns/element | OpenBLAS    0.064 | 0.72x
+            s swap: Rust    0.106 ns/element | OpenBLAS    0.161 | 0.66x
+            s scal: Rust    0.053 ns/element | OpenBLAS    0.062 | 0.86x
+             s dot: Rust    0.068 ns/element | OpenBLAS    0.070 | 0.97x
+            s asum: Rust    0.034 ns/element | OpenBLAS    0.034 | 0.99x
+            s nrm2: Rust    0.682 ns/element | OpenBLAS    0.875 | 0.78x
+           s iamax: Rust    0.041 ns/element | OpenBLAS    0.037 | 1.11x
+             s rot: Rust    0.114 ns/element | OpenBLAS    0.115 | 0.99x
+            s rotg: Rust    1.452 ns/element | OpenBLAS    4.068 | 0.36x
+            s rotm: Rust    0.111 ns/element | OpenBLAS    0.111 | 0.99x
+           s rotmg: Rust    1.188 ns/element | OpenBLAS    3.970 | 0.30x
+            d axpy: Rust    0.160 ns/element | OpenBLAS    0.177 | 0.90x
+            d copy: Rust    0.096 ns/element | OpenBLAS    0.123 | 0.78x
+            d swap: Rust    0.215 ns/element | OpenBLAS    0.357 | 0.60x
+            d scal: Rust    0.110 ns/element | OpenBLAS    0.115 | 0.95x
+             d dot: Rust    0.138 ns/element | OpenBLAS    0.152 | 0.91x
+            d asum: Rust    0.071 ns/element | OpenBLAS    0.070 | 1.02x
+            d nrm2: Rust    0.686 ns/element | OpenBLAS    0.870 | 0.79x
+           d iamax: Rust    0.078 ns/element | OpenBLAS    0.076 | 1.03x
+             d rot: Rust    0.230 ns/element | OpenBLAS    0.283 | 0.82x
+            d rotg: Rust    1.804 ns/element | OpenBLAS    3.735 | 0.48x
+            d rotm: Rust    0.226 ns/element | OpenBLAS    0.226 | 1.00x
+           d rotmg: Rust    1.944 ns/element | OpenBLAS    4.425 | 0.44x
+            sdsdot: Rust    0.124 ns/element | OpenBLAS    0.168 | 0.74x
+             dsdot: Rust    0.122 ns/element | OpenBLAS    0.168 | 0.73x
+            c axpy: Rust    0.219 ns/element | OpenBLAS    0.211 | 1.04x
+            c copy: Rust    0.105 ns/element | OpenBLAS    0.122 | 0.85x
+            c swap: Rust    0.218 ns/element | OpenBLAS    0.355 | 0.61x
+            c scal: Rust    0.157 ns/element | OpenBLAS    0.157 | 1.00x
+       c real-scal: Rust    0.110 ns/element | OpenBLAS    0.155 | 0.71x
+            c dotu: Rust    0.158 ns/element | OpenBLAS    0.169 | 0.93x
+            c dotc: Rust    0.164 ns/element | OpenBLAS    0.166 | 0.98x
+            c asum: Rust    0.072 ns/element | OpenBLAS    0.070 | 1.03x
+            c nrm2: Rust    1.356 ns/element | OpenBLAS    1.706 | 0.80x
+           c iamax: Rust    0.076 ns/element | OpenBLAS    0.075 | 1.01x
+             c rot: Rust    0.231 ns/element | OpenBLAS    0.224 | 1.03x
+            c rotg: Rust    5.250 ns/element | OpenBLAS   10.500 | 0.50x
+            z axpy: Rust    0.441 ns/element | OpenBLAS    0.425 | 1.04x
+            z copy: Rust    0.280 ns/element | OpenBLAS    0.267 | 1.05x
+            z swap: Rust    0.510 ns/element | OpenBLAS    0.748 | 0.68x
+            z scal: Rust    0.326 ns/element | OpenBLAS    0.345 | 0.94x
+       z real-scal: Rust    0.231 ns/element | OpenBLAS    0.320 | 0.72x
+            z dotu: Rust    0.386 ns/element | OpenBLAS    0.340 | 1.13x
+            z dotc: Rust    0.383 ns/element | OpenBLAS    0.341 | 1.12x
+            z asum: Rust    0.174 ns/element | OpenBLAS    0.154 | 1.13x
+            z nrm2: Rust    1.349 ns/element | OpenBLAS    1.712 | 0.79x
+           z iamax: Rust    0.178 ns/element | OpenBLAS    0.151 | 1.18x
+             z rot: Rust    0.512 ns/element | OpenBLAS    0.528 | 0.97x
+            z rotg: Rust    5.250 ns/element | OpenBLAS    5.250 | 1.00x
+
+size=2097152, iterations=8
+            s axpy: Rust    0.081 ns/element | OpenBLAS    0.101 | 0.80x
+            s copy: Rust    0.053 ns/element | OpenBLAS    0.062 | 0.85x
+            s swap: Rust    0.109 ns/element | OpenBLAS    0.172 | 0.63x
+            s scal: Rust    0.051 ns/element | OpenBLAS    0.061 | 0.83x
+             s dot: Rust    0.068 ns/element | OpenBLAS    0.072 | 0.95x
+            s asum: Rust    0.036 ns/element | OpenBLAS    0.036 | 1.00x
+            s nrm2: Rust    0.705 ns/element | OpenBLAS    0.887 | 0.80x
+           s iamax: Rust    0.044 ns/element | OpenBLAS    0.039 | 1.14x
+             s rot: Rust    0.115 ns/element | OpenBLAS    0.113 | 1.02x
+            s rotg: Rust    1.348 ns/element | OpenBLAS    3.864 | 0.35x
+            s rotm: Rust    0.108 ns/element | OpenBLAS    0.104 | 1.04x
+           s rotmg: Rust    1.200 ns/element | OpenBLAS    3.856 | 0.31x
+            d axpy: Rust    0.191 ns/element | OpenBLAS    0.204 | 0.93x
+            d copy: Rust    0.142 ns/element | OpenBLAS    0.135 | 1.05x
+            d swap: Rust    0.256 ns/element | OpenBLAS    0.384 | 0.67x
+            d scal: Rust    0.113 ns/element | OpenBLAS    0.133 | 0.85x
+             d dot: Rust    0.162 ns/element | OpenBLAS    0.159 | 1.02x
+            d asum: Rust    0.080 ns/element | OpenBLAS    0.076 | 1.06x
+            d nrm2: Rust    0.689 ns/element | OpenBLAS    0.874 | 0.79x
+           d iamax: Rust    0.079 ns/element | OpenBLAS    0.078 | 1.02x
+             d rot: Rust    0.255 ns/element | OpenBLAS    0.284 | 0.90x
+            d rotg: Rust    1.810 ns/element | OpenBLAS    3.702 | 0.49x
+            d rotm: Rust    0.257 ns/element | OpenBLAS    0.262 | 0.98x
+           d rotmg: Rust    1.883 ns/element | OpenBLAS    4.574 | 0.41x
+            sdsdot: Rust    0.125 ns/element | OpenBLAS    0.176 | 0.71x
+             dsdot: Rust    0.123 ns/element | OpenBLAS    0.175 | 0.71x
+            c axpy: Rust    0.222 ns/element | OpenBLAS    0.224 | 0.99x
+            c copy: Rust    0.143 ns/element | OpenBLAS    0.136 | 1.05x
+            c swap: Rust    0.249 ns/element | OpenBLAS    0.384 | 0.65x
+            c scal: Rust    0.159 ns/element | OpenBLAS    0.160 | 0.99x
+       c real-scal: Rust    0.124 ns/element | OpenBLAS    0.161 | 0.77x
+            c dotu: Rust    0.173 ns/element | OpenBLAS    0.176 | 0.98x
+            c dotc: Rust    0.161 ns/element | OpenBLAS    0.175 | 0.92x
+            c asum: Rust    0.085 ns/element | OpenBLAS    0.074 | 1.16x
+            c nrm2: Rust    1.318 ns/element | OpenBLAS    1.716 | 0.77x
+           c iamax: Rust    0.077 ns/element | OpenBLAS    0.076 | 1.01x
+             c rot: Rust    0.256 ns/element | OpenBLAS    0.266 | 0.96x
+            c rotg: Rust    5.125 ns/element | OpenBLAS    5.250 | 0.98x
+            z axpy: Rust    0.459 ns/element | OpenBLAS    0.447 | 1.03x
+            z copy: Rust    0.303 ns/element | OpenBLAS    0.336 | 0.90x
+            z swap: Rust    0.559 ns/element | OpenBLAS    0.733 | 0.76x
+            z scal: Rust    0.329 ns/element | OpenBLAS    0.330 | 1.00x
+       z real-scal: Rust    0.271 ns/element | OpenBLAS    0.329 | 0.82x
+            z dotu: Rust    0.389 ns/element | OpenBLAS    0.393 | 0.99x
+            z dotc: Rust    0.388 ns/element | OpenBLAS    0.402 | 0.96x
+            z asum: Rust    0.196 ns/element | OpenBLAS    0.217 | 0.90x
+            z nrm2: Rust    1.385 ns/element | OpenBLAS    1.718 | 0.81x
+           z iamax: Rust    0.210 ns/element | OpenBLAS    0.215 | 0.97x
+             z rot: Rust    0.563 ns/element | OpenBLAS    0.554 | 1.02x
+            z rotg: Rust    0.000 ns/element | OpenBLAS   10.375 | 0.00x
+
+size=4194304, iterations=8
+            s axpy: Rust    0.094 ns/element | OpenBLAS    0.108 | 0.87x
+            s copy: Rust    0.063 ns/element | OpenBLAS    0.067 | 0.94x
+            s swap: Rust    0.125 ns/element | OpenBLAS    0.191 | 0.65x
+            s scal: Rust    0.057 ns/element | OpenBLAS    0.065 | 0.88x
+             s dot: Rust    0.082 ns/element | OpenBLAS    0.079 | 1.04x
+            s asum: Rust    0.042 ns/element | OpenBLAS    0.038 | 1.11x
+            s nrm2: Rust    0.702 ns/element | OpenBLAS    0.886 | 0.79x
+           s iamax: Rust    0.045 ns/element | OpenBLAS    0.040 | 1.13x
+             s rot: Rust    0.125 ns/element | OpenBLAS    0.126 | 1.00x
+            s rotg: Rust    1.473 ns/element | OpenBLAS    4.058 | 0.36x
+            s rotm: Rust    0.125 ns/element | OpenBLAS    0.125 | 1.00x
+           s rotmg: Rust    1.271 ns/element | OpenBLAS    3.962 | 0.32x
+            d axpy: Rust    0.215 ns/element | OpenBLAS    0.223 | 0.96x
+            d copy: Rust    0.151 ns/element | OpenBLAS    0.169 | 0.90x
+            d swap: Rust    0.277 ns/element | OpenBLAS    0.365 | 0.76x
+            d scal: Rust    0.130 ns/element | OpenBLAS    0.134 | 0.97x
+             d dot: Rust    0.215 ns/element | OpenBLAS    0.213 | 1.01x
+            d asum: Rust    0.099 ns/element | OpenBLAS    0.109 | 0.91x
+            d nrm2: Rust    0.668 ns/element | OpenBLAS    0.880 | 0.76x
+           d iamax: Rust    0.104 ns/element | OpenBLAS    0.109 | 0.95x
+             d rot: Rust    0.281 ns/element | OpenBLAS    0.288 | 0.98x
+            d rotg: Rust    1.847 ns/element | OpenBLAS    3.834 | 0.48x
+            d rotm: Rust    0.280 ns/element | OpenBLAS    0.278 | 1.01x
+           d rotmg: Rust    1.897 ns/element | OpenBLAS    4.450 | 0.43x
+            sdsdot: Rust    0.123 ns/element | OpenBLAS    0.183 | 0.67x
+             dsdot: Rust    0.123 ns/element | OpenBLAS    0.179 | 0.69x
+            c axpy: Rust    0.231 ns/element | OpenBLAS    0.233 | 0.99x
+            c copy: Rust    0.155 ns/element | OpenBLAS    0.167 | 0.93x
+            c swap: Rust    0.278 ns/element | OpenBLAS    0.373 | 0.74x
+            c scal: Rust    0.168 ns/element | OpenBLAS    0.167 | 1.00x
+       c real-scal: Rust    0.131 ns/element | OpenBLAS    0.165 | 0.79x
+            c dotu: Rust    0.204 ns/element | OpenBLAS    0.196 | 1.04x
+            c dotc: Rust    0.199 ns/element | OpenBLAS    0.197 | 1.01x
+            c asum: Rust    0.097 ns/element | OpenBLAS    0.107 | 0.91x
+            c nrm2: Rust    1.401 ns/element | OpenBLAS    1.722 | 0.81x
+           c iamax: Rust    0.090 ns/element | OpenBLAS    0.097 | 0.93x
+             c rot: Rust    0.280 ns/element | OpenBLAS    0.284 | 0.98x
+            c rotg: Rust    5.250 ns/element | OpenBLAS   10.375 | 0.51x
+            z axpy: Rust    0.481 ns/element | OpenBLAS    0.477 | 1.01x
+            z copy: Rust    0.324 ns/element | OpenBLAS    0.331 | 0.98x
+            z swap: Rust    0.602 ns/element | OpenBLAS    0.715 | 0.84x
+            z scal: Rust    0.334 ns/element | OpenBLAS    0.335 | 1.00x
+       z real-scal: Rust    0.303 ns/element | OpenBLAS    0.335 | 0.90x
+            z dotu: Rust    0.417 ns/element | OpenBLAS    0.438 | 0.95x
+            z dotc: Rust    0.415 ns/element | OpenBLAS    0.430 | 0.96x
+            z asum: Rust    0.224 ns/element | OpenBLAS    0.222 | 1.01x
+            z nrm2: Rust    1.357 ns/element | OpenBLAS    1.721 | 0.79x
+           z iamax: Rust    0.220 ns/element | OpenBLAS    0.220 | 1.00x
+             z rot: Rust    0.610 ns/element | OpenBLAS    0.632 | 0.97x
+            z rotg: Rust    5.250 ns/element | OpenBLAS    5.250 | 1.00x
+
+size=8388608, iterations=8
+            s axpy: Rust    0.129 ns/element | OpenBLAS    0.197 | 0.66x
+            s copy: Rust    0.087 ns/element | OpenBLAS    0.080 | 1.09x
+            s swap: Rust    0.139 ns/element | OpenBLAS    0.187 | 0.74x
+            s scal: Rust    0.065 ns/element | OpenBLAS    0.070 | 0.93x
+             s dot: Rust    0.107 ns/element | OpenBLAS    0.106 | 1.01x
+            s asum: Rust    0.050 ns/element | OpenBLAS    0.055 | 0.91x
+            s nrm2: Rust    0.744 ns/element | OpenBLAS    0.898 | 0.83x
+           s iamax: Rust    0.057 ns/element | OpenBLAS    0.059 | 0.96x
+             s rot: Rust    0.149 ns/element | OpenBLAS    0.143 | 1.04x
+            s rotg: Rust    1.500 ns/element | OpenBLAS    4.669 | 0.32x
+            s rotm: Rust    0.141 ns/element | OpenBLAS    0.139 | 1.01x
+           s rotmg: Rust    1.310 ns/element | OpenBLAS    3.962 | 0.33x
+            d axpy: Rust    0.230 ns/element | OpenBLAS    0.234 | 0.98x
+            d copy: Rust    0.164 ns/element | OpenBLAS    0.165 | 0.99x
+            d swap: Rust    0.306 ns/element | OpenBLAS    0.370 | 0.83x
+            d scal: Rust    0.150 ns/element | OpenBLAS    0.154 | 0.98x
+             d dot: Rust    0.218 ns/element | OpenBLAS    0.219 | 1.00x
+            d asum: Rust    0.111 ns/element | OpenBLAS    0.111 | 1.00x
+            d nrm2: Rust    0.693 ns/element | OpenBLAS    0.886 | 0.78x
+           d iamax: Rust    0.111 ns/element | OpenBLAS    0.111 | 1.00x
+             d rot: Rust    0.296 ns/element | OpenBLAS    0.302 | 0.98x
+            d rotg: Rust    1.689 ns/element | OpenBLAS    3.513 | 0.48x
+            d rotm: Rust    0.302 ns/element | OpenBLAS    0.301 | 1.00x
+           d rotmg: Rust    1.927 ns/element | OpenBLAS    4.422 | 0.44x
+            sdsdot: Rust    0.125 ns/element | OpenBLAS    0.182 | 0.68x
+             dsdot: Rust    0.124 ns/element | OpenBLAS    0.180 | 0.69x
+            c axpy: Rust    0.241 ns/element | OpenBLAS    0.243 | 0.99x
+            c copy: Rust    0.163 ns/element | OpenBLAS    0.165 | 0.99x
+            c swap: Rust    0.304 ns/element | OpenBLAS    0.366 | 0.83x
+            c scal: Rust    0.173 ns/element | OpenBLAS    0.168 | 1.03x
+       c real-scal: Rust    0.158 ns/element | OpenBLAS    0.168 | 0.94x
+            c dotu: Rust    0.216 ns/element | OpenBLAS    0.220 | 0.98x
+            c dotc: Rust    0.218 ns/element | OpenBLAS    0.218 | 1.00x
+            c asum: Rust    0.112 ns/element | OpenBLAS    0.120 | 0.94x
+            c nrm2: Rust    1.413 ns/element | OpenBLAS    1.724 | 0.82x
+           c iamax: Rust    0.109 ns/element | OpenBLAS    0.111 | 0.99x
+             c rot: Rust    0.292 ns/element | OpenBLAS    0.296 | 0.99x
+            c rotg: Rust    5.250 ns/element | OpenBLAS    5.250 | 1.00x
+            z axpy: Rust    0.503 ns/element | OpenBLAS    0.493 | 1.02x
+            z copy: Rust    0.337 ns/element | OpenBLAS    0.346 | 0.97x
+            z swap: Rust    0.622 ns/element | OpenBLAS    0.741 | 0.84x
+            z scal: Rust    0.353 ns/element | OpenBLAS    0.352 | 1.00x
+       z real-scal: Rust    0.344 ns/element | OpenBLAS    0.360 | 0.96x
+            z dotu: Rust    0.434 ns/element | OpenBLAS    0.440 | 0.99x
+            z dotc: Rust    0.438 ns/element | OpenBLAS    0.439 | 1.00x
+            z asum: Rust    0.225 ns/element | OpenBLAS    0.225 | 1.00x
+            z nrm2: Rust    1.431 ns/element | OpenBLAS    1.732 | 0.83x
+           z iamax: Rust    0.225 ns/element | OpenBLAS    0.227 | 0.99x
+             z rot: Rust    0.657 ns/element | OpenBLAS    0.633 | 1.04x
+            z rotg: Rust    5.250 ns/element | OpenBLAS   10.375 | 0.51x
+
+size=16777216, iterations=8
+            s axpy: Rust    0.120 ns/element | OpenBLAS    0.122 | 0.99x
+            s copy: Rust    0.084 ns/element | OpenBLAS    0.086 | 0.97x
+            s swap: Rust    0.157 ns/element | OpenBLAS    0.187 | 0.84x
+            s scal: Rust    0.076 ns/element | OpenBLAS    0.080 | 0.94x
+             s dot: Rust    0.109 ns/element | OpenBLAS    0.110 | 1.00x
+            s asum: Rust    0.055 ns/element | OpenBLAS    0.056 | 0.99x
+            s nrm2: Rust    0.736 ns/element | OpenBLAS    0.892 | 0.82x
+           s iamax: Rust    0.055 ns/element | OpenBLAS    0.055 | 0.99x
+             s rot: Rust    0.151 ns/element | OpenBLAS    0.147 | 1.03x
+            s rotg: Rust    1.473 ns/element | OpenBLAS    4.214 | 0.35x
+            s rotm: Rust    0.155 ns/element | OpenBLAS    0.150 | 1.03x
+           s rotmg: Rust    1.198 ns/element | OpenBLAS    3.902 | 0.31x
+            d axpy: Rust    0.247 ns/element | OpenBLAS    0.248 | 0.99x
+            d copy: Rust    0.172 ns/element | OpenBLAS    0.181 | 0.95x
+            d swap: Rust    0.320 ns/element | OpenBLAS    0.376 | 0.85x
+            d scal: Rust    0.166 ns/element | OpenBLAS    0.169 | 0.98x
+             d dot: Rust    0.219 ns/element | OpenBLAS    0.220 | 0.99x
+            d asum: Rust    0.113 ns/element | OpenBLAS    0.113 | 1.00x
+            d nrm2: Rust    0.706 ns/element | OpenBLAS    0.898 | 0.79x
+           d iamax: Rust    0.113 ns/element | OpenBLAS    0.113 | 1.00x
+             d rot: Rust    0.310 ns/element | OpenBLAS    0.307 | 1.01x
+            d rotg: Rust    1.846 ns/element | OpenBLAS    3.837 | 0.48x
+            d rotm: Rust    0.311 ns/element | OpenBLAS    0.311 | 1.00x
+           d rotmg: Rust    1.993 ns/element | OpenBLAS    4.430 | 0.45x
+            sdsdot: Rust    0.123 ns/element | OpenBLAS    0.178 | 0.69x
+             dsdot: Rust    0.124 ns/element | OpenBLAS    0.178 | 0.70x
+            c axpy: Rust    0.252 ns/element | OpenBLAS    0.248 | 1.01x
+            c copy: Rust    0.168 ns/element | OpenBLAS    0.172 | 0.97x
+            c swap: Rust    0.314 ns/element | OpenBLAS    0.377 | 0.83x
+            c scal: Rust    0.233 ns/element | OpenBLAS    0.177 | 1.32x
+       c real-scal: Rust    0.167 ns/element | OpenBLAS    0.181 | 0.92x
+            c dotu: Rust    0.219 ns/element | OpenBLAS    0.219 | 1.00x
+            c dotc: Rust    0.218 ns/element | OpenBLAS    0.219 | 1.00x
+            c asum: Rust    0.113 ns/element | OpenBLAS    0.113 | 1.00x
+            c nrm2: Rust    1.441 ns/element | OpenBLAS    1.731 | 0.83x
+           c iamax: Rust    0.112 ns/element | OpenBLAS    0.113 | 0.99x
+             c rot: Rust    0.311 ns/element | OpenBLAS    0.316 | 0.98x
+            c rotg: Rust    0.000 ns/element | OpenBLAS    5.250 | 0.00x
+            z axpy: Rust    0.529 ns/element | OpenBLAS    0.505 | 1.05x
+            z copy: Rust    0.352 ns/element | OpenBLAS    0.363 | 0.97x
+            z swap: Rust    0.633 ns/element | OpenBLAS    0.774 | 0.82x
+            z scal: Rust    0.377 ns/element | OpenBLAS    0.376 | 1.00x
+       z real-scal: Rust    0.351 ns/element | OpenBLAS    0.361 | 0.97x
+            z dotu: Rust    0.440 ns/element | OpenBLAS    0.439 | 1.00x
+            z dotc: Rust    0.508 ns/element | OpenBLAS    0.570 | 0.89x
+            z asum: Rust    0.240 ns/element | OpenBLAS    0.306 | 0.79x
+            z nrm2: Rust    1.421 ns/element | OpenBLAS    1.772 | 0.80x
+           z iamax: Rust    0.231 ns/element | OpenBLAS    0.237 | 0.98x
+             z rot: Rust    0.637 ns/element | OpenBLAS    0.631 | 1.01x
+            z rotg: Rust    5.250 ns/element | OpenBLAS    5.250 | 1.00x
+
+Sustained s iamax, size=16777216, target=30 s combined
+  sample 1: Rust 0.057 ns/element (5268 calls, 5.000s) | OpenBLAS 0.056 (5353 calls, 5.000s)
+  sample 2: Rust 0.056 ns/element (5324 calls, 5.000s) | OpenBLAS 0.056 (5307 calls, 5.001s)
+  sample 3: Rust 0.056 ns/element (5331 calls, 5.001s) | OpenBLAS 0.056 (5344 calls, 5.000s)
+  median: Rust 0.056 ns/element | OpenBLAS 0.056 | 1.00x
+
+Sustained s nrm2, size=16777216, target=30 s combined
+  sample 1: Rust 0.680 ns/element (439 calls, 5.009s) | OpenBLAS 0.921 (324 calls, 5.006s)
+  sample 2: Rust 0.690 ns/element (432 calls, 5.001s) | OpenBLAS 0.917 (326 calls, 5.013s)
+  sample 3: Rust 0.682 ns/element (438 calls, 5.008s) | OpenBLAS 0.959 (311 calls, 5.001s)
+  median: Rust 0.682 ns/element | OpenBLAS 0.921 | 0.74x

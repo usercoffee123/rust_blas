@@ -185,3 +185,6 @@ The default library forbids unsafe code. The portable SIMD dependency
 comparisons are outside the safe library boundary. See [current performance
 results](current.md) and the upstream [OpenBLAS](vendor/openblas),
 [BLIS](vendor/blis), and [Reference-LAPACK](vendor/reference-lapack) submodules.
+
+For the latest M4 audit, see the [OpenBLAS parity plan](performance-plan.md)
+and its [reproducible timing and profiling probes](experiments/performance/README.md).

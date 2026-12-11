@@ -56,3 +56,8 @@ required-features = ["threading", "openblas-bench"]
 name = "metal_gemm"
 harness = false
 required-features = ["metal"]
+
+[[bench]]
+name = "parity_probe"
+harness = false
+required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm"]

@@ -1,0 +1,45 @@
+Rust BLAS-2 vs OpenBLAS 0.3.34.dev NO_LAPACK NO_LAPACKE NO_AFFINITY VORTEXM4 MAX_THREADS=10 (single-threaded; median of 3 samples)
+
+size=32x32, iterations=4096
+  sgemv: Rust       64.6 ns/call | BLAS       72.1 ns/call | 0.90x
+  dgemv: Rust      105.0 ns/call | BLAS      107.6 ns/call | 0.98x
+dgemv-t: Rust      101.7 ns/call | BLAS      185.2 ns/call | 0.55x
+  dgbmv: Rust      137.5 ns/call | BLAS      205.2 ns/call | 0.67x
+  dsymv: Rust      152.2 ns/call | BLAS       85.9 ns/call | 1.77x
+  zhemv: Rust      544.5 ns/call | BLAS      573.6 ns/call | 0.95x
+  dtrmv: Rust      156.7 ns/call | BLAS      243.6 ns/call | 0.64x
+  dtrsv: Rust      399.6 ns/call | BLAS      553.1 ns/call | 0.72x
+   dger: Rust       97.1 ns/call | BLAS      102.7 ns/call | 0.95x
+
+size=128x128, iterations=488
+  sgemv: Rust      593.8 ns/call | BLAS      302.3 ns/call | 1.96x
+  dgemv: Rust     1088.6 ns/call | BLAS      378.5 ns/call | 2.88x
+dgemv-t: Rust     1044.7 ns/call | BLAS      352.6 ns/call | 2.96x
+  dgbmv: Rust      397.9 ns/call | BLAS      591.5 ns/call | 0.67x
+  dsymv: Rust     1088.5 ns/call | BLAS      718.2 ns/call | 1.52x
+  zhemv: Rust     6501.8 ns/call | BLAS     6015.7 ns/call | 1.08x
+  dtrmv: Rust     1342.7 ns/call | BLAS     1980.4 ns/call | 0.68x
+  dtrsv: Rust     1955.5 ns/call | BLAS     3630.4 ns/call | 0.54x
+   dger: Rust     1487.8 ns/call | BLAS     1345.9 ns/call | 1.11x
+
+size=512x512, iterations=30
+  sgemv: Rust    10233.3 ns/call | BLAS     4245.8 ns/call | 2.41x
+  dgemv: Rust    21518.1 ns/call | BLAS     7218.1 ns/call | 2.98x
+dgemv-t: Rust    20525.0 ns/call | BLAS     4212.5 ns/call | 4.87x
+  dgbmv: Rust     1433.3 ns/call | BLAS     2204.2 ns/call | 0.65x
+  dsymv: Rust    16756.9 ns/call | BLAS    13352.8 ns/call | 1.25x
+  zhemv: Rust   110054.2 ns/call | BLAS    96643.1 ns/call | 1.14x
+  dtrmv: Rust    20134.7 ns/call | BLAS    13220.8 ns/call | 1.52x
+  dtrsv: Rust    20937.5 ns/call | BLAS    20243.0 ns/call | 1.03x
+   dger: Rust    35757.0 ns/call | BLAS    33863.9 ns/call | 1.06x
+
+size=1024x1024, iterations=8
+  sgemv: Rust    43890.6 ns/call | BLAS    13239.6 ns/call | 3.32x
+  dgemv: Rust    86708.4 ns/call | BLAS    24010.4 ns/call | 3.61x
+dgemv-t: Rust    86984.4 ns/call | BLAS    13500.0 ns/call | 6.44x
+  dgbmv: Rust     2875.0 ns/call | BLAS     4437.5 ns/call | 0.65x
+  dsymv: Rust    65927.1 ns/call | BLAS    55354.1 ns/call | 1.19x
+  zhemv: Rust   446718.8 ns/call | BLAS   548208.2 ns/call | 0.81x
+  dtrmv: Rust    77166.6 ns/call | BLAS    34192.8 ns/call | 2.26x
+  dtrsv: Rust    80046.9 ns/call | BLAS    47875.0 ns/call | 1.67x
+   dger: Rust   143645.9 ns/call | BLAS   135088.6 ns/call | 1.06x
