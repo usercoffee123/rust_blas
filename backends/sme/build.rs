@@ -2,6 +2,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=kernel.c");
+    println!("cargo:rerun-if-changed=gemm_f32_narrow.c");
     println!("cargo:rerun-if-changed=gemv.c");
     println!("cargo:rerun-if-changed=gemm_f64.c");
     println!("cargo:rerun-if-env-changed=CC");
@@ -31,7 +32,14 @@ fn main() {
         assert!(status.success(), "failed to compile {file} with {march}");
         object
     };
-    let mut objects = vec![compile("kernel.c", "sme.o", "-march=armv8.5-a+sme")];
+    let mut objects = vec![
+        compile("kernel.c", "sme.o", "-march=armv8.5-a+sme"),
+        compile(
+            "gemm_f32_narrow.c",
+            "gemm_f32_narrow.o",
+            "-march=armv8.5-a+sme2",
+        ),
+    ];
     if env::var_os("CARGO_FEATURE_SME2_GEMV").is_some() {
         objects.push(compile(
             "gemv.c",

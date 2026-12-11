@@ -53,9 +53,10 @@ void blas_rust_sme_pack_a(size_t m, size_t k, const float *a, float *packed) {
 }
 
 // A uses the panel layout above. B and C are row-major.
-__arm_new("za") __arm_locally_streaming
-void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
-                const float *b, float *c, int edges_only) {
+static inline __attribute__((always_inline))
+void sme_sgemm_impl(size_t m, size_t n, size_t k, const float *a,
+                    const float *b, float *c, int edges_only, size_t ldc,
+                    int transpose_c) __arm_streaming __arm_inout("za") {
     const size_t lanes = svcntsw();
     const size_t block = 2 * lanes;
     const size_t full_m = block == A_PANEL_ROWS ? m / block * block : 0;
@@ -76,6 +77,17 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
                 svmopa_za32_f32_m(1, all, all, a0, b1);
                 svmopa_za32_f32_m(2, all, all, a1, b0);
                 svmopa_za32_f32_m(3, all, all, a1, b1);
+            }
+            if (transpose_c) {
+                for (size_t r = 0; r < lanes; ++r) {
+                    float *top = c + (j+r)*ldc + i;
+                    float *bottom = c + (j+lanes+r)*ldc + i;
+                    svst1_ver_za32(0, r, all, top);
+                    svst1_ver_za32(1, r, all, bottom);
+                    svst1_ver_za32(2, r, all, top + lanes);
+                    svst1_ver_za32(3, r, all, bottom + lanes);
+                }
+                continue;
             }
             for (size_t r = 0; r < lanes; ++r) {
                 float *top = c + (i+r)*n + j;
@@ -112,6 +124,21 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
             svmopa_za32_f32_m(2, rows1, cols0, a1, b0);                       \
         }                                                                     \
     }                                                                         \
+    if (transpose_c) {                                                         \
+        for (size_t r = 0; r < lanes && j + r < n; ++r) {                      \
+            float *dst = c + (j+r)*ldc + panel + i;                            \
+            svst1_ver_za32(0, r, rows0, dst);                                  \
+            if (ROW2) svst1_ver_za32(2, r, rows1, dst + lanes);                \
+        }                                                                      \
+        if (COL2) {                                                            \
+            for (size_t r = 0; r < lanes && j + lanes + r < n; ++r) {          \
+                float *dst = c + (j+lanes+r)*ldc + panel + i;                  \
+                svst1_ver_za32(1, r, rows0, dst);                              \
+                if (ROW2) svst1_ver_za32(3, r, rows1, dst + lanes);            \
+            }                                                                  \
+        }                                                                      \
+        break;                                                                 \
+    }                                                                          \
     for (size_t r = 0; r < lanes && i + r < width; ++r) {                     \
         float *top = c + (panel+i+r)*n + j;                                   \
         svst1_hor_za32(0, r, cols0, top);                                     \
@@ -147,8 +174,108 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
 #undef EDGE_TILES
 }
 
+__arm_new("za") __arm_locally_streaming
+static void sme_sgemm_sme1(size_t m, size_t n, size_t k, const float *a,
+                           const float *b, float *c, int edges_only) {
+    sme_sgemm_impl(m, n, k, a, b, c, edges_only, n, 0);
+}
+
+// Compute BA and write its transpose directly to row-major C.
+__arm_new("za") __arm_locally_streaming
+void sme_sgemm_transposed_output(size_t m, size_t n, size_t k, const float *a,
+                                 const float *b, float *c, size_t ldc) {
+    sme_sgemm_impl(m, n, k, a, b, c, 0, ldc, 1);
+}
+
 int sme_grouped_available(void) {
     return svcntsw() == 16;
+}
+
+int blas_rust_sme2_f32_available(void);
+
+static inline __attribute__((always_inline, target("sme2")))
+void sme2_outer_products(svbool_t all, svfloat32_t a0, svfloat32_t a1,
+                         svfloat32_t b0, svfloat32_t b1)
+                         __arm_streaming __arm_inout("za") {
+    svmopa_za32_f32_m(0, all, all, a0, b0);
+    svmopa_za32_f32_m(1, all, all, a0, b1);
+    svmopa_za32_f32_m(2, all, all, a1, b0);
+    svmopa_za32_f32_m(3, all, all, a1, b1);
+}
+
+// Two depth steps at a time keep the four output tiles live in ZA.
+// Each load retrieves all packed A vectors for those steps. Packing B
+// also makes its two steps contiguous and usable with a single load.
+static inline __attribute__((always_inline, target("sme2")))
+void sme2_sgemm_tile(size_t k, size_t ldb, size_t ldc, const float *a,
+                     const float *b, float *c, int packed_b)
+                     __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b32();
+    const svcount_t multivector = svptrue_c32();
+    svzero_za();
+    size_t p = 0;
+    for (; k - p >= 2; p += 2) {
+        const svfloat32x4_t av = svld1_f32_x4(multivector, a + p*32);
+        svfloat32_t b00, b01, b10, b11;
+        const float *bp = b + p*ldb;
+        if (packed_b) {
+            const svfloat32x4_t bv = svld1_f32_x4(multivector, bp);
+            b00 = svget4_f32(bv, 0);
+            b01 = svget4_f32(bv, 1);
+            b10 = svget4_f32(bv, 2);
+            b11 = svget4_f32(bv, 3);
+        } else {
+            const svfloat32x2_t b0 = svld1_f32_x2(multivector, bp);
+            const svfloat32x2_t b1 = svld1_f32_x2(multivector, bp + ldb);
+            b00 = svget2_f32(b0, 0);
+            b01 = svget2_f32(b0, 1);
+            b10 = svget2_f32(b1, 0);
+            b11 = svget2_f32(b1, 1);
+        }
+        sme2_outer_products(all, svget4_f32(av, 0), svget4_f32(av, 1), b00, b01);
+        sme2_outer_products(all, svget4_f32(av, 2), svget4_f32(av, 3), b10, b11);
+    }
+    if (p < k) {
+        const float *ap = a + p*32;
+        const float *bp = b + p*ldb;
+        sme2_outer_products(all, svld1_f32(all, ap), svld1_f32(all, ap + 16),
+                            svld1_f32(all, bp), svld1_f32(all, bp + 16));
+    }
+    for (size_t r = 0; r < 16; ++r) {
+        float *top = c + r*ldc;
+        float *bottom = c + (16 + r)*ldc;
+        svst1_hor_za32(0, r, all, top);
+        svst1_hor_za32(1, r, all, top + 16);
+        svst1_hor_za32(2, r, all, bottom);
+        svst1_hor_za32(3, r, all, bottom + 16);
+    }
+}
+
+__attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
+static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
+                                 const float *b, float *c, size_t start,
+                                 size_t end, int packed_b) {
+    for (size_t i = 0; i < m; i += 32) {
+        for (size_t j = start; j < end; j += 32) {
+            if (packed_b) {
+                sme2_sgemm_tile(k, 32, n, a + i*k, b + (j-start)*k,
+                               c + i*n + j, 1);
+            } else {
+                sme2_sgemm_tile(k, n, n, a + i*k, b + j, c + i*n + j, 0);
+            }
+        }
+    }
+}
+
+void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
+               const float *b, float *c, int edges_only) {
+    if (!edges_only && m >= 1024 && n >= 1024 && k >= 1024 &&
+        m % A_PANEL_ROWS == 0 && n % A_PANEL_ROWS == 0 &&
+        sme_grouped_available() && blas_rust_sme2_f32_available()) {
+        sme2_sgemm_full_tiles(m, n, k, a, b, c, 0, n, 0);
+        return;
+    }
+    sme_sgemm_sme1(m, n, k, a, b, c, edges_only);
 }
 
 // Full 32 x 32 tiles with the complete depth live in ZA. B contains
@@ -187,15 +314,22 @@ void sme_sgemm_run_group(size_t m, size_t n, size_t k, const float *a,
 
 // Pack a slab of source rows at a time. The source pages then stay
 // resident while we copy each adjacent 32-column panel in the group.
-void sme_pack_b_group(size_t n, size_t k, const float *b,
-                      size_t start, size_t width, float *panel) {
-    for (size_t p0 = 0; p0 < k; p0 += 32) {
-        const size_t end = k - p0 < 32 ? k : p0 + 32;
+static inline __attribute__((always_inline))
+void pack_b_group(size_t n, size_t k, const float *b,
+                                size_t start, size_t width, float *panel,
+                                size_t depth_slab) {
+    for (size_t p0 = 0; p0 < k; p0 += depth_slab) {
+        const size_t end = k - p0 < depth_slab ? k : p0 + depth_slab;
         for (size_t j = 0; j < width; j += A_PANEL_ROWS)
             for (size_t p = p0; p < end; ++p)
                 memcpy(panel + j*k + p*A_PANEL_ROWS,
                        b + p*n + start + j, A_PANEL_ROWS*sizeof(float));
     }
+}
+
+void sme_pack_b_group(size_t n, size_t k, const float *b,
+                      size_t start, size_t width, float *panel) {
+    pack_b_group(n, k, b, start, width, panel, 32);
 }
 
 // The Rust boundary supplies a tile-aligned group width that fits the
@@ -210,10 +344,20 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     }
     const size_t full_m = m / A_PANEL_ROWS * A_PANEL_ROWS;
     const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
+    // The grouped path only handles fewer than 256 rows when Rust selects
+    // the short-wide layout with its smaller RHS working set.
+    const int use_sme2 = m < 256 && blas_rust_sme2_f32_available();
     for (size_t start = 0; start < full_n; start += group) {
         const size_t width = full_n - start < group ? full_n - start : group;
-        sme_pack_b_group(n, k, b, start, width, panel);
-        sme_sgemm_run_group(full_m, n, k, a, panel, c, start, start + width);
+        if (use_sme2) {
+            // Short-wide B has farther-apart rows, so touch fewer source
+            // pages at a time while packing its smaller column groups.
+            pack_b_group(n, k, b, start, width, panel, 8);
+            sme2_sgemm_full_tiles(full_m, n, k, a, panel, c, start, start + width, 1);
+        } else {
+            sme_pack_b_group(n, k, b, start, width, panel);
+            sme_sgemm_run_group(full_m, n, k, a, panel, c, start, start + width);
+        }
     }
     if (full_m != m || full_n != n)
         sme_sgemm(m, n, k, a, b, c, 1);

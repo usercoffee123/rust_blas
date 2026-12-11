@@ -330,6 +330,26 @@ impl GemmWorkspace {
         GemmBackend::Portable
     }
 
+    #[cfg(feature = "sme")]
+    pub(crate) fn overwrite_f32_transposed_checked(
+        &mut self,
+        size: GemmSize,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        mut out: MatrixMut<'_, f32>,
+        options: GemmOptions<f32>,
+    ) -> GemmBackend {
+        if self
+            .apple
+            .as_mut()
+            .is_some_and(|apple| apple.try_f32_transposed(size, a, b, &mut out))
+        {
+            return GemmBackend::Sme;
+        }
+        gemm_checked(size, a, b, out, options);
+        GemmBackend::Portable
+    }
+
     pub(crate) fn multiply_f64_checked(
         &mut self,
         size: GemmSize,

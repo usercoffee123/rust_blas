@@ -133,6 +133,39 @@ impl AppleGemm {
                 .is_ok()
     }
 
+    pub(super) fn try_f32_transposed(
+        &mut self,
+        size: GemmSize,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        out: &mut MatrixMut<'_, f32>,
+    ) -> bool {
+        // Compute (A^T B^T)^T = BA. Vertical stores from ZA transpose the
+        // product into its final layout without an intermediate output buffer.
+        if min_dim(size) < 128 {
+            return false;
+        }
+        let (Some(a), Some(b)) = (a.contiguous_data(), b.contiguous_data()) else {
+            return false;
+        };
+        let GemmSize { m, n, k } = size;
+        let ldc = out.row_stride();
+        grow(&mut self.a_f32, b.len())
+            && self
+                .sme
+                .mul_into_transposed_output(
+                    n,
+                    m,
+                    k,
+                    b,
+                    a,
+                    out.backing_slice_mut(),
+                    ldc,
+                    &mut self.a_f32[..b.len()],
+                )
+                .is_ok()
+    }
+
     #[cfg(feature = "sme2-gemm")]
     fn supports_f64(&self, size: GemmSize) -> bool {
         self.sme.supports_f64_gemm() && min_dim(size) >= 32

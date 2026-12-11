@@ -106,14 +106,17 @@ macro_rules! packed_gemm {
             let (m, n) = (c.rows(), c.cols());
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
             let k = if ta { a.rows() } else { a.cols() };
-            // Packing costs are not amortized for tiny or skinny products.
+            // A narrow FP32 output can still fill a microtile when tall A
+            // and deep K amortize packing the shared RHS panel.
             let packing_min = if ta && !cfg!(all(target_arch = "aarch64", target_feature = "neon"))
             {
                 $transposed_a_min
             } else {
                 64
             };
-            if m.min(n).min(k) < packing_min {
+            let narrow_f32 =
+                $lanes == 4 && !MIRROR_A && !MIRROR_B && !ta && !tb && n >= NR && m.min(k) >= 128;
+            if m.min(n).min(k) < packing_min && !narrow_f32 {
                 return false;
             }
 

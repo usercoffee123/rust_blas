@@ -1,6 +1,41 @@
 #![cfg(feature = "sme")]
 
 use blas_rust::sme::{ShapeMismatch, Sme};
+use blas_rust::{GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Transpose};
+
+#[test]
+fn transposed_f32_overwrite_preserves_padded_output() {
+    if Sme::detect().is_none() {
+        return;
+    }
+    let (m, n, k) = (129, 143, 135);
+    let a: Vec<_> = (0..k * m).map(|i| (i % 11) as f32 - 5.).collect();
+    let b: Vec<_> = (0..n * k).map(|i| (i % 7) as f32 - 3.).collect();
+    let a = MatrixRef::new(&a, k, m).unwrap();
+    let b = MatrixRef::new(&b, n, k).unwrap();
+    let options = GemmOptions {
+        op_a: Transpose::Transpose,
+        op_b: Transpose::ConjugateTranspose,
+        ..Default::default()
+    };
+    let stride = n + 3;
+    let seed = vec![21.; m * stride];
+    let mut expected = seed.clone();
+    let expected_out = MatrixMut::with_stride(&mut expected, m, n, stride).unwrap();
+    GemmWorkspace::portable()
+        .mul_mat_into_with(a, b, expected_out, options)
+        .unwrap();
+
+    let mut native = GemmWorkspace::prefer_sme();
+    for mut result in [seed.clone(), seed] {
+        let out = MatrixMut::with_stride(&mut result, m, n, stride).unwrap();
+        assert_eq!(
+            native.mul_mat_into_with(a, b, out, options).unwrap(),
+            GemmBackend::Sme
+        );
+        assert_eq!(result, expected);
+    }
+}
 
 #[test]
 fn checked_sme_multiply() {
@@ -135,5 +170,30 @@ fn grouped_sme_matches_original_with_reused_scratch() {
             .unwrap();
         assert_eq!(backend, GemmBackend::Sme);
         assert_eq!(output[1..m * n + 1], original);
+    }
+}
+
+#[test]
+fn narrow_sme_gemm_preserves_depth_order_and_output_bounds() {
+    let Some(sme) = Sme::detect() else {
+        return;
+    };
+    for (m, n, k) in [(512, 7, 1088), (576, 16, 256)] {
+        let a: Vec<_> = (0..m * k).map(|i| ((i % 13) as f32 - 6.) / 17.).collect();
+        let b: Vec<_> = (0..k * n).map(|i| ((i % 11) as f32 - 5.) / 19.).collect();
+        let mut output = vec![f32::NAN; m * n + 2];
+        output[0] = 123.;
+        output[m * n + 1] = 456.;
+        let mut a_scratch = vec![0.; m * k];
+        sme.mul_into(m, n, k, &a, &b, &mut output[1..m * n + 1], &mut a_scratch)
+            .unwrap();
+        for (row, actual) in output[1..m * n + 1].chunks_exact(n).enumerate() {
+            for (col, &actual) in actual.iter().enumerate() {
+                let expected =
+                    (0..k).fold(0., |sum, p| a[row * k + p].mul_add(b[p * n + col], sum));
+                assert_eq!(actual, expected, "{m}x{n}x{k} at [{row},{col}]");
+            }
+        }
+        assert_eq!((output[0], output[m * n + 1]), (123., 456.));
     }
 }

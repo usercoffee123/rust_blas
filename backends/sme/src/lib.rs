@@ -6,6 +6,16 @@ extern "C" {
     fn blas_rust_sme_pack_a(m: usize, k: usize, a: *const f32, packed: *mut f32);
     fn sme_f32_available() -> std::ffi::c_int;
     fn sme_grouped_available() -> std::ffi::c_int;
+    fn blas_rust_sme2_f32_available() -> std::ffi::c_int;
+    fn blas_rust_sme_narrow_f32(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        packed: *mut f32,
+    );
     fn sme_sgemm_grouped(
         m: usize,
         n: usize,
@@ -35,6 +45,15 @@ extern "C" {
         c: *mut f32,
         start: usize,
         end: usize,
+    );
+    fn sme_sgemm_transposed_output(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        ldc: usize,
     );
     fn sme_sgemm(
         m: usize,
@@ -115,6 +134,7 @@ const MAX_GROUP_COLUMNS: usize = 1024;
 #[derive(Clone)]
 pub struct Sme {
     grouped: bool,
+    f32_sme2: bool,
     #[cfg(feature = "sme2-gemm")]
     dgemm: bool,
     #[cfg(feature = "sme2-gemv")]
@@ -136,6 +156,8 @@ impl Sme {
                 let gemv_f64 = unsafe { blas_sme2_f64_gemv_available() } != 0;
                 return Some(Self {
                     grouped,
+                    // SAFETY: The function only queries the OS feature flag.
+                    f32_sme2: grouped && unsafe { blas_rust_sme2_f32_available() } != 0,
                     // SAFETY: This function only queries OS feature flags.
                     #[cfg(feature = "sme2-gemm")]
                     dgemm: unsafe { blas_sme2_dgemm_available() } != 0,
@@ -419,11 +441,18 @@ impl Sme {
     }
 
     fn group_columns(&self, m: usize, n: usize, k: usize, scratch_len: usize) -> usize {
-        let large_rectangular = m >= 256 && n >= 1024 && k >= 3072;
-        if !self.grouped || (m.min(n).min(k) < GROUP_MIN && !large_rectangular) {
+        if !self.grouped {
             return 0;
         }
-        (scratch_len / k).min(n).min(MAX_GROUP_COLUMNS) / TILE * TILE
+        let large_rectangular = m >= 256 && n >= 1024 && k >= 3072;
+        let short_wide = self.f32_sme2 && (128..256).contains(&m) && n >= 4096 && k >= 1536;
+        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !short_wide {
+            return 0;
+        }
+        // The packed A and B working set stays within a few MiB even when
+        // the row-major RHS spans many more pages.
+        let max_columns = if short_wide { 256 } else { MAX_GROUP_COLUMNS };
+        (scratch_len / k).min(n).min(max_columns) / TILE * TILE
     }
 
     /// Overwrites row-major C (m × n) with A (m × k) times B (k × n).
@@ -488,8 +517,73 @@ impl Sme {
         if m == 0 || n == 0 {
             return Ok(());
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.f32_sme2 && n <= 16 && m >= 512 && m % 64 == 0 && k >= 256 && k % 64 == 0 {
+            // SAFETY: The checked sizes exactly cover the disjoint operands.
+            // Detection established SME2 and 16 lanes, and the narrow kernel
+            // takes complete 64-row and 64-depth groups. The checked m*k
+            // scratch is at least 64*min(k, 1024) floats.
+            unsafe {
+                blas_rust_sme_narrow_f32(
+                    m,
+                    n,
+                    k,
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    c.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                );
+            }
+            return Ok(());
+        }
         let packed = self.pack_a_checked(m, k, a, scratch);
         self.mul_packed_checked(n, &packed, b, c, b_scratch);
+        Ok(())
+    }
+
+    /// Computes A times B and writes its transpose to C with row stride ldc.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mul_into_transposed_output(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        ldc: usize,
+        scratch: &mut [f32],
+    ) -> Result<(), ShapeMismatch> {
+        if m.checked_mul(k) != Some(a.len())
+            || k.checked_mul(n) != Some(b.len())
+            || scratch.len() != a.len()
+        {
+            return Err(ShapeMismatch);
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let span = (n - 1).checked_mul(ldc).and_then(|i| i.checked_add(m));
+        if ldc < m || span.is_none_or(|len| len > c.len()) {
+            return Err(ShapeMismatch);
+        }
+        let packed = self.pack_a_checked(m, k, a, scratch);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: Input lengths, scratch length, and output stride and span
+        // were checked above. The handle guarantees runtime SME support.
+        unsafe {
+            sme_sgemm_transposed_output(
+                m,
+                n,
+                k,
+                packed.data.as_ptr(),
+                b.as_ptr(),
+                c.as_mut_ptr(),
+                ldc,
+            );
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = packed;
         Ok(())
     }
 

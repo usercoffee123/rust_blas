@@ -736,6 +736,7 @@ fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
         }};
     }
     check!(f32, 131, 133, 261);
+    check!(f32, 131, 17, 261);
     check!(f64, 67, 69, 1031);
 }
 

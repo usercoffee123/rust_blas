@@ -328,7 +328,7 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
-    #[cfg(any(feature = "sme2-gemm", feature = "metal"))]
+    #[cfg(any(feature = "sme", feature = "metal"))]
     pub(crate) fn backing_slice_mut(&mut self) -> &mut [T] {
         self.data
     }
@@ -540,6 +540,14 @@ mod private {
             if options == GemmOptions::default() {
                 workspace.overwrite_f32_checked(size, a, b, out)
             } else {
+                #[cfg(feature = "sme")]
+                if options.alpha == 1.
+                    && options.beta == 0.
+                    && options.op_a != Transpose::None
+                    && options.op_b != Transpose::None
+                {
+                    return workspace.overwrite_f32_transposed_checked(size, a, b, out, options);
+                }
                 gemm_checked(size, a, b, out, options);
                 GemmBackend::Portable
             }
