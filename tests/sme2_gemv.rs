@@ -54,18 +54,6 @@ fn sme2_gemv_matches_reference_with_padded_rows_and_tails() {
         GemvBackend::Portable
     );
     assert!(output.iter().all(|&v| v == -2.));
-    let mut y = vec![0.; m];
-    let input = vec![1.; n];
-    assert_eq!(
-        a.mul_vec_into_with_sme(&input, &mut y, GemvOptions::default(), sme.as_ref())
-            .unwrap(),
-        GemvBackend::Portable
-    );
-    assert!(y
-        .iter()
-        .enumerate()
-        .all(|(i, &v)| v == a.row(i).iter().sum()));
-
     let mut out = [5.; 4];
     let a = MatrixRef::new(&[1., 0., 0., 1., 1., 1., 2., 3.], 2, 4).unwrap();
     let options = GemvOptions {
@@ -87,4 +75,106 @@ fn sme2_gemv_matches_reference_with_padded_rows_and_tails() {
         GemvBackend::Portable,
     );
     assert_eq!(out, [3., 2., 4., 7.]);
+}
+
+#[test]
+fn sme2_gemv_notrans_handles_row_and_depth_tails() {
+    let sme = Sme::detect();
+    for (m, n, stride) in [
+        (35, 547, 551),
+        (17, 513, 515),
+        (129, 129, 133),
+        (64, 128, 129),
+    ] {
+        let mut storage = vec![f64::NAN; (m - 1) * stride + n];
+        for i in 0..m {
+            for j in 0..n {
+                storage[i * stride + j] = (((i * 7 + j * 11) % 26) as f64 - 13.) / 8.;
+            }
+        }
+        let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+        let x: Vec<_> = (0..n).map(|j| ((j % 15) as f64 - 7.) / 4.).collect();
+        for (alpha, beta) in [(1., 0.), (-0.75, 1.), (0.5, -0.25)] {
+            let initial = if beta == 0. { f64::NAN } else { 3. };
+            let mut y = vec![initial; m + 2];
+            y[0] = 51.;
+            y[m + 1] = 57.;
+            let options = GemvOptions {
+                op: Transpose::None,
+                alpha,
+                beta,
+            };
+            let backend = a
+                .mul_vec_into_with_sme(&x, &mut y[1..=m], options, sme.as_ref())
+                .unwrap();
+            if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
+                assert_eq!(backend, GemvBackend::Sme2, "{m}×{n}");
+            }
+            for (i, &actual) in y[1..=m].iter().enumerate() {
+                let dot: f64 = a.row(i).iter().zip(&x).map(|(&a, &x)| a * x).sum();
+                assert_eq!(
+                    actual,
+                    alpha * dot + if beta == 0. { 0. } else { beta * initial },
+                    "{m}×{n}, output {i}",
+                );
+            }
+            assert_eq!((y[0], y[m + 1]), (51., 57.));
+        }
+    }
+}
+
+#[test]
+fn sme2_gemv_notrans_fallback_preserves_shortcuts() {
+    let sme = Sme::detect();
+    let storage = vec![f64::NAN; 128 * 128];
+    let a = MatrixRef::new(&storage, 128, 128).unwrap();
+    let mut y = [3.; 128];
+    let options = GemvOptions {
+        alpha: 0.,
+        beta: -0.5,
+        ..Default::default()
+    };
+    assert_eq!(
+        a.mul_vec_into_with_sme(&[f64::NAN; 128], &mut y, options, sme.as_ref())
+            .unwrap(),
+        GemvBackend::Portable
+    );
+    assert_eq!(y, [-1.5; 128]);
+
+    let mut y = [5.; 96];
+    assert_eq!(
+        MatrixRef::new(&[1.; 96 * 127], 96, 127)
+            .unwrap()
+            .mul_vec_into_with_sme(&[1.; 127], &mut y, GemvOptions::default(), sme.as_ref())
+            .unwrap(),
+        GemvBackend::Portable
+    );
+    assert_eq!(y, [127.; 96]);
+
+    let short = MatrixRef::new(&[1.; 8], 2, 4).unwrap();
+    let mut y = [5.; 2];
+    assert_eq!(
+        short
+            .mul_vec_into_with_sme(&[1.; 4], &mut y, GemvOptions::default(), sme.as_ref())
+            .unwrap(),
+        GemvBackend::Portable
+    );
+    assert_eq!(y, [4.; 2]);
+
+    let empty = MatrixRef::new(&[], 2, 0).unwrap();
+    assert_eq!(
+        empty
+            .mul_vec_into_with_sme(&[], &mut y, GemvOptions::default(), sme.as_ref())
+            .unwrap(),
+        GemvBackend::Portable
+    );
+    assert_eq!(y, [4.; 2]);
+
+    if let Some(sme) = sme {
+        let mut y = [7.; 64];
+        assert!(sme
+            .try_gemv(64, 64, 64, 1., &[1.; 4095], &[1.; 64], 0., &mut y)
+            .is_err());
+        assert_eq!(y, [7.; 64]);
+    }
 }

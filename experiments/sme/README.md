@@ -330,10 +330,10 @@ square fixtures. It combines a diagonal leaf with native ZA updates,
 and includes the RHS reset and A packing in the timed call. It does not
 replace the safe triangular dispatcher.
 
-## Transposed FP64 GEMV
+## FP64 GEMV
 
 Run `bash experiments/sme/run.sh --gemv` on supported hardware. This
-benchmark uses the `sme2-gemv` Cargo feature and explicitly requests
+transposed benchmark uses the `sme2-gemv` Cargo feature and explicitly requests
 the opted-in backend through a checked matrix view. It reuses buffers,
 times each backend with one thread, and compares all output elements
 against portable Rust. The native kernel fuses FP64 updates in ZA and
@@ -342,8 +342,8 @@ See the [Arm architecture supplement](https://documentation-service.arm.com/stat
 
 The dispatch keeps the portable path for shapes below 4096 elements,
 above 32 MiB of logical data, or with output narrower than 16 elements.
-It also uses portable Rust on unsupported hosts and for nontransposed
-products. The tuned size limits come from the Apple M4 measurements.
+It also uses portable Rust on unsupported hosts. The tuned size limits come
+from the Apple M4 measurements.
 
 Second of two runs on Apple M4, median microseconds per call.
 
@@ -367,3 +367,9 @@ At 1024 × 1024 the opt-in path took 10.45–11.04 µs, versus
 13.40–13.96 µs for OpenBLAS. At 2048 × 2048 the two native paths
 were effectively tied. At 4096 × 4096 the requested opt-in path used
 portable Rust, so that row is not evidence of an SME2 speedup.
+
+The non-transposed path computes a block of row dot products in ZA, reusing
+the input vector without packing the matrix. It requires at least 16 output
+rows, 128 input elements, and 8192 matrix elements, with the same 32 MiB
+logical limit. To compare both orientations and check the reported backend,
+use [the parity probe](../performance/README.md).

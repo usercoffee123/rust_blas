@@ -4,10 +4,10 @@ set -euo pipefail
 
 out=$(cd "$1" && pwd)
 mode="${2:-all}"
-if [[ "$mode" != all && "$mode" != metal && "$mode" != cpu && "$mode" != native && "$mode" != gpu ]]; then
-    echo "Expected mode all, metal, cpu, native, or gpu" >&2
-    exit 2
-fi
+case "$mode" in
+    all|metal|cpu|native|gpu|gemv-n) ;;
+    *) echo "Expected mode all, metal, cpu, native, gpu, or gemv-n" >&2; exit 2 ;;
+esac
 bench_path() {
     local path
     path=$(sed -n "s|.*Executable benches/$1.rs (\(.*\))|\1|p" "$out/$2")
@@ -74,6 +74,13 @@ record() {
         cat "$out/$name-record.log" >&2
         return "$record_status"
     fi
+    if ! awk -F, -v backend="$backend" '
+        NR == 2 && $2 == backend { matched = 1 }
+        END { exit !(matched && NR == 2) }
+    ' "$out/$name-workload.csv"; then
+        echo "Expected one $backend workload in $name-workload.csv" >&2
+        return 1
+    fi
     xcrun xctrace export --input "$out/$name.trace" --toc \
         > "$out/$name-toc.xml" 2> "$out/$name-export.log"
     xcrun xctrace export --input "$out/$name.trace" \
@@ -94,4 +101,9 @@ if [[ "$mode" == all || "$mode" == native ]]; then
     record pmu-tall-dense dgemm-NN-6144x1024x4096-ldb1024 native
     record pmu-tall-padded dgemm-NN-6144x1024x4096-ldb1032 native
     record pmu-tall-openblas dgemm-NN-6144x1024x4096-ldb1024 openblas
+fi
+if [[ "$mode" == gemv-n ]]; then
+    record pmu-gemv-n-portable dgemv-N-n1024-lda1024-buffers1 portable
+    record pmu-gemv-n-sme2 dgemv-N-n1024-lda1024-buffers1 sme2
+    record pmu-gemv-n-openblas dgemv-N-n1024-lda1024-buffers1 openblas
 fi

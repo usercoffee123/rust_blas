@@ -236,11 +236,11 @@ pub enum GemvBackend {
 
 #[cfg(feature = "sme2-gemv")]
 impl MatrixRef<'_, f64> {
-    /// Computes GEMV with an explicit preference for SME2 on transposed FP64
-    /// products. A missing or unsupported SME handle uses portable Rust.
+    /// Computes FP64 GEMV with an explicit preference for SME2.
+    /// A missing or unsupported SME handle uses portable Rust.
     ///
-    /// Pass the result of a single SME detection across repeated calls. Small
-    /// shapes and nontransposed matrices also use the portable kernel.
+    /// Pass the result of a single SME detection across repeated calls.
+    /// Shapes outside the native kernels' tuned ranges use portable Rust.
     pub fn mul_vec_into_with_sme(
         self,
         x: &[f64],
@@ -250,19 +250,23 @@ impl MatrixRef<'_, f64> {
     ) -> Result<GemvBackend, OperationError> {
         let (rows, cols) = self.op_shape(options.op);
         check_gemv(rows, cols, x.len(), y.len())?;
-        if let Some(sme) = sme.filter(|_| options.op != Transpose::None) {
-            let ran = sme
-                .try_gemv_transposed(
-                    self.rows(),
-                    self.cols(),
-                    self.row_stride(),
-                    options.alpha,
-                    self.backing_slice(),
-                    x,
-                    options.beta,
-                    y,
-                )
-                .map_err(|_| MatrixError::InvalidLayout)?;
+        if let Some(sme) = sme {
+            let kernel = match options.op {
+                Transpose::None => crate::sme::Sme::try_gemv,
+                _ => crate::sme::Sme::try_gemv_transposed,
+            };
+            let ran = kernel(
+                sme,
+                self.rows(),
+                self.cols(),
+                self.row_stride(),
+                options.alpha,
+                self.backing_slice(),
+                x,
+                options.beta,
+                y,
+            )
+            .map_err(|_| MatrixError::InvalidLayout)?;
             if ran {
                 return Ok(GemvBackend::Sme2);
             }

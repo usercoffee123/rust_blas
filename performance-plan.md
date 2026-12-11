@@ -151,9 +151,12 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
 ### 2. Make real GEMV and real GEMM reach fast kernels
 
 - **GEMV, `src/gemv.rs`, `src/matrix.rs`, `src/level2.rs`,
-  `src/ops.rs`, `backends/sme/gemv.c`.** Preserve native transposed FP64.
-  Add a fused 4/8-row dot baseline for row-major N, then a row-major N SME2
-  streaming dot and FP32 N/T. Compare to the two orientations in the vendored
+  `src/ops.rs`, `backends/sme/gemv.c`.** The opt-in SME2 API now handles
+  non-transposed FP64 with a no-pack row dot kernel. The existing transpose
+  kernel and ordinary portable API are unchanged. See the
+  [non-transposed follow-up](benchmark-results/apple-m4-gemv-n/README.md).
+  Next, improve the portable 4/8-row dot baseline and add FP32 N/T. Compare
+  to the two orientations in the vendored
   `gemv_t_sme2.c` and `gemv_n_sme2.c`. CBLAS row-major swaps its interpretation
   of M/N and N/T. AArch64 vector `wide::mul_add` at the pinned version is not
   an automatic FMA fix. Use fixed-size safe scalar `mul_add` or an audited

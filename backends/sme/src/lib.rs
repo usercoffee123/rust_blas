@@ -60,6 +60,16 @@ extern "C" {
         beta: f64,
         y: *mut f64,
     ) -> std::ffi::c_int;
+    fn blas_sme2_f64_gemv_notrans(
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f64,
+        a: *const f64,
+        x: *const f64,
+        beta: f64,
+        y: *mut f64,
+    ) -> std::ffi::c_int;
 }
 
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
@@ -143,12 +153,29 @@ impl Sme {
         self.gemv_f64
     }
 
-    /// Tries y = alpha × Aᵀ × x + beta × y for a row-major f64 matrix.
+    /// Tries y = alpha × A × x + beta × y for a row-major f64 matrix.
     ///
     /// Returns false without writing if the shape or hardware does not use
     /// the accelerated kernel. Stride is measured in elements and the last
     /// row need not have trailing padding. Fusing accumulation can round
     /// differently from the portable kernel.
+    #[cfg(feature = "sme2-gemv")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemv(
+        &self,
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f64,
+        a: &[f64],
+        x: &[f64],
+        beta: f64,
+        y: &mut [f64],
+    ) -> Result<bool, ShapeMismatch> {
+        self.try_gemv_impl(m, n, stride, alpha, a, x, beta, y, false)
+    }
+
+    /// Transposed counterpart of [`Self::try_gemv`] for y = alpha × Aᵀ × x + beta × y.
     #[cfg(feature = "sme2-gemv")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_gemv_transposed(
@@ -162,7 +189,25 @@ impl Sme {
         beta: f64,
         y: &mut [f64],
     ) -> Result<bool, ShapeMismatch> {
-        if x.len() != m || y.len() != n {
+        self.try_gemv_impl(m, n, stride, alpha, a, x, beta, y, true)
+    }
+
+    #[cfg(feature = "sme2-gemv")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_gemv_impl(
+        &self,
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f64,
+        a: &[f64],
+        x: &[f64],
+        beta: f64,
+        y: &mut [f64],
+        transposed: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let (out, inner) = if transposed { (n, m) } else { (m, n) };
+        if x.len() != inner || y.len() != out {
             return Err(ShapeMismatch);
         }
         if m == 0 || n == 0 {
@@ -174,24 +219,32 @@ impl Sme {
         if stride < n || required.is_none_or(|len| len > a.len()) {
             return Err(ShapeMismatch);
         }
-        // Keep short calls and matrices above the measured 32 MiB
-        // crossover on the portable path rather than paying the streaming
-        // mode switch or striding across a large working set.
+        // The native dot kernel needs enough work to amortize the
+        // streaming-mode switch and horizontal reductions. Keep both
+        // orientations on portable Rust above the tuned 32 MiB range.
         const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        let elements = m.saturating_mul(n);
+        let min_elements = if transposed { 4096 } else { 8192 };
         if !self.gemv_f64
             || alpha == 0.
-            || n < 16
-            || !(4096..=MAX_ELEMENTS).contains(&m.saturating_mul(n))
+            || out < 16
+            || (!transposed && inner < 128)
+            || !(min_elements..=MAX_ELEMENTS).contains(&elements)
         {
             return Ok(false);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
+            let kernel = if transposed {
+                blas_sme2_f64_gemv
+            } else {
+                blas_sme2_f64_gemv_notrans
+            };
             // SAFETY: The OS reported SME2 and FP64 ZA support. The checked
             // lengths cover all rows, x, and y. Borrows keep y disjoint.
             // The native kernel checks its streaming width before accessing y.
             Ok(unsafe {
-                blas_sme2_f64_gemv(
+                kernel(
                     m,
                     n,
                     stride,

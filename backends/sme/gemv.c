@@ -90,3 +90,118 @@ int blas_sme2_f64_gemv(size_t m, size_t n, size_t stride, double alpha,
     }
     return 1;
 }
+
+static inline __attribute__((always_inline))
+svfloat64_t dot_partials(size_t row, svbool_t all, int short_depth)
+                          __arm_streaming __arm_in("za") {
+    if (short_depth) {
+        const svfloat64x2_t terms = svread_za64_f64_vg1x2(row);
+        return svadd_f64_x(all, svget2_f64(terms, 0), svget2_f64(terms, 1));
+    }
+    const svfloat64x4_t terms = svread_za64_f64_vg1x4(row);
+    const svfloat64_t lo = svadd_f64_x(all, svget4_f64(terms, 0), svget4_f64(terms, 1));
+    const svfloat64_t hi = svadd_f64_x(all, svget4_f64(terms, 2), svget4_f64(terms, 3));
+    return svadd_f64_x(all, lo, hi);
+}
+
+static inline __attribute__((always_inline))
+svfloat64_t dot_reduce_four(size_t row, svbool_t all, int short_depth)
+                             __arm_streaming __arm_in("za") {
+    const svfloat64_t a = dot_partials(row, all, short_depth);
+    const svfloat64_t b = dot_partials(row + 1, all, short_depth);
+    const svfloat64_t c = dot_partials(row + 2, all, short_depth);
+    const svfloat64_t d = dot_partials(row + 3, all, short_depth);
+    const svfloat64_t ab = svaddp_f64_m(all, a, b);
+    const svfloat64_t cd = svaddp_f64_m(all, c, d);
+    return svaddp_f64_m(all, svuzp1_f64(ab, cd), svuzp2_f64(ab, cd));
+}
+
+static inline __attribute__((always_inline))
+void dot_store_eight(size_t row, double alpha, double beta, double *y, int short_depth)
+                     __arm_streaming __arm_in("za") {
+    // Pairwise reductions leave two partial sums per output, in groups of
+    // two rows. Gather the lower and upper halves in output order.
+    static const uint64_t lower_lanes[] = {0, 1, 4, 5, 8, 9, 12, 13};
+    const svbool_t all = svptrue_b64();
+    const svuint64_t lower = svld1_u64(all, lower_lanes);
+    const svuint64_t upper = svadd_n_u64_x(all, lower, 2);
+    const svfloat64x2_t partials = svcreate2_f64(dot_reduce_four(row, all, short_depth),
+                                                 dot_reduce_four(row + 4, all, short_depth));
+    const svfloat64_t dot = svadd_f64_x(all, svtbl2_f64(partials, lower), svtbl2_f64(partials, upper));
+    svfloat64_t result = svmul_n_f64_x(all, dot, alpha);
+    if (beta != 0.0)
+        result = svmla_n_f64_x(all, result, svld1_f64(all, y), beta);
+    svst1_f64(all, y, result);
+}
+
+static inline __attribute__((always_inline))
+void dot_accumulate_two(size_t rows, size_t n, size_t stride, const double *a,
+                        const double *x) __arm_streaming __arm_inout("za") {
+    const svcount_t full = svptrue_c64();
+    const size_t step = GROUP_WIDTH / 2;
+    const size_t end = n / step * step;
+    for (size_t j = 0; j < end; j += step) {
+        const svfloat64x2_t v = svld1_f64_x2(full, x + j);
+        for (size_t r = 0; r < rows; ++r)
+            svmla_za64_f64_vg1x2(r, svld1_f64_x2(full, a + r * stride + j), v);
+    }
+    if (end < n) {
+        const svcount_t tail = svwhilelt_c64_u64(end, n, 2);
+        const svfloat64x2_t v = svld1_f64_x2(tail, x + end);
+        for (size_t r = 0; r < rows; ++r)
+            svmla_za64_f64_vg1x2(r, svld1_f64_x2(tail, a + r * stride + end), v);
+    }
+}
+
+static inline __attribute__((always_inline))
+void dot_accumulate_four(size_t rows, size_t n, size_t stride, const double *a,
+                         const double *x) __arm_streaming __arm_inout("za") {
+    const svcount_t full = svptrue_c64();
+    const size_t end = n / GROUP_WIDTH * GROUP_WIDTH;
+    for (size_t j = 0; j < end; j += GROUP_WIDTH) {
+        const svfloat64x4_t v = svld1_f64_x4(full, x + j);
+        for (size_t r = 0; r < rows; ++r)
+            svmla_za64_f64_vg1x4(r, svld1_f64_x4(full, a + r * stride + j), v);
+    }
+    if (end < n) {
+        const svcount_t tail = svwhilelt_c64_u64(end, n, 4);
+        const svfloat64x4_t v = svld1_f64_x4(tail, x + end);
+        for (size_t r = 0; r < rows; ++r)
+            svmla_za64_f64_vg1x4(r, svld1_f64_x4(tail, a + r * stride + end), v);
+    }
+}
+
+static inline __attribute__((always_inline))
+void dot_block(size_t rows, size_t n, size_t stride, const double *a,
+               const double *x, double alpha, double beta, double *y)
+               __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b64();
+    // Share each input vector across rows without repacking the matrix.
+    // Two vectors per ZA row reduce the epilogue cost on shorter dot products.
+    const int short_depth = n <= 256;
+    svzero_za();
+    if (short_depth)
+        dot_accumulate_two(rows, n, stride, a, x);
+    else
+        dot_accumulate_four(rows, n, stride, a, x);
+    size_t r = 0;
+    for (; r + 8 <= rows; r += 8)
+        dot_store_eight(r, alpha, beta, y + r, short_depth);
+    for (; r < rows; ++r) {
+        const double dot = svaddv_f64(all, dot_partials(r, all, short_depth));
+        y[r] = beta == 0.0 ? alpha * dot : alpha * dot + beta * y[r];
+    }
+}
+
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_f64_gemv_notrans(size_t m, size_t n, size_t stride, double alpha,
+                               const double *a, const double *x, double beta, double *y) {
+    if (svcntsd() != 8)
+        return 0;
+    const size_t end = m / GROUPS * GROUPS;
+    for (size_t i = 0; i < end; i += GROUPS)
+        dot_block(GROUPS, n, stride, a + i * stride, x, alpha, beta, y + i);
+    if (end < m)
+        dot_block(m - end, n, stride, a + end * stride, x, alpha, beta, y + end);
+    return 1;
+}

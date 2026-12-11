@@ -1,0 +1,4 @@
+recording,backend,p_samples,p_running_fraction,ipc,estimated_instructions_per_call,estimated_walks_per_call,ARM_L1D_CACHE_REFILL_per_1000_inst,L1D_CACHE_MISS_LD_per_1000_inst,L1D_TLB_MISS_per_1000_inst,L2_TLB_MISS_DATA_per_1000_inst,MMU_TABLE_WALK_DATA_per_1000_inst,top_running_leaf,top_leaf_p_fraction
+pmu-gemv-n-openblas,openblas,4495,0.99956,1.374,137207,0.044,0.26490,0.01123,6.92858,0.00031,0.00032,gvt_sme2,0.98154
+pmu-gemv-n-portable,portable,4499,0.99978,4.982,1872182,15.765,15.34534,145.52232,0.44235,0.00842,0.00842,_RNvXs3_NtNtNtCsjSAAZcmtVt9_4core4iter8adapters3zipINtB5_3ZipIBN_IBN_IBN_INtNtNtBb_5slice4iter4IterAdj4_EB18_EB18_EB18_EB18_EINtB5_7ZipImplBW_B18_E4nextCs3u8vBOxOamw_12parity_probe,0.49900
+pmu-gemv-n-sme2,sme2,4495,0.99956,1.113,121710,0.082,0.00152,0.00485,8.13906,0.00066,0.00068,blas_sme2_f64_gemv_notrans,0.99956

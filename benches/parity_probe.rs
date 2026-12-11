@@ -156,24 +156,22 @@ fn dot(run: &Run, n: usize, inc: i32) {
     });
 }
 
-fn gemv(run: &Run, n: usize, lda: usize, buffers: usize, trans: bool) {
-    let case = format!(
-        "dgemv-{}-n{n}-lda{lda}-buffers{buffers}",
-        if trans { "T" } else { "N" }
-    );
-    let names: &[_] = if trans {
-        &["portable", "sme2", "sme2-fallback", "openblas"]
+fn gemv(run: &Run, m: usize, n: usize, lda: usize, buffers: usize, trans: bool) {
+    let op = if trans { "T" } else { "N" };
+    let case = if m == n {
+        format!("dgemv-{op}-n{n}-lda{lda}-buffers{buffers}")
     } else {
-        &["portable", "openblas"]
+        format!("dgemv-{op}-m{m}x{n}-lda{lda}-buffers{buffers}")
     };
-    if !run.selected(&case, names) {
+    if !run.selected(&case, &["portable", "sme2", "sme2-fallback", "openblas"]) {
         return;
     }
     let a: Vec<Vec<f64>> = (0..buffers)
-        .map(|b| (0..n * lda).map(|i| dyadic(i + b)).collect())
+        .map(|b| (0..(m - 1) * lda + n).map(|i| dyadic(i + b)).collect())
         .collect();
-    let x: Vec<_> = (0..n).map(dyadic).collect();
-    let mut y = vec![0.; n];
+    let (out, inner) = if trans { (n, m) } else { (m, n) };
+    let x: Vec<_> = (0..inner).map(dyadic).collect();
+    let mut y = vec![0.; out];
     let mut z = y.clone();
     let opts = GemvOptions {
         op: if trans {
@@ -187,7 +185,7 @@ fn gemv(run: &Run, n: usize, lda: usize, buffers: usize, trans: bool) {
         cblas_dgemv(
             ROW,
             if trans { TR } else { NO },
-            n as i32,
+            m as i32,
             n as i32,
             1.,
             a.as_ptr(),
@@ -199,24 +197,18 @@ fn gemv(run: &Run, n: usize, lda: usize, buffers: usize, trans: bool) {
             1,
         )
     };
-    let view = |a| MatrixRef::with_stride(a, n, n, lda).unwrap();
+    let view = |a| MatrixRef::with_stride(a, m, n, lda).unwrap();
     ob(&a[0], &mut z);
     view(&a[0]).mul_vec_into_with(&x, &mut y, opts).unwrap();
     assert_eq!(y, z);
     let sme = Sme::detect();
-    let actual = trans
-        && view(&a[0])
-            .mul_vec_into_with_sme(&x, &mut y, opts, sme.as_ref())
-            .unwrap()
-            == GemvBackend::Sme2;
+    let actual = view(&a[0])
+        .mul_vec_into_with_sme(&x, &mut y, opts, sme.as_ref())
+        .unwrap()
+        == GemvBackend::Sme2;
     assert_eq!(y, z);
     let native = if actual { "sme2" } else { "sme2-fallback" };
-    let names: &[_] = if trans {
-        &["portable", native, "openblas"]
-    } else {
-        &["portable", "openblas"]
-    };
-    run.measure(&case, names, |backend, i| {
+    run.measure(&case, &["portable", native, "openblas"], |backend, i| {
         let a = black_box(a[i % buffers].as_slice());
         match backend {
             "openblas" => ob(a, &mut y),
@@ -434,8 +426,31 @@ fn main() {
         (2048, 2048, 4),
     ] {
         for trans in [false, true] {
-            gemv(&run, n, lda, buffers, trans);
+            gemv(&run, n, n, lda, buffers, trans);
         }
+    }
+    for (m, n, lda) in [
+        (32, 32, 32),
+        (64, 64, 64),
+        (128, 128, 128),
+        (256, 256, 256),
+        (512, 512, 512),
+        (768, 768, 768),
+        (1536, 1536, 1536),
+        (1025, 1027, 1031),
+        (128, 1024, 1024),
+        (1024, 128, 128),
+        (512, 47, 49),
+        (512, 48, 49),
+        (512, 49, 49),
+        (128, 127, 131),
+        (128, 128, 131),
+        (128, 129, 131),
+        (129, 255, 263),
+        (129, 256, 263),
+        (129, 257, 263),
+    ] {
+        gemv(&run, m, n, lda, 1, false);
     }
     for n in [512, 513] {
         for trans in [false, true] {

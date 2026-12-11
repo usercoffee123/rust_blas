@@ -1,0 +1,4 @@
+case,backend,median_us,min_us,max_us
+dgemv-N-n1024-lda1024-buffers1,portable,91.7607,91.1879,111.4684
+dgemv-N-n1024-lda1024-buffers1,sme2,26.4281,26.2918,26.5194
+dgemv-N-n1024-lda1024-buffers1,openblas,26.5417,26.5198,26.5754

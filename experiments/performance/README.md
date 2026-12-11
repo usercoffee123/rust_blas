@@ -61,7 +61,9 @@ python3 experiments/metal/summarize-trace.py gpu "$out/gpu-2048-intervals.xml" -
 ```
 
 The script accepts `metal`, `gpu`, `cpu`, or `native` after the output path
-to run a subset. Use a new output path to preserve earlier traces.
+to run a subset. Use `gemv-n` to record portable, SME2, and OpenBLAS
+non-transposed FP64 GEMV separately. Use a new output path to preserve earlier
+traces.
 
 Use separate recording processes for distinct workloads. Inspect the trace
 TOC for the actual PMU event order. The existing

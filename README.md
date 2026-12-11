@@ -107,9 +107,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Use `GemmWorkspace::portable()` to skip native detection and stay on
   portable Rust. `GemmWorkspace::default()` also does this. The ordinary
   multiplication methods on `MatrixRef` do not use a native backend.
-- Advanced SME APIs include reusable packed operands and optional transposed
-  FP64 GEMV (`sme2-gemv`). They require supported Apple Silicon and Clang
-  with Arm SME support. See [the SME experiments](experiments/sme/README.md).
+- Advanced SME APIs include reusable packed operands and optional FP64 GEMV
+  (`sme2-gemv`). `MatrixRef::mul_vec_into_with_sme` can use SME2 for both
+  non-transposed and transposed products. These APIs require supported Apple
+  Silicon and Clang with Arm SME support. See [the SME experiments](experiments/sme/README.md).
 
 ## Opt in to the Metal GPU
 
