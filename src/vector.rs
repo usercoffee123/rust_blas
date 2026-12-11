@@ -1,6 +1,8 @@
 use crate::{d, s, LengthMismatch, Strided};
 
 /// Read-only vector operations on slices and strided views.
+///
+/// Floating-point sums may group terms differently depending on the layout.
 pub trait Vector {
     /// Type of each vector element.
     type Scalar;

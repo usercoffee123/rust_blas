@@ -68,18 +68,25 @@ macro_rules! real_level1 {
                 type Real = $ty;
                 #[inline]
                 fn norm(&self) -> $ty {
+                    if let Some(x) = self.as_slice() {
+                        return crate::Vector::norm(x);
+                    }
                     let x = *self;
                     real_norm!($ty, x.iter())
                 }
                 #[inline]
                 fn abs_sum(&self) -> $ty {
-                    let x = *self;
-                    x.iter().fold(0.0, |sum, value| sum + value.abs())
+                    if let Some(x) = self.as_slice() {
+                        return $asum(x);
+                    }
+                    self.iter().fold(0.0, |sum, value| sum + value.abs())
                 }
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
-                    let x = *self;
-                    let mut iter = x.iter().copied().enumerate();
+                    if let Some(x) = self.as_slice() {
+                        return $iamax(x);
+                    }
+                    let mut iter = self.iter().copied().enumerate();
                     let (mut best_index, first) = iter.next()?;
                     let mut best_value = first.abs();
                     for (index, value) in iter {
@@ -93,11 +100,12 @@ macro_rules! real_level1 {
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$ty, LengthMismatch> {
-                    let x = *self;
-                    let y = *other;
-                    crate::check_lengths(x.len(), y.len())?;
+                    if let (Some(x), Some(y)) = (self.as_slice(), other.as_slice()) {
+                        return crate::Vector::dot(x, y);
+                    }
+                    crate::check_lengths(self.len(), other.len())?;
                     let mut sum: $ty = 0.0;
-                    for (xi, yi) in x.iter().zip(y.iter()) {
+                    for (xi, yi) in self.iter().zip(other.iter()) {
                         sum += *xi * *yi;
                     }
                     Ok(sum)
@@ -147,30 +155,39 @@ macro_rules! real_level1 {
                 type Other<'a> = StridedMut<'a, $ty>;
                 #[inline]
                 fn scale(&mut self, alpha: $ty) -> () {
-                    let mut x = self.reborrow();
-                    for xi in x.iter_mut() {
+                    if let Some(x) = self.unit_stride_data_mut() {
+                        $scal(alpha, x);
+                        return;
+                    }
+                    for xi in self.iter_mut() {
                         *xi *= alpha;
                     }
                 }
                 #[inline]
                 fn add_scaled<'a>(&mut self, alpha: $ty, source: &(impl AsRef<Self::Source<'a>> + ?Sized)) -> Result<(), LengthMismatch> {
-                    let x = *source.as_ref();
-                    let mut y = self.reborrow();
-                    crate::check_lengths(x.len(), y.len())?;
+                    let x = source.as_ref();
+                    crate::check_lengths(x.len(), self.len())?;
                     if alpha == 0.0 {
                         return Ok(());
                     }
-                    for (xi, yi) in x.iter().zip(y.iter_mut()) {
+                    if let Some((x, y)) = self.elementwise_slices(x) {
+                        $axpy(alpha, x, y);
+                        return Ok(());
+                    }
+                    for (xi, yi) in x.iter().zip(self.iter_mut()) {
                         *yi += alpha * *xi;
                     }
                     Ok(())
                 }
                 #[inline]
                 fn swap_with<'a>(&mut self, other: &mut (impl AsMut<Self::Other<'a>> + ?Sized)) -> Result<(), LengthMismatch> {
-                    let mut x = self.reborrow();
-                    let mut y = other.as_mut().reborrow();
-                    crate::check_lengths(x.len(), y.len())?;
-                    for (xi, yi) in x.iter_mut().zip(y.iter_mut()) {
+                    let y = other.as_mut();
+                    crate::check_lengths(self.len(), y.len())?;
+                    if let Some((x, y)) = self.elementwise_slices_mut(y) {
+                        x.swap_with_slice(y);
+                        return Ok(());
+                    }
+                    for (xi, yi) in self.iter_mut().zip(y.iter_mut()) {
                         std::mem::swap(xi, yi);
                     }
                     Ok(())
@@ -198,6 +215,9 @@ macro_rules! real_level1 {
                 mut x: StridedMut<'_, $ty>,
                 mut y: StridedMut<'_, $ty>,
             ) -> Result<(), LengthMismatch> {
+                if let Some((x, y)) = x.elementwise_slices_mut(&mut y) {
+                    return rot(c, s, x, y);
+                }
                 crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
                     let old_x = *x;
@@ -267,6 +287,9 @@ macro_rules! real_level1 {
                 mut x: StridedMut<'_, $ty>,
                 mut y: StridedMut<'_, $ty>,
             ) -> Result<(), LengthMismatch> {
+                if let Some((x, y)) = x.elementwise_slices_mut(&mut y) {
+                    return rotm(rotation, x, y);
+                }
                 crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
                     let old_x = *x;
@@ -432,6 +455,9 @@ real_level1!(
             x: Strided<'_, f32>,
             y: Strided<'_, f32>,
         ) -> Result<f32, LengthMismatch> {
+            if let (Some(x), Some(y)) = (x.as_slice(), y.as_slice()) {
+                return sdsdot(alpha, x, y);
+            }
             crate::check_lengths(x.len(), y.len())?;
             let mut sum = f64::from(alpha);
             for (&x, &y) in x.iter().zip(y.iter()) {
@@ -463,6 +489,9 @@ real_level1!(
             x: Strided<'_, f32>,
             y: Strided<'_, f32>,
         ) -> Result<f64, LengthMismatch> {
+            if let (Some(x), Some(y)) = (x.as_slice(), y.as_slice()) {
+                return dsdot(x, y);
+            }
             crate::check_lengths(x.len(), y.len())?;
             let mut sum = 0.0;
             for (&x, &y) in x.iter().zip(y.iter()) {

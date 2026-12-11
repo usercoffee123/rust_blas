@@ -134,6 +134,105 @@ fn strided_views_validate_bounds_and_operate_on_logical_elements() {
 }
 
 #[test]
+fn unit_stride_uses_only_the_requested_span() {
+    let x = [f64::INFINITY; 35];
+    let mut y = [99.0_f64; 35];
+    let src = Strided::new(&x, 1, 1, 33).unwrap();
+    let mut dst = StridedMut::new(&mut y, 1, 1, 33).unwrap();
+    dst.add_scaled(-0.0, &src).unwrap();
+    assert_eq!(y, [99.0; 35]);
+
+    for (src_step, dst_step) in [(1, 1), (-1, -1), (1, -1), (-1, 1)] {
+        let x: [f64; 35] = std::array::from_fn(|i| i as f64);
+        let start = |step| if step > 0 { 1 } else { 33 };
+        let src = Strided::new(&x, start(src_step), src_step, 33).unwrap();
+        let mut y = [99.0_f64; 35];
+        let mut dst = StridedMut::new(&mut y, start(dst_step), dst_step, 33).unwrap();
+        let short = Strided::from_slice(&x[..2]);
+        let err = LengthMismatch { x: 2, y: 33 };
+        assert_eq!(dst.copy_from(&short), Err(err));
+        assert_eq!(dst.add_scaled(0.0, &short), Err(err));
+        assert!(dst.as_view().iter().all(|&v| v == 99.0));
+
+        dst.copy_from(&src).unwrap();
+        dst.scale(0.5);
+        dst.add_scaled(1.5, &src).unwrap();
+        assert_eq!(
+            dst.as_view().dot(&src),
+            Ok(2.0 * x[1..34].dot(&x[1..34]).unwrap())
+        );
+        for (i, &value) in y.iter().enumerate().skip(1).take(33) {
+            let from = if src_step == dst_step { i } else { 34 - i };
+            assert_eq!(value, 2.0 * x[from]);
+        }
+        assert_eq!([y[0], y[34]], [99.0; 2]);
+    }
+}
+
+#[test]
+fn reverse_unit_stride_keeps_logical_reduction_order() {
+    let x = [f64::INFINITY, 4.0, f64::NAN];
+    let rev = Strided::new(&x, 2, -1, 3).unwrap();
+    assert!(rev.norm().is_nan());
+    assert_eq!(rev.max_abs_index(), Some(0));
+    assert_eq!(Strided::from_slice(&x).norm(), f64::INFINITY);
+
+    let x = [-8.0_f64, 7.0, 8.0, 0.0];
+    assert_eq!(Strided::from_slice(&x).max_abs_index(), Some(0));
+    assert_eq!(Strided::new(&x, 3, -1, 4).unwrap().max_abs_index(), Some(1));
+}
+
+#[test]
+fn same_direction_reverse_swap_and_rotations_match_slices() {
+    use blas_rust::rotation::{rotate, rotate_strided, ModifiedRotation};
+
+    let (mut x, mut y) = ([1.0_f64, 2.0, 3.0], [-1.0_f64, -2.0, -3.0]);
+    let (mut dx, mut dy) = (x, y);
+    StridedMut::new(&mut x, 2, -1, 3)
+        .unwrap()
+        .swap_with(&mut StridedMut::new(&mut y, 2, -1, 3).unwrap())
+        .unwrap();
+    dx.swap_with(&mut dy).unwrap();
+    let m = ModifiedRotation {
+        h11: 1.0,
+        h12: 2.0,
+        h21: -0.5,
+        h22: -1.0,
+    };
+    m.apply_strided(
+        StridedMut::new(&mut x, 2, -1, 3).unwrap(),
+        StridedMut::new(&mut y, 2, -1, 3).unwrap(),
+    )
+    .unwrap();
+    m.apply(&mut dx, &mut dy).unwrap();
+    assert_eq!((x, y), (dx, dy));
+
+    let (mut x, mut y) = (
+        [Complex64::new(1.0, -1.0); 3],
+        [Complex64::new(2.0, 3.0); 3],
+    );
+    let (mut dx, mut dy) = (x, y);
+    let mut view = StridedMut::new(&mut x, 2, -1, 3).unwrap();
+    let src = Strided::new(&y, 2, -1, 3).unwrap();
+    let alpha = Complex64::new(0.0, 2.0);
+    view.scale(alpha);
+    view.scale_real(0.5);
+    view.add_scaled(alpha, &src).unwrap();
+    dx.scale(alpha);
+    dx.scale_real(0.5);
+    dx.add_scaled(alpha, &dy).unwrap();
+    rotate_strided(
+        0.5,
+        0.25,
+        StridedMut::new(&mut x, 2, -1, 3).unwrap(),
+        StridedMut::new(&mut y, 2, -1, 3).unwrap(),
+    )
+    .unwrap();
+    rotate(0.5, 0.25, &mut dx, &mut dy).unwrap();
+    assert_eq!((x, y), (dx, dy));
+}
+
+#[test]
 fn mutable_strided_iter_stops_at_the_view_endpoint() {
     for (start, stride, expected) in [
         (1, 2, [0, 10, 2, 30, 4, 5, 6]),
@@ -263,6 +362,10 @@ fn vector_iamax_preserves_first_index_and_nan_behavior() {
         assert_eq!(y.max_abs_index(), Some(index));
         assert_eq!(cx.max_abs_index(), Some(index));
         assert_eq!(cy.max_abs_index(), Some(index));
+        assert_eq!(Strided::from_slice(x).max_abs_index(), Some(index));
+        assert_eq!(Strided::from_slice(&y).max_abs_index(), Some(index));
+        assert_eq!(Strided::from_slice(&cx).max_abs_index(), Some(index));
+        assert_eq!(Strided::from_slice(&cy).max_abs_index(), Some(index));
     };
     check(&x, 63);
     check(&x[64..], 0);
@@ -319,6 +422,18 @@ fn vector_complex_and_mixed_reductions_cover_blocks_and_tails() {
         );
         assert_eq!(x.dot_precise(&y).unwrap(), f64::from(cross));
         assert_eq!(x.dot_precise_with_offset(&y, 0.25).unwrap(), cross + 0.25);
+        let (sx, sy) = (Strided::from_slice(&x), Strided::every(&y, 1).unwrap());
+        assert_eq!(sx.dot(&sy), Ok(cross));
+        assert_eq!(sx.dot_precise(&sy), Ok(f64::from(cross)));
+        assert_eq!(sx.dot_precise_with_offset(&sy, 0.25), Ok(cross + 0.25));
+        let (cx_view, cy_view) = (Strided::from_slice(&cx), Strided::from_slice(&cy));
+        let (zx_view, zy_view) = (Strided::from_slice(&zx), Strided::from_slice(&zy));
+        assert_eq!(cx_view.dot(&cy_view), cx.dot(&cy));
+        assert_eq!(zx_view.dot(&zy_view), zx.dot(&zy));
+        assert_eq!(cx_view.dot_unconjugated(&cy_view), cx.dot_unconjugated(&cy));
+        assert_eq!(zx_view.dot_unconjugated(&zy_view), zx.dot_unconjugated(&zy));
+        assert_eq!(cx_view.abs_sum(), sum);
+        assert_eq!(zx_view.norm(), zx.norm());
     }
     let x = [f32::MAX; 33];
     let y = [f32::MAX; 33];

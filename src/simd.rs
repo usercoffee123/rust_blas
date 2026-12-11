@@ -234,20 +234,21 @@ pub(crate) fn scal_f64(alpha: f64, x: &mut [f64]) {
 
 #[inline]
 pub(crate) fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
-    let vector_len = x.len() / 16 * 16;
+    let (x_blocks, x_tail) = x.as_chunks::<16>();
+    let (y_blocks, y_tail) = y.as_chunks::<16>();
     let mut sum0 = f32x4::splat(0.0);
     let mut sum1 = f32x4::splat(0.0);
     let mut sum2 = f32x4::splat(0.0);
     let mut sum3 = f32x4::splat(0.0);
-    for i in (0..vector_len).step_by(16) {
-        sum0 += load_f32(&x[i..i + 4]) * load_f32(&y[i..i + 4]);
-        sum1 += load_f32(&x[i + 4..i + 8]) * load_f32(&y[i + 4..i + 8]);
-        sum2 += load_f32(&x[i + 8..i + 12]) * load_f32(&y[i + 8..i + 12]);
-        sum3 += load_f32(&x[i + 12..i + 16]) * load_f32(&y[i + 12..i + 16]);
+    for (x, y) in x_blocks.iter().zip(y_blocks) {
+        sum0 += load_f32(&x[..4]) * load_f32(&y[..4]);
+        sum1 += load_f32(&x[4..8]) * load_f32(&y[4..8]);
+        sum2 += load_f32(&x[8..12]) * load_f32(&y[8..12]);
+        sum3 += load_f32(&x[12..]) * load_f32(&y[12..]);
     }
     let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
     let mut result = ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3];
-    for (xi, yi) in x[vector_len..].iter().zip(&y[vector_len..]) {
+    for (xi, yi) in x_tail.iter().zip(y_tail) {
         result += *xi * *yi;
     }
     result
@@ -255,20 +256,21 @@ pub(crate) fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
 
 #[inline]
 pub(crate) fn dot_f64(x: &[f64], y: &[f64]) -> f64 {
-    let vector_len = x.len() / 8 * 8;
+    let (x_blocks, x_tail) = x.as_chunks::<8>();
+    let (y_blocks, y_tail) = y.as_chunks::<8>();
     let mut sum0 = f64x2::splat(0.0);
     let mut sum1 = f64x2::splat(0.0);
     let mut sum2 = f64x2::splat(0.0);
     let mut sum3 = f64x2::splat(0.0);
-    for i in (0..vector_len).step_by(8) {
-        sum0 += load_f64(&x[i..i + 2]) * load_f64(&y[i..i + 2]);
-        sum1 += load_f64(&x[i + 2..i + 4]) * load_f64(&y[i + 2..i + 4]);
-        sum2 += load_f64(&x[i + 4..i + 6]) * load_f64(&y[i + 4..i + 6]);
-        sum3 += load_f64(&x[i + 6..i + 8]) * load_f64(&y[i + 6..i + 8]);
+    for (x, y) in x_blocks.iter().zip(y_blocks) {
+        sum0 += load_f64(&x[..2]) * load_f64(&y[..2]);
+        sum1 += load_f64(&x[2..4]) * load_f64(&y[2..4]);
+        sum2 += load_f64(&x[4..6]) * load_f64(&y[4..6]);
+        sum3 += load_f64(&x[6..]) * load_f64(&y[6..]);
     }
     let lanes = (sum0 + sum1 + sum2 + sum3).to_array();
     let mut result = lanes[0] + lanes[1];
-    for (xi, yi) in x[vector_len..].iter().zip(&y[vector_len..]) {
+    for (xi, yi) in x_tail.iter().zip(y_tail) {
         result += *xi * *yi;
     }
     result

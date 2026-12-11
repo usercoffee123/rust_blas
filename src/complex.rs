@@ -128,18 +128,26 @@ macro_rules! complex_level1 {
                 type Real = $real;
                 #[inline]
                 fn norm(&self) -> $real {
-                    let x = *self;
-                    nrm2_values(x.iter().copied())
+                    if let Some(x) = self.as_slice() {
+                        return crate::Vector::norm(x);
+                    }
+                    nrm2_values(self.iter().copied())
                 }
                 #[inline]
                 fn abs_sum(&self) -> $real {
-                    let x = *self;
-                    x.iter().map(|value| value.re.abs() + value.im.abs()).sum()
+                    if let Some(x) = self.as_slice() {
+                        return $asum(x);
+                    }
+                    self.iter()
+                        .map(|value| value.re.abs() + value.im.abs())
+                        .sum()
                 }
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
-                    let x = *self;
-                    let mut iter = x.iter().enumerate();
+                    if let Some(x) = self.as_slice() {
+                        return $iamax(x);
+                    }
+                    let mut iter = self.iter().enumerate();
                     let (mut best_index, first) = iter.next()?;
                     let mut best = first.re.abs() + first.im.abs();
                     for (index, value) in iter {
@@ -153,11 +161,12 @@ macro_rules! complex_level1 {
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
-                    let x = *self;
-                    let y = *other;
-                    crate::check_lengths(x.len(), y.len())?;
+                    if let (Some(x), Some(y)) = (self.as_slice(), other.as_slice()) {
+                        return crate::Vector::dot(x, y);
+                    }
+                    crate::check_lengths(self.len(), other.len())?;
                     let mut sum = $complex::new(0.0, 0.0);
-                    for (x, y) in x.iter().zip(y.iter()) {
+                    for (x, y) in self.iter().zip(other.iter()) {
                         let product = conjugate_multiply(*x, *y);
                         sum.re += product.re;
                         sum.im += product.im;
@@ -170,11 +179,12 @@ macro_rules! complex_level1 {
                 type Scalar = $complex;
                 #[inline]
                 fn dot_unconjugated(&self, other: &Self) -> Result<$complex, LengthMismatch> {
-                    let x = *self;
-                    let y = *other;
-                    crate::check_lengths(x.len(), y.len())?;
+                    if let (Some(x), Some(y)) = (self.as_slice(), other.as_slice()) {
+                        return crate::ComplexVector::dot_unconjugated(x, y);
+                    }
+                    crate::check_lengths(self.len(), other.len())?;
                     let mut sum = $complex::new(0.0, 0.0);
-                    for (x, y) in x.iter().zip(y.iter()) {
+                    for (x, y) in self.iter().zip(other.iter()) {
                         let product = multiply(*x, *y);
                         sum.re += product.re;
                         sum.im += product.im;
@@ -244,8 +254,11 @@ macro_rules! complex_level1 {
                 type Other<'a> = StridedMut<'a, $complex>;
                 #[inline]
                 fn scale(&mut self, alpha: $complex) -> () {
-                    let mut x = self.reborrow();
-                    for value in x.iter_mut() {
+                    if let Some(x) = self.unit_stride_data_mut() {
+                        crate::VectorMut::scale(x, alpha);
+                        return;
+                    }
+                    for value in self.iter_mut() {
                         *value = multiply(alpha, *value);
                     }
                 }
@@ -255,13 +268,15 @@ macro_rules! complex_level1 {
                     alpha: $complex,
                     source: &(impl AsRef<Self::Source<'a>> + ?Sized),
                 ) -> Result<(), LengthMismatch> {
-                    let x = *source.as_ref();
-                    let mut y = self.reborrow();
-                    crate::check_lengths(x.len(), y.len())?;
+                    let x = source.as_ref();
+                    if let Some((x, y)) = self.elementwise_slices(x) {
+                        return crate::VectorMut::add_scaled(y, alpha, x);
+                    }
+                    crate::check_lengths(x.len(), self.len())?;
                     if alpha.re == 0.0 && alpha.im == 0.0 {
                         return Ok(());
                     }
-                    for (x, y) in x.iter().zip(y.iter_mut()) {
+                    for (x, y) in x.iter().zip(self.iter_mut()) {
                         let product = multiply(alpha, *x);
                         y.re += product.re;
                         y.im += product.im;
@@ -273,10 +288,13 @@ macro_rules! complex_level1 {
                     &mut self,
                     other: &mut (impl AsMut<Self::Other<'a>> + ?Sized),
                 ) -> Result<(), LengthMismatch> {
-                    let mut x = self.reborrow();
-                    let mut y = other.as_mut().reborrow();
-                    crate::check_lengths(x.len(), y.len())?;
-                    for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+                    let y = other.as_mut();
+                    crate::check_lengths(self.len(), y.len())?;
+                    if let Some((x, y)) = self.elementwise_slices_mut(y) {
+                        x.swap_with_slice(y);
+                        return Ok(());
+                    }
+                    for (x, y) in self.iter_mut().zip(y.iter_mut()) {
                         std::mem::swap(x, y);
                     }
                     Ok(())
@@ -287,8 +305,11 @@ macro_rules! complex_level1 {
                 type Real = $real;
                 #[inline]
                 fn scale_real(&mut self, alpha: $real) -> () {
-                    let mut x = self.reborrow();
-                    for value in x.iter_mut() {
+                    if let Some(x) = self.unit_stride_data_mut() {
+                        crate::ComplexVectorMut::scale_real(x, alpha);
+                        return;
+                    }
+                    for value in self.iter_mut() {
                         value.re *= alpha;
                         value.im *= alpha;
                     }
@@ -375,6 +396,9 @@ macro_rules! complex_level1 {
                 mut x: StridedMut<'_, $complex>,
                 mut y: StridedMut<'_, $complex>,
             ) -> Result<(), LengthMismatch> {
+                if let Some((x, y)) = x.elementwise_slices_mut(&mut y) {
+                    return rot(c, s, x, y);
+                }
                 crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
                     let old_x = *x;

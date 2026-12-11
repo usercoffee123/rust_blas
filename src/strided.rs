@@ -142,6 +142,12 @@ impl<'a, T> Strided<'a, T> {
         self.len == 0
     }
 
+    /// Borrows the backing span only when it is in logical vector order.
+    #[inline]
+    pub(crate) fn as_slice(&self) -> Option<&'a [T]> {
+        (self.stride == 1).then_some(self.data)
+    }
+
     /// Iterates over the elements in logical vector order.
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> + '_ {
@@ -211,13 +217,39 @@ impl<'a, T> StridedMut<'a, T> {
         }
     }
 
+    /// Borrows the physical span for order-independent elementwise kernels.
     #[inline]
-    pub(crate) fn reborrow(&mut self) -> StridedMut<'_, T> {
-        StridedMut {
-            data: self.data,
-            stride: self.stride,
-            len: self.len,
+    pub(crate) fn unit_stride_data_mut(&mut self) -> Option<&mut [T]> {
+        if matches!(self.stride, -1 | 1) {
+            Some(self.data)
+        } else {
+            None
         }
+    }
+
+    /// Returns physical spans for elementwise updates. With two reversed
+    /// views, traversing both spans forwards preserves the logical pairing.
+    #[inline]
+    pub(crate) fn elementwise_slices<'b>(
+        &mut self,
+        source: &Strided<'b, T>,
+    ) -> Option<(&'b [T], &mut [T])> {
+        if self.stride != source.stride {
+            return None;
+        }
+        Some((source.data, self.unit_stride_data_mut()?))
+    }
+
+    /// Like `elementwise_slices`, for operations that update both vectors.
+    #[inline]
+    pub(crate) fn elementwise_slices_mut<'b>(
+        &mut self,
+        other: &'b mut StridedMut<'_, T>,
+    ) -> Option<(&mut [T], &'b mut [T])> {
+        if self.stride != other.stride {
+            return None;
+        }
+        Some((self.unit_stride_data_mut()?, other.data))
     }
 
     /// Copies elements in logical order after checking lengths.
@@ -227,6 +259,10 @@ impl<'a, T> StridedMut<'a, T> {
         T: Copy,
     {
         crate::check_lengths(source.len(), self.len())?;
+        if let Some((src, dst)) = self.elementwise_slices(source) {
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
         for (src, dst) in source.iter().zip(self.iter_mut()) {
             *dst = *src;
         }
