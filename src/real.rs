@@ -49,8 +49,64 @@ fn nrm2_f64<'a>(values: impl IntoIterator<Item = &'a f64>) -> f64 {
     real_norm!(f64, values)
 }
 
+macro_rules! sum_squares {
+    ($method:ident, $ty:ty) => {
+        #[inline]
+        fn $method(values: &[$ty]) -> f64 {
+            use wide::f64x2;
+            let (blocks, tail) = values.as_chunks::<8>();
+            let mut s0 = f64x2::ZERO;
+            let mut s1 = f64x2::ZERO;
+            let mut s2 = f64x2::ZERO;
+            let mut s3 = f64x2::ZERO;
+            for &[a, b, c, d, e, f, g, h] in blocks {
+                let x0 = f64x2::new([f64::from(a), f64::from(b)]);
+                let x1 = f64x2::new([f64::from(c), f64::from(d)]);
+                let x2 = f64x2::new([f64::from(e), f64::from(f)]);
+                let x3 = f64x2::new([f64::from(g), f64::from(h)]);
+                s0 += x0 * x0;
+                s1 += x1 * x1;
+                s2 += x2 * x2;
+                s3 += x3 * x3;
+            }
+            let [lo, hi] = ((s0 + s1) + (s2 + s3)).to_array();
+            tail.iter().fold(lo + hi, |s, &x| {
+                let x = f64::from(x);
+                s + x * x
+            })
+        }
+    };
+}
+
+sum_squares!(sum_squares_f32, f32);
+sum_squares!(sum_squares_f64, f64);
+
+#[inline]
+fn nrm2_f32_slice(values: &[f32]) -> f32 {
+    if values.len() >= 32 {
+        let sum = sum_squares_f32(values);
+        if sum.is_finite() {
+            return sum.sqrt() as f32;
+        }
+    }
+    nrm2_f32(values)
+}
+
+#[inline]
+fn nrm2_f64_slice(values: &[f64]) -> f64 {
+    if values.len() >= 32 {
+        let sum = sum_squares_f64(values);
+        // Fall back when the unscaled sum overflowed or subnormal squares
+        // could contribute more than a rounding unit to the sum.
+        if sum.is_finite() && sum >= f64::MIN_POSITIVE * values.len() as f64 {
+            return sum.sqrt();
+        }
+    }
+    nrm2_f64(values)
+}
+
 macro_rules! real_level1 {
-    ($module:ident, $ty:ty, $norm:ident, $axpy:path, $dot:path, $asum:path, $iamax:path, $scal:path, {$($mixed:item)*}) => {
+    ($module:ident, $ty:ty, $norm:ident, $norm_slice:ident, $axpy:path, $dot:path, $asum:path, $iamax:path, $scal:path, {$($mixed:item)*}) => {
         #[doc = concat!("Real BLAS-1 operations for `", stringify!($ty), "` values.")]
         pub(crate) mod $module {
             use crate::LengthMismatch;
@@ -61,7 +117,7 @@ macro_rules! real_level1 {
                 type Real = $ty;
                 #[inline]
                 fn norm(&self) -> $ty {
-                    super::$norm(self)
+                    super::$norm_slice(self)
                 }
                 #[inline]
                 fn abs_sum(&self) -> $ty {
@@ -190,6 +246,9 @@ macro_rules! real_level1 {
                     }
                     if let Some((x, y)) = self.elementwise_slices(x) {
                         $axpy(alpha, x, y);
+                        return Ok(());
+                    }
+                    if self.update_stride_two(x, |xi, yi| *yi += alpha * *xi) {
                         return Ok(());
                     }
                     for (xi, yi) in x.iter().zip(self.iter_mut()) {
@@ -454,6 +513,7 @@ real_level1!(
     s,
     f32,
     nrm2_f32,
+    nrm2_f32_slice,
     crate::simd::axpy_f32,
     crate::simd::dot_f32,
     crate::simd::asum_f32,
@@ -490,6 +550,7 @@ real_level1!(
     d,
     f64,
     nrm2_f64,
+    nrm2_f64_slice,
     crate::simd::axpy_f64,
     crate::simd::dot_f64,
     crate::simd::asum_f64,

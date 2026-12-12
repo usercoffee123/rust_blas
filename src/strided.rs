@@ -252,6 +252,45 @@ impl<'a, T> StridedMut<'a, T> {
         Some((self.unit_stride_data_mut()?, other.data))
     }
 
+    /// Applies an elementwise update to matching stride-two views.
+    /// The caller has already checked that the lengths match.
+    #[inline]
+    pub(crate) fn update_stride_two(
+        &mut self,
+        source: &Strided<'_, T>,
+        mut update: impl FnMut(&T, &mut T),
+    ) -> bool {
+        // Two reversed views can be traversed in physical order because
+        // reversal preserves the pairing between their elements.
+        if self.stride != source.stride || self.stride.unsigned_abs() != 2 {
+            return false;
+        }
+        // Leave the final lane group for the tail. Either view may
+        // end immediately at its last selected element.
+        let end = self.len.saturating_sub(1) / 4 * 8;
+        let (src_blocks, src_tail) = source.data.split_at(end);
+        let (dst_blocks, dst_tail) = self.data.split_at_mut(end);
+        for (src, dst) in src_blocks
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst_blocks.as_chunks_mut::<8>().0)
+        {
+            update(&src[0], &mut dst[0]);
+            update(&src[2], &mut dst[2]);
+            update(&src[4], &mut dst[4]);
+            update(&src[6], &mut dst[6]);
+        }
+        for (src, dst) in src_tail
+            .iter()
+            .step_by(2)
+            .zip(dst_tail.iter_mut().step_by(2))
+        {
+            update(src, dst);
+        }
+        true
+    }
+
     /// Copies elements in logical order after checking lengths.
     #[inline]
     pub fn copy_from(&mut self, source: &Strided<'_, T>) -> Result<(), crate::LengthMismatch>
@@ -261,6 +300,9 @@ impl<'a, T> StridedMut<'a, T> {
         crate::check_lengths(source.len(), self.len())?;
         if let Some((src, dst)) = self.elementwise_slices(source) {
             dst.copy_from_slice(src);
+            return Ok(());
+        }
+        if self.update_stride_two(source, |src, dst| *dst = *src) {
             return Ok(());
         }
         for (src, dst) in source.iter().zip(self.iter_mut()) {

@@ -693,7 +693,7 @@ mod private {
             mut out: MatrixMut<'_, Self>,
             options: GemmOptions<Self>,
         ) -> GemmBackend {
-            if options == GemmOptions::default() && workspace.try_cgemm(a, b, &mut out) {
+            if workspace.try_cgemm(a, b, &mut out, options) {
                 return GemmBackend::Sme;
             }
             gemm_checked(size, a, b, out, options);
@@ -737,7 +737,7 @@ mod private {
             mut out: MatrixMut<'_, Self>,
             options: GemmOptions<Self>,
         ) -> GemmBackend {
-            if options == GemmOptions::default() && workspace.try_zgemm(a, b, &mut out) {
+            if workspace.try_zgemm(a, b, &mut out, options) {
                 return GemmBackend::Sme;
             }
             gemm_checked(size, a, b, out, options);

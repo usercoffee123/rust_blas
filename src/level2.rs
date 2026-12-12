@@ -142,7 +142,11 @@ pub(crate) fn gemv_checked<T: MatrixScalar>(
         }
     } else {
         let mut first = 0;
-        if n >= 32 {
+        // The four-row kernel reuses x well while the matrix is cache
+        // resident. Stream one row at a time on larger working sets.
+        const TILED_BYTES: usize = 16 * 1024 * 1024;
+        let row_bytes = n.saturating_mul(std::mem::size_of::<T>());
+        if n >= 32 && m.saturating_mul(row_bytes) <= TILED_BYTES {
             for block in y.chunks_exact_mut(4) {
                 let rows = std::array::from_fn(|r| a.row(first + r));
                 let Some(sums) = crate::matrix::four_row_dot(rows, x) else {
@@ -265,16 +269,27 @@ pub fn gbmv<T: MatrixScalar>(
     if transposed(trans) {
         scale_y(y, beta);
         for (i, &xi) in x.iter().enumerate() {
-            for j in band_bounds(i, lower, upper, cols) {
-                y[j] = y[j] + alpha * xi * op(band[(i, band_index(i, j, lower))], trans);
+            let columns = band_bounds(i, lower, upper, cols);
+            if columns.is_empty() {
+                continue;
+            }
+            let start = band_index(i, columns.start, lower);
+            let values = &band.row(i)[start..start + columns.len()];
+            let ax = alpha * xi;
+            for (yj, &aij) in y[columns].iter_mut().zip(values) {
+                *yj = *yj + ax * op(aij, trans);
             }
         }
     } else {
         for (i, yi) in y.iter_mut().enumerate() {
-            let mut sum = T::zero();
-            for j in band_bounds(i, lower, upper, cols) {
-                sum = sum + band[(i, band_index(i, j, lower))] * x[j];
-            }
+            let columns = band_bounds(i, lower, upper, cols);
+            let sum = if columns.is_empty() {
+                T::zero()
+            } else {
+                let start = band_index(i, columns.start, lower);
+                let values = &band.row(i)[start..start + columns.len()];
+                crate::matrix::matrix_dot(values, &x[columns])
+            };
             update_y(yi, alpha * sum, beta);
         }
     }

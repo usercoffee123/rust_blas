@@ -1,7 +1,7 @@
 //! Reusable component packing for the checked complex SME2 kernels.
 
 use super::{grow, AppleGemm};
-use crate::{Complex32, Complex64, MatrixMut, MatrixRef};
+use crate::{Complex32, Complex64, GemmOptions, MatrixMut, MatrixRef, Transpose};
 
 macro_rules! complex_product {
     ($method:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $lanes:literal) => {
@@ -10,9 +10,24 @@ macro_rules! complex_product {
             a: MatrixRef<'_, $type>,
             b: MatrixRef<'_, $type>,
             out: &mut MatrixMut<'_, $type>,
+            options: GemmOptions<$type>,
         ) -> bool {
-            let (m, n, k) = (a.rows(), b.cols(), a.cols());
-            if !self.sme.$available() || m.min(n).min(k) < 128 {
+            let GemmOptions {
+                alpha,
+                beta,
+                op_a,
+                op_b,
+            } = options;
+            let (m, n, k) = (out.rows(), out.cols(), a.op_shape(op_a).1);
+            let zero = <$type>::new(0., 0.);
+            if !self.sme.$available()
+                || m.min(n).min(k) < 128
+                || alpha == zero
+                || !alpha.re.is_finite()
+                || !alpha.im.is_finite()
+                || !beta.re.is_finite()
+                || !beta.im.is_finite()
+            {
                 return false;
             }
             let scratch = &mut self.$scratch;
@@ -36,39 +51,77 @@ macro_rules! complex_product {
             let mut max_b: $real = 0.;
             const TILE: usize = 32;
             const LANES: usize = $lanes;
+            let mut pack_a = |index, z: $type| {
+                if !z.re.is_finite() || !z.im.is_finite() {
+                    return false;
+                }
+                max_a = max_a.max(z.re.abs()).max(z.im.abs());
+                ar[index] = z.re;
+                ai[index] = if op_a == Transpose::ConjugateTranspose {
+                    -z.im
+                } else {
+                    z.im
+                };
+                true
+            };
             for row in (0..m).step_by(LANES) {
                 let rows = (m - row).min(LANES);
-                for depth in (0..k).step_by(TILE) {
-                    for i in row..row + rows {
-                        for (p, z) in a
-                            .row(i)
-                            .iter()
-                            .enumerate()
-                            .take((depth + TILE).min(k))
-                            .skip(depth)
-                        {
-                            if !z.re.is_finite() || !z.im.is_finite() {
+                let offset = row * k;
+                if op_a == Transpose::None {
+                    for depth in (0..k).step_by(TILE) {
+                        let end = (depth + TILE).min(k);
+                        for i in 0..rows {
+                            for (q, &z) in a.row(row + i)[depth..end].iter().enumerate() {
+                                if !pack_a(offset + (depth + q) * rows + i, z) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for p in 0..k {
+                        for (i, &z) in a.row(p)[row..row + rows].iter().enumerate() {
+                            if !pack_a(offset + p * rows + i, z) {
                                 return false;
                             }
-                            max_a = max_a.max(z.re.abs()).max(z.im.abs());
-                            let index = row * k + p * rows + i - row;
-                            ar[index] = z.re;
-                            ai[index] = z.im;
                         }
                     }
                 }
             }
+            let mut pack_b = |index: usize, z: $type| {
+                if !z.re.is_finite() || !z.im.is_finite() {
+                    return false;
+                }
+                max_b = max_b.max(z.re.abs()).max(z.im.abs());
+                interleaved_b[index] = z.re;
+                interleaved_b[index + 1] = if op_b == Transpose::ConjugateTranspose {
+                    -z.im
+                } else {
+                    z.im
+                };
+                true
+            };
             for col in (0..n).step_by(LANES) {
                 let cols = (n - col).min(LANES);
-                for p in 0..k {
-                    let start = 2 * (col * k + p * cols);
-                    let dest = &mut interleaved_b[start..start + 2 * cols];
-                    for (dst, z) in dest.chunks_exact_mut(2).zip(&b.row(p)[col..col + cols]) {
-                        if !z.re.is_finite() || !z.im.is_finite() {
-                            return false;
+                let offset = 2 * col * k;
+                if op_b == Transpose::None {
+                    for p in 0..k {
+                        for (j, &z) in b.row(p)[col..col + cols].iter().enumerate() {
+                            if !pack_b(offset + 2 * (p * cols + j), z) {
+                                return false;
+                            }
                         }
-                        max_b = max_b.max(z.re.abs()).max(z.im.abs());
-                        dst.copy_from_slice(&[z.re, z.im]);
+                    }
+                } else {
+                    for depth in (0..k).step_by(TILE) {
+                        let end = (depth + TILE).min(k);
+                        for j in 0..cols {
+                            for (q, &z) in b.row(col + j)[depth..end].iter().enumerate() {
+                                if !pack_b(offset + 2 * ((depth + q) * cols + j), z) {
+                                    return false;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -85,9 +138,22 @@ macro_rules! complex_product {
             {
                 return false;
             }
+            let overwrite = beta == zero;
+            let unscaled = alpha == <$type>::new(1., 0.);
             for (i, row) in interleaved_c.chunks_exact(2 * n).enumerate() {
-                for (dst, z) in out.row_mut(i).iter_mut().zip(row.chunks_exact(2)) {
-                    *dst = <$type>::new(z[0], z[1]);
+                let row = out.row_mut(i).iter_mut().zip(row.chunks_exact(2));
+                if overwrite && unscaled {
+                    for (dst, z) in row {
+                        *dst = <$type>::new(z[0], z[1]);
+                    }
+                } else if overwrite {
+                    for (dst, z) in row {
+                        *dst = alpha * <$type>::new(z[0], z[1]);
+                    }
+                } else {
+                    for (dst, z) in row {
+                        *dst = alpha * <$type>::new(z[0], z[1]) + beta * *dst;
+                    }
                 }
             }
             true

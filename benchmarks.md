@@ -439,3 +439,129 @@ workspace uses the online packer.
 The page-group variant reduced sampled `4096³` data page walks to
 **1.67M** per call from **2.70M** with online packing. That reduction
 did not translate into a latency gain. [Page-group CPU counters](target/blas-kernel-trials.sIUpHN1L/page-group-profiles/cpu-counters.csv) · [Page-group hotspots](target/blas-kernel-trials.sIUpHN1L/page-group-profiles/hotspots.csv)
+
+## Second optimization pass
+
+Three agents each reviewed the previous 203-fixture sweep, cache and TLB
+counters, and hotspots for one BLAS level. Each agent then measured three
+rounds against the vendored OpenBLAS on the same Apple M4. The tables give
+representative paired medians from those rounds. OpenBLAS used one thread.
+The Rust before and after columns are for the listed backend.
+
+### Level 1
+
+OpenBLAS hoists signed stride handling in its Arm copy kernel. The Rust
+profiles showed iterator and bounds work on every element. For matching
+stride-two views, the retained COPY and AXPY loops update four elements
+at a time and handle the final partial group separately. A generic COPY
+iterator rewrite slowed the stride-16 controls and was removed.
+Contiguous NRM2 now uses SIMD with widened FP32 products. The original
+FP64 scaled reduction handles underflow, overflow, and nonfinite inputs.
+The reverse-order rerun put the unchanged stride-two norm controls within
+2%. [OpenBLAS copy kernel](vendor/openblas/kernel/arm64/copy.S)
+
+| Round and fixture | Before (µs) | Updated (µs) | OpenBLAS (µs) |
+| --- | ---: | ---: | ---: |
+| 1. Portable FP32 COPY, 4,099 elements, stride −2 | 2.273 | 0.601 | 1.113 |
+| 1. Portable FP64 COPY, 65,536 elements, stride 2 | 34.026 | 20.580 | 20.611 |
+| 2. Portable FP32 NRM2, 8,388,608 contiguous elements | 5,512.08 | 782.58 | 8,064 |
+| 2. Portable FP64 NRM2, 8,388,608 contiguous elements | 6,356.07 | 930.08 | 7,820 |
+| 3. Portable FP32 AXPY, 4,099 elements, stride −2 | 2.538 | 1.071 | 2.343 |
+| 3. Portable FP64 AXPY, 65,539 elements, stride −2 | 48.426 | 33.887 | 45.270 |
+
+[Level 1 timing, validation, and test artifacts](target/blas-next-level1/)
+
+### Level 2
+
+The banded GEMV profile showed arithmetic and per-entry indexing in the
+inner loop. Using the active band as a slice lets the existing dot kernel
+process the untransposed case. The native FP64 GEMV limit rises from
+32 to 128 MiB for non-transposed products, while transposed products keep
+the smaller limit because the kernel scans each column panel separately.
+For portable real GEMV, the first four-row SIMD rewrite gave inconsistent
+results. The retained path streams one matrix row at a time above
+16 MiB and uses the existing four-row blocking for smaller matrices.
+[OpenBLAS GBMV driver](vendor/openblas/driver/level2/gbmv_k.c) · [OpenBLAS SME2 GEMV kernel](vendor/openblas/kernel/arm64/gemv_n_sme2.c)
+
+| Round and fixture | Before (µs) | Updated (µs) | OpenBLAS (µs) |
+| --- | ---: | ---: | ---: |
+| 1. Portable DGBMV, order 1,024, bandwidth 128 | 80.061 | 27.053 | 32.931 |
+| 1. Portable DGBMV, order 1,024, bandwidth 32 | 13.301 | 7.154 | 12.590 |
+| 2. SME-preferred DGEMV, `4096²` untransposed | 2,450.87 | 1,837.38 | 1,856.18 |
+| 3. Portable DGEMV, `2048²` untransposed, four rotating matrices | 677.580 | 473.229 | 460.984 |
+| 3. Portable DGEMV, `4096²` untransposed | 2,418.70 | 1,899.09 | 1,856.84 |
+| 3. Portable SGEMV, `4096²` untransposed | 1,349.16 | 927.26 | 917.74 |
+
+[Level 2 timing, validation, and test artifacts](target/level2-next/)
+
+### Level 3
+
+The largest complex products exceeded the old portable staging cap
+and fell into scalar GEMM. The portable path now allows up to 32 MiB of
+transposed A staging and packs B directly with its transpose or
+conjugation. SME2 also handles qualifying transformed and scaled complex
+products using the same compact packing and applies alpha and beta on
+output. The wide FP32 profile spent nearly all its time in the
+full-tile loop with strided RHS loads. Extending online RHS packing to
+medium row counts reduced that cost. The existing larger-depth policy is
+preserved for the newly covered row counts.
+[OpenBLAS GEMM driver](vendor/openblas/driver/level3/level3.c) · [OpenBLAS M4 kernel selection](vendor/openblas/kernel/arm64/KERNEL.VORTEXM4)
+
+| Round and fixture | Before (ms) | Updated (ms) | OpenBLAS (ms) |
+| --- | ---: | ---: | ---: |
+| 1. Portable CGEMM, `1536 × 1024 × 1024` HT | 425.06 | 157.56 | 9.09 |
+| 1. Portable ZGEMM, `1536 × 1024 × 1024` HT | 835.99 | 366.99 | 35.17 |
+| 2. Native CGEMM, `1536 × 1024 × 1024` HT | 157.54 | 14.14 | 9.08 |
+| 2. Native ZGEMM, `1536 × 1024 × 1024` HT | 337.17 | 68.21 | 34.76 |
+| 2. Native ZGEMM, padded and scaled `513 × 509 × 517` NH | 26.63 | 3.53 | 3.06 |
+| 3. Native SGEMM, `1024 × 4096 × 2048` NN | 46.63 | 10.84 | 10.59 |
+| 3. Native SGEMM, `256 × 4096 × 2048` NN | 13.23 | 3.52 | 2.81 |
+
+[Level 3 timing, validation, and test artifacts](target/blas-next-l3/)
+
+### Metal crossover check
+
+The faster wide SME2 path prompted a separate Metal routing trial. A
+five-round matched comparison confirmed that Metal still wins on these
+unprepared shapes even with the improved CPU kernel. Forcing the jobs to
+SME raised end-to-end latency from **2.03 to 2.29 ms** at
+`128 × 4096 × 2048`, **2.85 to 3.53 ms** at `256 × 4096 × 2048`,
+and **8.69 to 11.21 ms** at `1024 × 4096 × 2048`. All trial outputs
+validated. The routing change was reverted.
+[Existing routes](target/blas-next-pass.jIkVZB9v/old-route/comparison.csv) · [Forced SME routes](target/blas-next-pass.jIkVZB9v/new-route/comparison.csv)
+
+### Integrated verification and profiling
+
+The final 203-fixture comparison completed in **73.4 seconds**.
+All **812 fixture/backend pairs** passed OpenBLAS validation. The
+default release suite passed **76 tests**, and the release suite with
+required SME2 and Metal hardware, threading, and reference BLAS passed
+**127 tests**.
+
+On the final build, native HT CGEMM took **13.85 ms** versus **9.14 ms**
+for OpenBLAS. Native HT ZGEMM took **67.71 ms** versus **34.75 ms**.
+Native wide SGEMM at `1024 × 4096 × 2048` took **11.23 ms** versus
+**10.57 ms**. Portable ZHERK at `512 × 512` rose from **15.24 to
+15.81 ms** between the full-fixture sweeps, a **3.8%** increase.
+
+Instruments captured five portable and four native fixture phases on the
+final build. These selected events are main-thread estimates per call.
+The older column comes from the original profiles collected before the
+two follow-up passes.
+
+| Fixture and sampled event | Original Rust | Final Rust |
+| --- | ---: | ---: |
+| Portable FP32 COPY, 4,099 elements, stride −2, instructions | 69,955 | 12,424 |
+| Portable FP64 NRM2, 8,388,608 entries, instructions | 126.0M | 13.6M |
+| Portable DGBMV, order 1,024, bandwidth 128, instructions | 882.6k | 539.3k |
+| Native DGEMV, `4096²` untransposed, instructions | 29.4M | 1.83M |
+| Native HT CGEMM, `1536 × 1024 × 1024`, L1 data refills | 27.47M | 351k |
+| Native HT ZGEMM, `1536 × 1024 × 1024`, L1 data refills | 58.49M | 625k |
+| Native SGEMM, `1024 × 4096 × 2048`, data page walks | 1.58k | 331k |
+
+The wide SGEMM trace moved from the strided full-tile loop to the
+online-packing kernel. Its faster elapsed time came with more sampled
+page walks. The complex HT hotspots moved from scalar complex
+arithmetic to the split-complex SME2 kernels.
+
+[All final timings](target/blas-next-pass.jIkVZB9v/full/comparison.csv) · [Per-arm validation and timing spread](target/blas-next-pass.jIkVZB9v/full/summary.csv) · [Final cache and TLB counters](target/blas-next-pass.jIkVZB9v/focus-profiles/cpu-counters.csv) · [Final hotspots](target/blas-next-pass.jIkVZB9v/focus-profiles/hotspots.csv)

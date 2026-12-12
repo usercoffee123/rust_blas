@@ -382,16 +382,20 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         // The native dot kernel needs enough work to amortize the
-        // streaming-mode switch and horizontal reductions. Keep both
-        // orientations on portable Rust above the tuned 32 MiB range.
-        const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        // streaming-mode switch and horizontal reductions. The transpose
+        // kernel scans each column panel separately, so keep its smaller
+        // working-set cutoff.
+        let (min_elements, max_elements) = if transposed {
+            (4096, 4 * 1024 * 1024)
+        } else {
+            (8192, 16 * 1024 * 1024)
+        };
         let elements = m.saturating_mul(n);
-        let min_elements = if transposed { 4096 } else { 8192 };
         if !self.gemv_f64
             || alpha == 0.
             || out < 16
             || (!transposed && inner < 128)
-            || !(min_elements..=MAX_ELEMENTS).contains(&elements)
+            || !(min_elements..=max_elements).contains(&elements)
         {
             return Ok(false);
         }
@@ -585,13 +589,17 @@ impl Sme {
             return 0;
         }
         let large_rectangular = m >= 256 && n >= 1024 && k >= 3072;
-        let short_wide = self.f32_sme2 && (128..256).contains(&m) && n >= 4096 && k >= 1536;
-        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !short_wide {
+        let wide = self.f32_sme2
+            && (128..=1024).contains(&m)
+            && n >= 4096
+            && k >= 1536
+            && (m < 256 || k < 3072);
+        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !wide {
             return 0;
         }
         // The packed A and B working set stays within a few MiB even when
         // the row-major RHS spans many more pages.
-        let max_columns = if short_wide { 256 } else { MAX_GROUP_COLUMNS };
+        let max_columns = if wide { 256 } else { MAX_GROUP_COLUMNS };
         (scratch_len / k).min(n).min(max_columns) / TILE * TILE
     }
 

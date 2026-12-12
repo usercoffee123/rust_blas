@@ -207,7 +207,7 @@ fn dgemm_scaled_output_above_scratch_cap_keeps_native_tail() {
 }
 
 #[test]
-fn complex_sme2_gemm_handles_partial_tiles_and_padded_output() {
+fn complex_sme2_gemm_handles_partial_tiles_padded_views_and_options() {
     use blas_rust::{Complex32, Complex64};
 
     let (m, n, k) = (129, 131, 133);
@@ -215,34 +215,111 @@ fn complex_sme2_gemm_handles_partial_tiles_and_padded_output() {
     let sme = Sme::detect();
     macro_rules! check_complex {
         ($complex:ident, $available:ident) => {{
-            let a: Vec<_> = (0..m * k)
-                .map(|i| $complex::new((i % 19) as _, (i % 11) as _))
-                .collect();
-            let b: Vec<_> = (0..k * n)
-                .map(|i| $complex::new((i % 7) as _, (i % 13) as _))
-                .collect();
-            let a = MatrixRef::new(&a, m, k).unwrap();
-            let b = MatrixRef::new(&b, k, n).unwrap();
-            let mut actual = vec![$complex::new(-1., 2.); m * stride];
-            let mut expected = actual.clone();
-            a.mul_mat_into(
-                b,
-                MatrixMut::with_stride(&mut expected, m, n, stride).unwrap(),
-            )
-            .unwrap();
-            let backend = GemmWorkspace::prefer_sme()
-                .mul_mat_into(
-                    a,
+            let zero = $complex::new(0., 0.);
+            let one = $complex::new(1., 0.);
+            let pad = $complex::new(31., -9.);
+            let invalid = $complex::new(f32::NAN as _, f32::NAN as _);
+            let mut workspace = GemmWorkspace::prefer_sme();
+            for (op_a, op_b, alpha, beta) in [
+                (Transpose::None, Transpose::None, one, zero),
+                (
+                    Transpose::ConjugateTranspose,
+                    Transpose::Transpose,
+                    one,
+                    zero,
+                ),
+                (
+                    Transpose::None,
+                    Transpose::ConjugateTranspose,
+                    $complex::new(0.5, -0.25),
+                    $complex::new(0.25, 0.5),
+                ),
+            ] {
+                let options = GemmOptions {
+                    op_a,
+                    op_b,
+                    alpha,
+                    beta,
+                };
+                let (ar, ac) = if op_a == Transpose::None {
+                    (m, k)
+                } else {
+                    (k, m)
+                };
+                let (br, bc) = if op_b == Transpose::None {
+                    (k, n)
+                } else {
+                    (n, k)
+                };
+                let (lda, ldb) = (ac + 3, bc + 5);
+                let mut a = vec![invalid; ar * lda];
+                let mut b = vec![invalid; br * ldb];
+                for (i, row) in a.chunks_exact_mut(lda).enumerate() {
+                    for (j, v) in row[..ac].iter_mut().enumerate() {
+                        *v = $complex::new(((i + j) % 19) as _, ((i + j * 2) % 11) as _);
+                    }
+                }
+                for (i, row) in b.chunks_exact_mut(ldb).enumerate() {
+                    for (j, v) in row[..bc].iter_mut().enumerate() {
+                        *v = $complex::new(((i + j) % 7) as _, ((i + j * 2) % 13) as _);
+                    }
+                }
+                let a = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
+                let b = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
+                let mut actual = vec![pad; m * stride];
+                for row in actual.chunks_exact_mut(stride) {
+                    row[..n].fill(if beta == zero {
+                        invalid
+                    } else {
+                        $complex::new(-1., 2.)
+                    });
+                }
+                let mut expected = actual.clone();
+                a.mul_mat_into_with(
                     b,
-                    MatrixMut::with_stride(&mut actual, m, n, stride).unwrap(),
+                    MatrixMut::with_stride(&mut expected, m, n, stride).unwrap(),
+                    options,
                 )
                 .unwrap();
-            if sme.as_ref().is_some_and(Sme::$available) {
-                assert_eq!(backend, GemmBackend::Sme);
+                let backend = workspace
+                    .mul_mat_into_with(
+                        a,
+                        b,
+                        MatrixMut::with_stride(&mut actual, m, n, stride).unwrap(),
+                        options,
+                    )
+                    .unwrap();
+                if sme.as_ref().is_some_and(Sme::$available) {
+                    assert_eq!(backend, GemmBackend::Sme);
+                }
+                assert_eq!(actual, expected);
             }
-            assert_eq!(actual, expected);
         }};
     }
     check_complex!(Complex32, supports_cgemm);
     check_complex!(Complex64, supports_f64_gemm);
+}
+
+#[test]
+fn wide_sgemm_reuses_packed_rhs_with_partial_tiles() {
+    let Some(sme) = Sme::detect().filter(Sme::supports_cgemm) else {
+        return;
+    };
+    let (m, n, k) = (257, 4099, 1537);
+    let a: Vec<_> = (0..m)
+        .flat_map(|i| std::iter::repeat_n((i % 5 + 1) as f32, k))
+        .collect();
+    let b: Vec<_> = (0..n * k).map(|j| (j % n % 7 + 1) as f32).collect();
+    let mut scratch = vec![0.; m * k];
+    let len = sme.recommended_b_scratch_len(m, n, k);
+    assert_eq!(len, 256 * k);
+    let mut rhs = vec![0.; len];
+    let mut out = vec![f32::NAN; m * n];
+    sme.mul_into_with_b_scratch(m, n, k, &a, &b, &mut out, &mut scratch, &mut rhs)
+        .unwrap();
+    for (i, row) in out.chunks_exact(n).enumerate() {
+        for (j, &value) in row.iter().enumerate() {
+            assert_eq!(value, ((i % 5 + 1) * (j % 7 + 1) * k) as f32);
+        }
+    }
 }

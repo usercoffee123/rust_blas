@@ -87,6 +87,32 @@ fn gbmv_matches_dense_in_both_orientations() {
 }
 
 #[test]
+fn gbmv_respects_padding_and_handles_rows_outside_the_band() {
+    let q = f64::NAN;
+    let stored = [q, 2., 3., q, 4., 5., q, q, 6., q, q, q, q, q, q, q, q, q, q];
+    let band = MatrixRef::with_stride(&stored, 5, 3, 4).unwrap();
+
+    let mut direct = [2.; 5];
+    gbmv(N, 2., band, 2, 1, 1, &[3., -2.], -0.5, &mut direct).unwrap();
+    assert_eq!(direct, [-1., 3., -25., -1., -1.]);
+
+    let mut transpose = [4.; 2];
+    gbmv(
+        T,
+        2.,
+        band,
+        2,
+        1,
+        1,
+        &[3., -2., 1., q, q],
+        -0.5,
+        &mut transpose,
+    )
+    .unwrap();
+    assert_eq!(transpose, [-6., 8.]);
+}
+
+#[test]
 fn symmetric_and_hermitian_formats_match_expected_products() {
     let nan = f64::NAN;
     let x = [1.0, -2.0, 3.0];

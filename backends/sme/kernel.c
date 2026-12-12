@@ -363,9 +363,10 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     }
     const size_t full_m = m / A_PANEL_ROWS * A_PANEL_ROWS;
     const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
-    // The grouped path only handles fewer than 256 rows when Rust selects
-    // the short-wide layout with its smaller RHS working set.
-    const int use_sme2 = m < 256 && blas_rust_sme2_f32_available();
+    // Reuse packed RHS tiles across the wider products that can amortize
+    // the first strided load over several row panels.
+    const int use_sme2 = m <= 1024 && n >= 4096 && k >= 1536 &&
+                         (m < 256 || k < 3072) && blas_rust_sme2_f32_available();
     for (size_t start = 0; start < full_n; start += group) {
         const size_t width = full_n - start < group ? full_n - start : group;
         if (use_sme2) {

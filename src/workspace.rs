@@ -20,10 +20,11 @@ macro_rules! complex_workspace {
             a: MatrixRef<'_, $scalar>,
             b: MatrixRef<'_, $scalar>,
             out: &mut MatrixMut<'_, $scalar>,
+            options: GemmOptions<$scalar>,
         ) -> bool {
             self.apple
                 .as_mut()
-                .is_some_and(|apple| apple.$kernel(a, b, out))
+                .is_some_and(|apple| apple.$kernel(a, b, out, options))
         }
     };
 }

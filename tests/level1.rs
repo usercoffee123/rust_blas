@@ -72,6 +72,97 @@ fn nrm2_handles_extreme_and_non_finite_values() {
 }
 
 #[test]
+fn long_norms_preserve_extreme_values_and_exception_order() {
+    let mut x = [1e-300_f64; 33];
+    assert!((x.norm() / 1e-300 - 33.0_f64.sqrt()).abs() < 2e-15);
+
+    x.fill(0.0);
+    x[0] = f64::MAX / 2.0;
+    x[32] = f64::MAX / 2.0;
+    assert!((x.norm() / (f64::MAX / 2.0) - 2.0_f64.sqrt()).abs() < 2e-15);
+    x[0] = f64::INFINITY;
+    x[32] = f64::NAN;
+    assert_eq!(x.norm(), f64::INFINITY);
+    x.swap(0, 32);
+    assert!(x.norm().is_nan());
+
+    let mut x = [0.0_f32; 33];
+    x[0] = f32::MAX / 2.0;
+    x[32] = f32::MAX / 2.0;
+    assert!((x.norm() / (f32::MAX / 2.0) - 2.0_f32.sqrt()).abs() <= f32::EPSILON);
+    x.fill(0.0);
+    x[..4].fill(f32::from_bits(1));
+    assert_eq!(x.norm(), f32::from_bits(2));
+    x.fill(0.0);
+    x[0] = f32::INFINITY;
+    x[32] = f32::NAN;
+    assert_eq!(x.norm(), f32::INFINITY);
+    x.swap(0, 32);
+    assert!(x.norm().is_nan());
+}
+
+#[test]
+fn stride_two_copy_preserves_gaps_and_a_short_final_group() {
+    for len in [0_usize, 1, 4, 5, 8, 9] {
+        let padded_len = 2 * len;
+        let span_len = padded_len.saturating_sub(1);
+        let mut source = vec![usize::MAX; padded_len];
+        for (i, value) in source.iter_mut().step_by(2).enumerate() {
+            *value = i;
+        }
+        let check = |out: &[usize]| {
+            for (i, &value) in out.iter().enumerate() {
+                assert_eq!(value, if i % 2 == 0 { i / 2 } else { usize::MAX });
+            }
+        };
+
+        let mut padded = vec![usize::MAX; padded_len];
+        StridedMut::every(&mut padded, 2)
+            .unwrap()
+            .copy_from(&Strided::new(&source[..span_len], 0, 2, len).unwrap())
+            .unwrap();
+        check(&padded);
+
+        let mut cropped = vec![usize::MAX; span_len];
+        StridedMut::new(&mut cropped, 0, 2, len)
+            .unwrap()
+            .copy_from(&Strided::every(&source, 2).unwrap())
+            .unwrap();
+        check(&cropped);
+
+        let start = span_len.saturating_sub(1);
+        cropped.fill(usize::MAX);
+        StridedMut::new(&mut cropped, start, -2, len)
+            .unwrap()
+            .copy_from(&Strided::new(&padded, start, -2, len).unwrap())
+            .unwrap();
+        check(&cropped);
+    }
+}
+
+#[test]
+fn reversed_stride_two_axpy_updates_only_selected_elements() {
+    let x = [
+        1.0_f64,
+        f64::NAN,
+        2.,
+        f64::NAN,
+        3.,
+        f64::NAN,
+        4.,
+        f64::NAN,
+        5.,
+    ];
+    let x = Strided::new(&x, 8, -2, 5).unwrap();
+    let mut y = [10.0_f64; 10];
+    StridedMut::new(&mut y, 8, -2, 5)
+        .unwrap()
+        .add_scaled(-2., &x)
+        .unwrap();
+    assert_eq!(y, [8., 10., 6., 10., 4., 10., 2., 10., 0., 10.]);
+}
+
+#[test]
 fn axpy_with_zero_alpha_does_not_read_non_finite_values_into_output() {
     let mut y = [1.0_f64];
     y.add_scaled(0.0, &[f64::INFINITY]).unwrap();

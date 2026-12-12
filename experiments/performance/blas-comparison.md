@@ -8,7 +8,7 @@ row-major operands, coefficients, storage, and output size.
 | --- | --- |
 | `openblas` | The linked OpenBLAS CBLAS library |
 | `portable` | The portable Rust APIs, including their CPU SIMD kernels |
-| `native` | Rust with the SME workspace for real GEMM and SME2 preference for FP64 GEMV |
+| `native` | Rust with the SME workspace for real and complex GEMM and SME2 preference for real GEMV |
 | `metal` | The public Metal workspace for FP32 GEMM and the native Rust arm's CPU path for other operations |
 
 The actual route is reported for every timed arm. An SME or Metal

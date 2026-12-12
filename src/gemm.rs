@@ -266,7 +266,7 @@ pub(crate) fn symm_f64(
 fn transpose_complex<T: MatrixScalar>(input: MatrixRef<'_, T>, conj: bool) -> Option<Vec<T>> {
     let (rows, cols) = (input.rows(), input.cols());
     let len = rows.checked_mul(cols)?;
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
     if len > MAX_BYTES / std::mem::size_of::<T>() {
         return None;
     }
@@ -316,14 +316,12 @@ macro_rules! packed_complex_gemm {
             if m < min_rows || k < 32 || n < 32 {
                 return false;
             }
-            // On AArch64 the fused complex microkernel amortizes panel packing
-            // and even a transpose copy on smaller matrices. Elsewhere the
-            // copy needs more work to pay for itself.
+            // The fused kernel can cover the cost of packing smaller products.
+            // Other targets need more work to amortize a transformed operand.
             if !fused && (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
                 return false;
             }
             let a_storage;
-            let b_storage;
             let a = if ta == Transpose::None {
                 a
             } else {
@@ -332,15 +330,6 @@ macro_rules! packed_complex_gemm {
                 };
                 a_storage = data;
                 MatrixRef::new(&a_storage, m, k).expect("transposed shape")
-            };
-            let b = if tb == Transpose::None {
-                b
-            } else {
-                let Some(data) = transpose_complex(b, tb == Transpose::ConjugateTranspose) else {
-                    return false;
-                };
-                b_storage = data;
-                MatrixRef::new(&b_storage, k, n).expect("transposed shape")
             };
             let zero = $complex::new(0.0, 0.0);
             let mut packed = [[$vec::ZERO; 4]; KC];
@@ -369,8 +358,8 @@ macro_rules! packed_complex_gemm {
                         // belongs to the current column tile on later row tiles.
                         if (k > KC && !reuse) || i == 0 {
                             for (q, out) in panel.iter_mut().enumerate() {
-                                let input = &b.row(p + q)[j..j + cols];
-                                if cols == NR {
+                                if tb == Transpose::None && cols == NR {
+                                    let input = &b.row(p + q)[j..j + NR];
                                     *out = [
                                         $vec::from(std::array::from_fn(|x| input[x].re)),
                                         $vec::from(std::array::from_fn(|x| input[x].im)),
@@ -381,9 +370,25 @@ macro_rules! packed_complex_gemm {
                                 }
                                 let mut re = [0.0; NR];
                                 let mut im = [0.0; NR];
-                                for ((r, i), value) in re.iter_mut().zip(&mut im).zip(input) {
-                                    *r = value.re;
-                                    *i = value.im;
+                                if tb == Transpose::None {
+                                    for ((r, i), value) in
+                                        re.iter_mut().zip(&mut im).zip(&b.row(p + q)[j..j + cols])
+                                    {
+                                        *r = value.re;
+                                        *i = value.im;
+                                    }
+                                } else {
+                                    // Transpose B while packing so a separate copy of
+                                    // the full operand is unnecessary.
+                                    for s in 0..cols {
+                                        let value = b.row(j + s)[p + q];
+                                        re[s] = value.re;
+                                        im[s] = if tb == Transpose::ConjugateTranspose {
+                                            -value.im
+                                        } else {
+                                            value.im
+                                        };
+                                    }
                                 }
                                 *out = [
                                     $vec::from(std::array::from_fn(|x| re[x])),

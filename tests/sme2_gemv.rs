@@ -211,3 +211,26 @@ fn fp32_sme2_gemv_handles_partial_vectors_and_padded_rows() {
         }
     }
 }
+
+#[test]
+fn f64_sme2_gemv_uses_native_for_large_padded_nontransposed_input() {
+    let (m, n, stride) = (2049, 2049, 2052);
+    let mut storage = vec![f64::NAN; (m - 1) * stride + n];
+    for i in 0..m {
+        storage[i * stride..i * stride + n].fill((i % 9) as f64 - 4.);
+    }
+    let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+    let x = vec![1.; n];
+    let mut y = vec![f64::NAN; m];
+    let sme = Sme::detect();
+    let backend = a
+        .mul_vec_into_with_sme(&x, &mut y, GemvOptions::default(), sme.as_ref())
+        .unwrap();
+    if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
+        assert_eq!(backend, GemvBackend::Sme2);
+    }
+    assert!(y
+        .iter()
+        .enumerate()
+        .all(|(i, &yi)| yi == ((i % 9) as f64 - 4.) * n as f64));
+}

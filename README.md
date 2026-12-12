@@ -98,10 +98,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Enable `sme` for contiguous FP32 overwrite GEMM or `sme2-gemm` for FP64
-  GEMM with transpose, scaling, and strided views. Unsupported shapes or
-  systems use portable Rust. The SME2 workspace also accelerates eligible
-  untransposed complex overwrite products.
+- Enable `sme` for contiguous FP32 overwrite GEMM or `sme2-gemm` for eligible
+  FP64 and complex GEMM with transpose, scaling, and strided views.
+  Unsupported shapes or systems use portable Rust.
 - Enable `threading` and call `gemm.set_num_threads` with a
   `NonZeroUsize` to set the worker limit for supported real GEMM paths.
   The default is one worker.
