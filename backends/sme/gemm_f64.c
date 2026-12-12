@@ -168,15 +168,18 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
             }
         }
     }
+    const int online_b = pack_b && !tb && alpha == 1. && beta == 0. && n >= 2048;
     for (size_t j = 0; j < nw; j += 32) {
         if (tb)
             pack_b_transposed(32, k, b + j * ldb, ldb, bpbuf);
-        else if (pack_b)
+        else if (pack_b && !online_b)
             for (size_t p = 0; p < k; ++p)
                 __builtin_memcpy(bpbuf + p * 32, b + p * ldb + j, 32 * sizeof(double));
-        const double *rhs = (tb || pack_b) ? bpbuf : b + j;
-        const size_t stride = (tb || pack_b) ? 32 : ldb;
         for (size_t i = 0; i < mw; i += 16) {
+            const int pack_now = online_b && i == 0;
+            const int use_packed = (tb || pack_b) && !pack_now;
+            const double *rhs = use_packed ? bpbuf : b + j;
+            const size_t stride = use_packed ? 32 : ldb;
             const double *panel = scratch + i * k;
             svzero_za();
             for (size_t p = 0; p < k; ++p) {
@@ -195,6 +198,13 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
                 const svfloat64_t b3 = svld1_f64(all, bp + 24);
                 svmopa_za64_f64_m(3, all, all, av0, b3);
                 svmopa_za64_f64_m(7, all, all, av1, b3);
+                if (pack_now) {
+                    double *dst = bpbuf + p * 32;
+                    svst1_f64(all, dst, b0);
+                    svst1_f64(all, dst + 8, b1);
+                    svst1_f64(all, dst + 16, b2);
+                    svst1_f64(all, dst + 24, b3);
+                }
             }
             // The overwrite case can store ZA directly without reading C
             // or moving accumulators into vector registers to scale them.

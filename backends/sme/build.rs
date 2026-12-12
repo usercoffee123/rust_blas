@@ -4,7 +4,9 @@ fn main() {
     println!("cargo:rerun-if-changed=kernel.c");
     println!("cargo:rerun-if-changed=gemm_f32_narrow.c");
     println!("cargo:rerun-if-changed=gemv.c");
+    println!("cargo:rerun-if-changed=gemv_f32.c");
     println!("cargo:rerun-if-changed=gemm_f64.c");
+    println!("cargo:rerun-if-changed=gemm_complex.c");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=AR");
     if env::var("TARGET").as_deref() != Ok("aarch64-apple-darwin") {
@@ -46,11 +48,17 @@ fn main() {
             "gemv.o",
             "-march=armv8.5-a+sme2+sme-f64f64",
         ));
+        objects.push(compile("gemv_f32.c", "gemv_f32.o", "-march=armv8.5-a+sme2"));
     }
     if env::var_os("CARGO_FEATURE_SME2_GEMM").is_some() {
         objects.push(compile(
             "gemm_f64.c",
             "gemm_f64.o",
+            "-march=armv8.5-a+sme2+sme-f64f64",
+        ));
+        objects.push(compile(
+            "gemm_complex.c",
+            "gemm_complex.o",
             "-march=armv8.5-a+sme2+sme-f64f64",
         ));
     }

@@ -1,4 +1,19 @@
-// Keep the original slice loop shape for the contiguous specialization.
+#[inline]
+fn nrm2_f32<'a>(values: impl IntoIterator<Item = &'a f32>) -> f32 {
+    // All finite f32 squares and their sum over an addressable slice
+    // fit in f64. Widening also preserves small terms in long reductions.
+    let mut sum = 0.;
+    for &value in values {
+        if !value.is_finite() {
+            return value.abs();
+        }
+        let value = f64::from(value);
+        sum += value * value;
+    }
+    sum.sqrt() as f32
+}
+
+// FP64 still needs scaling to protect intermediate squares.
 macro_rules! real_norm {
     ($ty:ty, $values:expr) => {{
         let mut scale: $ty = 0.0;
@@ -29,8 +44,13 @@ macro_rules! real_norm {
     }};
 }
 
+#[inline]
+fn nrm2_f64<'a>(values: impl IntoIterator<Item = &'a f64>) -> f64 {
+    real_norm!(f64, values)
+}
+
 macro_rules! real_level1 {
-    ($module:ident, $ty:ty, $axpy:path, $dot:path, $asum:path, $iamax:path, $scal:path, {$($mixed:item)*}) => {
+    ($module:ident, $ty:ty, $norm:ident, $axpy:path, $dot:path, $asum:path, $iamax:path, $scal:path, {$($mixed:item)*}) => {
         #[doc = concat!("Real BLAS-1 operations for `", stringify!($ty), "` values.")]
         pub(crate) mod $module {
             use crate::LengthMismatch;
@@ -41,8 +61,7 @@ macro_rules! real_level1 {
                 type Real = $ty;
                 #[inline]
                 fn norm(&self) -> $ty {
-                    let x = self;
-                    real_norm!($ty, x)
+                    super::$norm(self)
                 }
                 #[inline]
                 fn abs_sum(&self) -> $ty {
@@ -71,8 +90,7 @@ macro_rules! real_level1 {
                     if let Some(x) = self.as_slice() {
                         return crate::Vector::norm(x);
                     }
-                    let x = *self;
-                    real_norm!($ty, x.iter())
+                    super::$norm(self.iter())
                 }
                 #[inline]
                 fn abs_sum(&self) -> $ty {
@@ -435,6 +453,7 @@ macro_rules! real_level1 {
 real_level1!(
     s,
     f32,
+    nrm2_f32,
     crate::simd::axpy_f32,
     crate::simd::dot_f32,
     crate::simd::asum_f32,
@@ -470,6 +489,7 @@ real_level1!(
 real_level1!(
     d,
     f64,
+    nrm2_f64,
     crate::simd::axpy_f64,
     crate::simd::dot_f64,
     crate::simd::asum_f64,

@@ -69,6 +69,17 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemv", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_f64_gemv_available() -> std::ffi::c_int;
+    fn blas_rust_sme2_gemv_f32(
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f32,
+        a: *const f32,
+        x: *const f32,
+        beta: f32,
+        y: *mut f32,
+        transpose: std::ffi::c_int,
+    ) -> std::ffi::c_int;
     fn blas_sme2_f64_gemv(
         m: usize,
         n: usize,
@@ -94,6 +105,24 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
+    fn blas_rust_cgemm_split(
+        m: usize,
+        n: usize,
+        k: usize,
+        ar: *const f32,
+        ai: *const f32,
+        b: *const f32,
+        c: *mut f32,
+    ) -> std::ffi::c_int;
+    fn blas_rust_zgemm_split(
+        m: usize,
+        n: usize,
+        k: usize,
+        ar: *const f64,
+        ai: *const f64,
+        b: *const f64,
+        c: *mut f64,
+    ) -> std::ffi::c_int;
     fn blas_sme2_dgemm_strided(
         m: usize,
         n: usize,
@@ -141,7 +170,64 @@ pub struct Sme {
     gemv_f64: bool,
 }
 
+#[cfg(feature = "sme2-gemm")]
+macro_rules! split_complex_gemm {
+    ($name:ident, $real:ty, $native:ident, $supported:ident) => {
+        /// Multiplies packed split-complex A panels by packed interleaved B panels.
+        /// Operands must be finite and bounded to avoid intermediate overflow.
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            &self,
+            m: usize,
+            n: usize,
+            k: usize,
+            ar: &[$real],
+            ai: &[$real],
+            b: &[$real],
+            c: &mut [$real],
+        ) -> Result<bool, ShapeMismatch> {
+            if m.checked_mul(k) != Some(ar.len())
+                || ar.len() != ai.len()
+                || n.checked_mul(k).and_then(|size| size.checked_mul(2)) != Some(b.len())
+                || m.checked_mul(n).and_then(|size| size.checked_mul(2)) != Some(c.len())
+            {
+                return Err(ShapeMismatch);
+            }
+            if !self.$supported || m.min(n).min(k) == 0 {
+                return Ok(false);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                // SAFETY: All operand lengths and the required OS feature
+                // have been checked. The mutable destination is disjoint.
+                Ok(unsafe {
+                    $native(
+                        m,
+                        n,
+                        k,
+                        ar.as_ptr(),
+                        ai.as_ptr(),
+                        b.as_ptr(),
+                        c.as_mut_ptr(),
+                    )
+                } != 0)
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Ok(false)
+        }
+    };
+}
+
 impl Sme {
+    #[cfg(feature = "sme2-gemm")]
+    split_complex_gemm!(try_cgemm_split, f32, blas_rust_cgemm_split, f32_sme2);
+    #[cfg(feature = "sme2-gemm")]
+    split_complex_gemm!(try_zgemm_split, f64, blas_rust_zgemm_split, dgemm);
+
+    #[cfg(feature = "sme2-gemm")]
+    pub fn supports_cgemm(&self) -> bool {
+        self.f32_sme2
+    }
     /// Returns a handle only if macOS reports SME support on this process's CPU.
     /// Always returns `None` on other targets.
     pub fn detect() -> Option<Self> {
@@ -173,6 +259,60 @@ impl Sme {
     #[cfg(feature = "sme2-gemv")]
     pub fn supports_f64_gemv(&self) -> bool {
         self.gemv_f64
+    }
+
+    /// Uses the FP32 SME2 GEMV kernel when the layout and dimensions qualify.
+    #[cfg(feature = "sme2-gemv")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemv_f32(
+        &self,
+        m: usize,
+        n: usize,
+        stride: usize,
+        alpha: f32,
+        a: &[f32],
+        x: &[f32],
+        beta: f32,
+        y: &mut [f32],
+        transpose: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let (out, inner) = if transpose { (n, m) } else { (m, n) };
+        let fits = m == 0
+            || n == 0
+            || (stride >= n
+                && (m - 1)
+                    .checked_mul(stride)
+                    .and_then(|offset| offset.checked_add(n))
+                    .is_some_and(|len| len <= a.len()));
+        if !fits || x.len() != inner || y.len() != out {
+            return Err(ShapeMismatch);
+        }
+        if !self.f32_sme2 || m.min(n) < 64 || (!transpose && n < 256) || alpha == 0. {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // SAFETY: The OS reported SME2 and the checked lengths cover the
+            // inputs and disjoint output, including padded and partial rows.
+            Ok(unsafe {
+                blas_rust_sme2_gemv_f32(
+                    m,
+                    n,
+                    stride,
+                    alpha,
+                    a.as_ptr(),
+                    x.as_ptr(),
+                    beta,
+                    y.as_mut_ptr(),
+                    transpose.into(),
+                )
+            } != 0)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = beta;
+            Ok(false)
+        }
     }
 
     /// Tries y = alpha × A × x + beta × y for a row-major f64 matrix.

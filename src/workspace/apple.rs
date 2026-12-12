@@ -1,5 +1,8 @@
 //! Apple SME dispatch policy and per-worker packing buffers.
 
+#[cfg(feature = "sme2-gemm")]
+mod complex;
+
 #[cfg(feature = "threading")]
 use super::RowPlan;
 use super::{GemmSize, MatrixMut, MatrixRef};
@@ -20,6 +23,10 @@ pub(super) struct AppleGemm {
     b_f64: Vec<f64>,
     #[cfg(feature = "sme2-gemm")]
     product_f64: Vec<f64>,
+    #[cfg(feature = "sme2-gemm")]
+    c32: Vec<f32>,
+    #[cfg(feature = "sme2-gemm")]
+    c64: Vec<f64>,
 }
 
 impl AppleGemm {
@@ -38,6 +45,10 @@ impl AppleGemm {
             b_f64: Vec::new(),
             #[cfg(feature = "sme2-gemm")]
             product_f64: Vec::new(),
+            #[cfg(feature = "sme2-gemm")]
+            c32: Vec::new(),
+            #[cfg(feature = "sme2-gemm")]
+            c64: Vec::new(),
         }
     }
 
@@ -67,6 +78,14 @@ impl AppleGemm {
         out: &MatrixMut<'_, f32>,
     ) -> bool {
         a.row_stride() == a.cols() && b.row_stride() == b.cols() && out.row_stride() == out.cols()
+    }
+
+    pub(super) fn supports_f32_transposed(
+        size: GemmSize,
+        a: &MatrixRef<'_, f32>,
+        b: &MatrixRef<'_, f32>,
+    ) -> bool {
+        min_dim(size) >= 128 && a.row_stride() == a.cols() && b.row_stride() == b.cols()
     }
 
     /// Returns false without writing output when the SME kernel cannot run.
@@ -142,7 +161,7 @@ impl AppleGemm {
     ) -> bool {
         // Compute (A^T B^T)^T = BA. Vertical stores from ZA transpose the
         // product into its final layout without an intermediate output buffer.
-        if min_dim(size) < 128 {
+        if !Self::supports_f32_transposed(size, &a, &b) {
             return false;
         }
         let (Some(a), Some(b)) = (a.contiguous_data(), b.contiguous_data()) else {

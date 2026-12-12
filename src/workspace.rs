@@ -12,6 +12,22 @@ use crate::{
 #[cfg(feature = "sme")]
 mod apple;
 
+#[cfg(feature = "sme2-gemm")]
+macro_rules! complex_workspace {
+    ($method:ident, $scalar:ty, $kernel:ident) => {
+        pub(crate) fn $method(
+            &mut self,
+            a: MatrixRef<'_, $scalar>,
+            b: MatrixRef<'_, $scalar>,
+            out: &mut MatrixMut<'_, $scalar>,
+        ) -> bool {
+            self.apple
+                .as_mut()
+                .is_some_and(|apple| apple.$kernel(a, b, out))
+        }
+    };
+}
+
 /// Kernel used by a successful workspace multiplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemmBackend {
@@ -145,6 +161,11 @@ fn operand_rows<T>(
 }
 
 impl GemmWorkspace {
+    #[cfg(feature = "sme2-gemm")]
+    complex_workspace!(try_cgemm, crate::Complex32, try_cgemm);
+    #[cfg(feature = "sme2-gemm")]
+    complex_workspace!(try_zgemm, crate::Complex64, try_zgemm);
+
     /// Prefers an enabled native backend for eligible products.
     /// Falls back to portable Rust when native support is unavailable.
     #[inline]
@@ -175,8 +196,8 @@ impl GemmWorkspace {
 
     /// Multiplies with optional transpose, alpha, and beta. Output dimensions
     /// are inferred from the effective inputs for a dense output buffer.
-    /// Native support is available for eligible FP32 overwrite products and
-    /// FP64 products. Other cases use portable Rust.
+    /// Native support is available for eligible real and complex products.
+    /// Unhandled shapes, coefficients, and layouts use portable Rust.
     #[inline]
     pub fn mul_mat_into_with<'out, T: MatrixScalar + 'out>(
         &mut self,
@@ -220,9 +241,18 @@ impl GemmWorkspace {
         out: &MatrixMut<'_, f32>,
         options: GemmOptions<f32>,
     ) -> bool {
-        self.apple.is_some()
-            && options == GemmOptions::default()
-            && apple::AppleGemm::supports_f32_layout(a, b, out)
+        if self.apple.is_none() {
+            return false;
+        }
+        if options == GemmOptions::default() {
+            return apple::AppleGemm::supports_f32_layout(a, b, out);
+        }
+        let (size, _) = GemmSize::from_inputs(*a, *b, options.op_a, options.op_b);
+        options.alpha == 1.
+            && options.beta == 0.
+            && options.op_a != crate::Transpose::None
+            && options.op_b != crate::Transpose::None
+            && apple::AppleGemm::supports_f32_transposed(size, a, b)
     }
 
     /// Sets the maximum number of GEMM workers in this workspace.

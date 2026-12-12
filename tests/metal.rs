@@ -175,3 +175,34 @@ fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
         assert!(row[n..].iter().all(|value| value.is_nan()));
     }
 }
+
+#[cfg(feature = "sme")]
+#[test]
+fn transposed_medium_overwrite_uses_sme_with_metal_available() {
+    use blas_rust::{sme::Sme, GemmBackend};
+
+    let Some(mut workspace) = test_workspace() else {
+        return;
+    };
+    if Sme::detect().is_none() {
+        return;
+    }
+    let size = 512;
+    let a = vec![1.0_f32; size * size];
+    let a = MatrixRef::new(&a, size, size).unwrap();
+    let mut output = vec![f32::NAN; size * size];
+    let backend = workspace
+        .mul_mat_into_with(
+            a,
+            a,
+            &mut output,
+            GemmOptions {
+                op_a: Transpose::Transpose,
+                op_b: Transpose::Transpose,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(backend, MetalGemmBackend::Cpu(GemmBackend::Sme));
+    assert!(output.iter().all(|&value| value == size as f32));
+}

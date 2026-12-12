@@ -328,7 +328,6 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
-    #[cfg(any(feature = "sme", feature = "metal"))]
     pub(crate) fn backing_slice_mut(&mut self) -> &mut [T] {
         self.data
     }
@@ -685,6 +684,22 @@ mod private {
     }
 
     impl Scalar for Complex32 {
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_gemm_checked(
+            workspace: &mut GemmWorkspace,
+            size: GemmSize,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            mut out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> GemmBackend {
+            if options == GemmOptions::default() && workspace.try_cgemm(a, b, &mut out) {
+                return GemmBackend::Sme;
+            }
+            gemm_checked(size, a, b, out, options);
+            GemmBackend::Portable
+        }
+
         fn packed_gemm(
             alpha: Self,
             a: MatrixRef<'_, Self>,
@@ -713,6 +728,22 @@ mod private {
     }
 
     impl Scalar for Complex64 {
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_gemm_checked(
+            workspace: &mut GemmWorkspace,
+            size: GemmSize,
+            a: MatrixRef<'_, Self>,
+            b: MatrixRef<'_, Self>,
+            mut out: MatrixMut<'_, Self>,
+            options: GemmOptions<Self>,
+        ) -> GemmBackend {
+            if options == GemmOptions::default() && workspace.try_zgemm(a, b, &mut out) {
+                return GemmBackend::Sme;
+            }
+            gemm_checked(size, a, b, out, options);
+            GemmBackend::Portable
+        }
+
         fn packed_gemm(
             alpha: Self,
             a: MatrixRef<'_, Self>,

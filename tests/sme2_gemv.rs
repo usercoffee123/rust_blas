@@ -178,3 +178,36 @@ fn sme2_gemv_notrans_fallback_preserves_shortcuts() {
         assert_eq!(y, [7.; 64]);
     }
 }
+
+#[test]
+fn fp32_sme2_gemv_handles_partial_vectors_and_padded_rows() {
+    let sme = Sme::detect();
+    let (m, n, stride) = (67, 269, 273);
+    let mut storage = vec![f32::NAN; (m - 1) * stride + n];
+    for i in 0..m {
+        for j in 0..n {
+            storage[i * stride + j] = ((i * 5 + j * 11) % 19) as f32 - 9.;
+        }
+    }
+    let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+    for (op, input, output) in [(Transpose::None, n, m), (Transpose::Transpose, m, n)] {
+        let x: Vec<_> = (0..input).map(|i| (i % 13) as f32 - 6.).collect();
+        for beta in [0., -0.25] {
+            let mut y = vec![if beta == 0. { f32::NAN } else { 3. }; output];
+            let mut expected = y.clone();
+            let options = GemvOptions {
+                op,
+                alpha: 0.75,
+                beta,
+            };
+            a.mul_vec_into_with(&x, &mut expected, options).unwrap();
+            let backend = a
+                .mul_vec_into_with_sme_f32(&x, &mut y, options, sme.as_ref())
+                .unwrap();
+            if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
+                assert_eq!(backend, GemvBackend::Sme2);
+            }
+            assert_eq!(y, expected);
+        }
+    }
+}

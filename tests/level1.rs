@@ -51,6 +51,15 @@ fn binary_length_mismatch_is_reported_without_mutation() {
 }
 
 #[test]
+fn single_precision_norm_preserves_small_terms_in_long_vectors() {
+    let count: u32 = 1 << 18;
+    let mut x = vec![1.0_f32 / 8192.; count as usize + 1];
+    x[0] = 1.;
+    let expected = (1.0_f64 + f64::from(count) / 8192_f64.powi(2)).sqrt() as f32;
+    assert_eq!(x.norm(), expected);
+}
+
+#[test]
 fn nrm2_handles_extreme_and_non_finite_values() {
     let large = [f64::MAX / 2.0, f64::MAX / 2.0].norm();
     assert!(large.is_finite());

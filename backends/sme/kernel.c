@@ -208,7 +208,7 @@ void sme2_outer_products(svbool_t all, svfloat32_t a0, svfloat32_t a1,
 // also makes its two steps contiguous and usable with a single load.
 static inline __attribute__((always_inline, target("sme2")))
 void sme2_sgemm_tile(size_t k, size_t ldb, size_t ldc, const float *a,
-                     const float *b, float *c, int packed_b)
+                     const float *b, float *c, int packed_b, float *pack)
                      __arm_streaming __arm_inout("za") {
     const svbool_t all = svptrue_b32();
     const svcount_t multivector = svptrue_c32();
@@ -231,6 +231,10 @@ void sme2_sgemm_tile(size_t k, size_t ldb, size_t ldc, const float *a,
             b01 = svget2_f32(b0, 1);
             b10 = svget2_f32(b1, 0);
             b11 = svget2_f32(b1, 1);
+            if (pack) {
+                svst1_f32_x2(multivector, pack + p*32, b0);
+                svst1_f32_x2(multivector, pack + (p+1)*32, b1);
+            }
         }
         sme2_outer_products(all, svget4_f32(av, 0), svget4_f32(av, 1), b00, b01);
         sme2_outer_products(all, svget4_f32(av, 2), svget4_f32(av, 3), b10, b11);
@@ -238,8 +242,12 @@ void sme2_sgemm_tile(size_t k, size_t ldb, size_t ldc, const float *a,
     if (p < k) {
         const float *ap = a + p*32;
         const float *bp = b + p*ldb;
-        sme2_outer_products(all, svld1_f32(all, ap), svld1_f32(all, ap + 16),
-                            svld1_f32(all, bp), svld1_f32(all, bp + 16));
+        const svfloat32_t b0 = svld1_f32(all, bp), b1 = svld1_f32(all, bp + 16);
+        sme2_outer_products(all, svld1_f32(all, ap), svld1_f32(all, ap + 16), b0, b1);
+        if (pack) {
+            svst1_f32(all, pack + p*32, b0);
+            svst1_f32(all, pack + p*32 + 16, b1);
+        }
     }
     for (size_t r = 0; r < 16; ++r) {
         float *top = c + r*ldc;
@@ -259,11 +267,22 @@ static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
         for (size_t j = start; j < end; j += 32) {
             if (packed_b) {
                 sme2_sgemm_tile(k, 32, n, a + i*k, b + (j-start)*k,
-                               c + i*n + j, 1);
+                               c + i*n + j, 1, NULL);
             } else {
-                sme2_sgemm_tile(k, n, n, a + i*k, b + j, c + i*n + j, 0);
+                sme2_sgemm_tile(k, n, n, a + i*k, b + j, c + i*n + j, 0, NULL);
             }
         }
+    }
+}
+
+__attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
+static void sme2_sgemm_online_tiles(size_t m, size_t n, size_t k, const float *a,
+                                    const float *b, float *c, float *panel,
+                                    size_t start, size_t end) {
+    for (size_t j = start; j < end; j += 32) {
+        sme2_sgemm_tile(k, n, n, a, b + j, c + j, 0, panel);
+        for (size_t i = 32; i < m; i += 32)
+            sme2_sgemm_tile(k, 32, n, a + i*k, panel, c + i*n + j, 1, NULL);
     }
 }
 
@@ -350,10 +369,12 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     for (size_t start = 0; start < full_n; start += group) {
         const size_t width = full_n - start < group ? full_n - start : group;
         if (use_sme2) {
-            // Short-wide B has farther-apart rows, so touch fewer source
-            // pages at a time while packing its smaller column groups.
-            pack_b_group(n, k, b, start, width, panel, 8);
-            sme2_sgemm_full_tiles(full_m, n, k, a, panel, c, start, start + width, 1);
+            if (full_m >= 96) {
+                sme2_sgemm_online_tiles(full_m, n, k, a, b, c, panel, start, start + width);
+            } else {
+                pack_b_group(n, k, b, start, width, panel, 8);
+                sme2_sgemm_full_tiles(full_m, n, k, a, panel, c, start, start + width, 1);
+            }
         } else {
             sme_pack_b_group(n, k, b, start, width, panel);
             sme_sgemm_run_group(full_m, n, k, a, panel, c, start, start + width);

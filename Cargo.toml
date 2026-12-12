@@ -61,3 +61,9 @@ required-features = ["metal"]
 name = "parity_probe"
 harness = false
 required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm"]
+
+[[bench]]
+name = "blas_compare"
+path = "benches/blas_compare/main.rs"
+harness = false
+required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm", "metal"]

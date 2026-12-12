@@ -473,8 +473,45 @@ fn rank_update<T: MatrixScalar>(
         matrix_dot::<T>
     };
     let contiguous = op == Transpose::None;
+    const RANK_TILE: usize = 64;
+    let tiled = b.is_none() && contiguous && n >= 2 * RANK_TILE && k >= 64 && alpha != T::zero();
+    if tiled {
+        let right = if hermitian {
+            Transpose::ConjugateTranspose
+        } else {
+            Transpose::Transpose
+        };
+        let stride = c.row_stride();
+        for row in (0..n).step_by(RANK_TILE) {
+            let row_end = (row + RANK_TILE).min(n);
+            let left = a.submatrix(row..row_end, 0..k);
+            let columns = match triangle {
+                Triangle::Upper => row_end..n,
+                Triangle::Lower => 0..row,
+            };
+            for col in columns.step_by(RANK_TILE) {
+                let col_end = (col + RANK_TILE).min(n);
+                let rhs = a.submatrix(col..col_end, 0..k);
+                let begin = row * stride + col;
+                let end = (row_end - 1) * stride + col_end;
+                let out = MatrixMut::with_stride(
+                    &mut c.backing_slice_mut()[begin..end],
+                    row_end - row,
+                    col_end - col,
+                    stride,
+                )?;
+                gemm(alpha, left, Transpose::None, rhs, right, beta, out)?;
+            }
+        }
+    }
     for i in 0..n {
-        for j in triangle_columns(triangle, i, n) {
+        let mut columns = triangle_columns(triangle, i, n);
+        if tiled {
+            let first = i / RANK_TILE * RANK_TILE;
+            columns.start = columns.start.max(first);
+            columns.end = columns.end.min(first + RANK_TILE);
+        }
+        for j in columns {
             let mut value = T::zero();
             if k != 0 && alpha != T::zero() && contiguous {
                 value = if let Some(ref b) = b {
@@ -687,7 +724,21 @@ fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool>(
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
 ) {
-    const TILE: usize = 16;
+    match b.cols() {
+        1..=3 => triangular_left_registers::<T, SOLVE, 2>(alpha, a, upper, diagonal, b),
+        4..=7 => triangular_left_registers::<T, SOLVE, 4>(alpha, a, upper, diagonal, b),
+        8..=15 => triangular_left_registers::<T, SOLVE, 8>(alpha, a, upper, diagonal, b),
+        _ => triangular_left_registers::<T, SOLVE, 16>(alpha, a, upper, diagonal, b),
+    }
+}
+
+fn triangular_left_registers<T: MatrixScalar, const SOLVE: bool, const TILE: usize>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) {
     for index in 0..a.rows() {
         let i = reverse_if(index, a.rows(), if SOLVE { upper } else { !upper });
         let stored = a.row(i);

@@ -275,3 +275,38 @@ impl MatrixRef<'_, f64> {
         Ok(GemvBackend::Portable)
     }
 }
+
+#[cfg(feature = "sme2-gemv")]
+impl MatrixRef<'_, f32> {
+    /// Computes FP32 GEMV using SME2 when the supplied handle and shape qualify.
+    pub fn mul_vec_into_with_sme_f32(
+        self,
+        x: &[f32],
+        y: &mut [f32],
+        options: GemvOptions<f32>,
+        sme: Option<&crate::sme::Sme>,
+    ) -> Result<GemvBackend, OperationError> {
+        let (rows, cols) = self.op_shape(options.op);
+        check_gemv(rows, cols, x.len(), y.len())?;
+        if let Some(sme) = sme {
+            if sme
+                .try_gemv_f32(
+                    self.rows(),
+                    self.cols(),
+                    self.row_stride(),
+                    options.alpha,
+                    self.backing_slice(),
+                    x,
+                    options.beta,
+                    y,
+                    options.op != Transpose::None,
+                )
+                .map_err(|_| MatrixError::InvalidLayout)?
+            {
+                return Ok(GemvBackend::Sme2);
+            }
+        }
+        level2::gemv_checked(options.op, options.alpha, self, x, options.beta, y);
+        Ok(GemvBackend::Portable)
+    }
+}

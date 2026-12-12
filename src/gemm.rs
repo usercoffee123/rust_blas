@@ -344,6 +344,13 @@ macro_rules! packed_complex_gemm {
             };
             let zero = $complex::new(0.0, 0.0);
             let mut packed = [[$vec::ZERO; 4]; KC];
+            let mut cached = Vec::new();
+            if k > KC && m >= 2 * MR && k <= 16 * KC {
+                let panels = k.div_ceil(KC);
+                if cached.try_reserve_exact(panels).is_ok() {
+                    cached.resize(panels, packed);
+                }
+            }
             for j in (0..n).step_by(NR) {
                 let cols = (n - j).min(NR);
                 for i in (0..m).step_by(MR) {
@@ -351,10 +358,16 @@ macro_rules! packed_complex_gemm {
                     let mut tile = [[$vec::ZERO; 4]; MR];
                     for p in (0..k).step_by(KC) {
                         let depth = (k - p).min(KC);
-                        let panel = &mut packed[..depth];
+                        let reuse = !cached.is_empty();
+                        let panel = if reuse {
+                            &mut cached[p / KC]
+                        } else {
+                            &mut packed
+                        };
+                        let panel = &mut panel[..depth];
                         // With one depth panel the packed RHS still
                         // belongs to the current column tile on later row tiles.
-                        if k > KC || i == 0 {
+                        if (k > KC && !reuse) || i == 0 {
                             for (q, out) in panel.iter_mut().enumerate() {
                                 let input = &b.row(p + q)[j..j + cols];
                                 if cols == NR {

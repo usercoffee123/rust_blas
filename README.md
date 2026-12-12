@@ -100,15 +100,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - Enable `sme` for contiguous FP32 overwrite GEMM or `sme2-gemm` for FP64
   GEMM with transpose, scaling, and strided views. Unsupported shapes or
-  systems use portable Rust. Complex GEMM uses portable Rust.
+  systems use portable Rust. The SME2 workspace also accelerates eligible
+  untransposed complex overwrite products.
 - Enable `threading` and call `gemm.set_num_threads` with a
   `NonZeroUsize` to set the worker limit for supported real GEMM paths.
   The default is one worker.
 - Use `GemmWorkspace::portable()` to skip native detection and stay on
   portable Rust. `GemmWorkspace::default()` also does this. The ordinary
   multiplication methods on `MatrixRef` do not use a native backend.
-- Advanced SME APIs include reusable packed operands and optional FP64 GEMV
-  (`sme2-gemv`). `MatrixRef::mul_vec_into_with_sme` can use SME2 for both
+- Advanced SME APIs include reusable packed operands and optional GEMV
+  (`sme2-gemv`). `MatrixRef::mul_vec_into_with_sme` for FP64 and
+  `MatrixRef::mul_vec_into_with_sme_f32` for FP32 can use SME2 for
   non-transposed and transposed products. These APIs require supported Apple
   Silicon and Clang with Arm SME support. See [the SME experiments](experiments/sme/README.md).
 
@@ -189,3 +191,7 @@ results](current.md) and the upstream [OpenBLAS](vendor/openblas),
 
 For the latest M4 audit, see the [OpenBLAS parity plan](performance-plan.md)
 and its [reproducible timing and profiling probes](experiments/performance/README.md).
+
+The [tiered comparison benchmark](experiments/performance/blas-comparison.md)
+runs OpenBLAS, portable Rust, SME-enabled Rust, and Rust with Metal on
+the same fixtures in 10-, 30-, or 60-minute tiers.

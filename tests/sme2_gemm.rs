@@ -205,3 +205,44 @@ fn dgemm_scaled_output_above_scratch_cap_keeps_native_tail() {
         assert!(row[n..].iter().all(|x| x.is_nan()));
     }
 }
+
+#[test]
+fn complex_sme2_gemm_handles_partial_tiles_and_padded_output() {
+    use blas_rust::{Complex32, Complex64};
+
+    let (m, n, k) = (129, 131, 133);
+    let stride = n + 4;
+    let sme = Sme::detect();
+    macro_rules! check_complex {
+        ($complex:ident, $available:ident) => {{
+            let a: Vec<_> = (0..m * k)
+                .map(|i| $complex::new((i % 19) as _, (i % 11) as _))
+                .collect();
+            let b: Vec<_> = (0..k * n)
+                .map(|i| $complex::new((i % 7) as _, (i % 13) as _))
+                .collect();
+            let a = MatrixRef::new(&a, m, k).unwrap();
+            let b = MatrixRef::new(&b, k, n).unwrap();
+            let mut actual = vec![$complex::new(-1., 2.); m * stride];
+            let mut expected = actual.clone();
+            a.mul_mat_into(
+                b,
+                MatrixMut::with_stride(&mut expected, m, n, stride).unwrap(),
+            )
+            .unwrap();
+            let backend = GemmWorkspace::prefer_sme()
+                .mul_mat_into(
+                    a,
+                    b,
+                    MatrixMut::with_stride(&mut actual, m, n, stride).unwrap(),
+                )
+                .unwrap();
+            if sme.as_ref().is_some_and(Sme::$available) {
+                assert_eq!(backend, GemmBackend::Sme);
+            }
+            assert_eq!(actual, expected);
+        }};
+    }
+    check_complex!(Complex32, supports_cgemm);
+    check_complex!(Complex64, supports_f64_gemm);
+}

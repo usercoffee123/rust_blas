@@ -1139,3 +1139,47 @@ fn right_f64_triangular_rhs_transpose_handles_partial_panel() {
         assert_eq!(b, original);
     }
 }
+
+#[test]
+fn packed_herk_preserves_the_other_triangle_and_padded_partial_tiles() {
+    let (n, k) = (131, 67);
+    let stride = n + 3;
+    let a: Vec<_> = (0..n * k)
+        .map(|i| Complex64::new((i % 7) as f64 - 3., (i % 5) as f64 - 2.))
+        .collect();
+    let a = matrix(&a, n, k);
+    let seed = Complex64::new(12., 14.);
+    for triangle in [Triangle::Lower, Triangle::Upper] {
+        let mut c = vec![seed; n * stride];
+        herk(
+            0.5,
+            a,
+            N,
+            triangle,
+            -0.25,
+            MatrixMut::with_stride(&mut c, n, n, stride).unwrap(),
+        )
+        .unwrap();
+        for (i, row) in c.chunks_exact(stride).enumerate() {
+            for (j, &actual) in row[..n].iter().enumerate() {
+                let expected = if (triangle == Triangle::Lower && j <= i)
+                    || (triangle == Triangle::Upper && i <= j)
+                {
+                    let sum = (0..k).fold(Complex64::new(0., 0.), |sum, p| {
+                        sum + a[(i, p)] * a[(j, p)].conj()
+                    });
+                    let init = if i == j {
+                        Complex64::new(seed.re, 0.)
+                    } else {
+                        seed
+                    };
+                    sum * Complex64::new(0.5, 0.) - init * Complex64::new(0.25, 0.)
+                } else {
+                    seed
+                };
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(row[n..], [seed; 3]);
+        }
+    }
+}
