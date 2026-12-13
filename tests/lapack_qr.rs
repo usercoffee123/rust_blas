@@ -1,0 +1,236 @@
+use blas_rust::{
+    lapack::{gels, geqrf, orgqr, ormqr, LapackError},
+    MatrixMut, MatrixRef, Side, Transpose,
+};
+
+fn close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= 3e-11 * (1. + expected.abs()),
+        "{actual} != {expected}"
+    );
+}
+
+fn fixture(i: usize, j: usize) -> f64 {
+    let diagonal = if i == j { 4. } else { 0. };
+    diagonal + (((i * 19 + j * 13 + i * j * 7) % 43) as f64 - 21.) / 43.
+}
+
+#[test]
+fn qr_reconstructs_and_forms_orthogonal_q_with_padding() {
+    for (m, n) in [(9, 5), (6, 11), (211, 197), (197, 211)] {
+        let stride = n + 3;
+        let k = m.min(n);
+        let mut factors = vec![77.; (m - 1) * stride + n];
+        for i in 0..m {
+            for j in 0..n {
+                factors[i * stride + j] = fixture(i, j);
+            }
+        }
+        let mut tau = vec![0.; k];
+        geqrf(
+            MatrixMut::with_stride(&mut factors, m, n, stride).unwrap(),
+            &mut tau,
+        )
+        .unwrap();
+        let q_stride = m + 2;
+        let mut q = vec![88.; m * q_stride];
+        for i in 0..m {
+            q[i * q_stride..i * q_stride + k].copy_from_slice(&factors[i * stride..i * stride + k]);
+        }
+        orgqr(
+            MatrixMut::with_stride(&mut q, m, m, q_stride).unwrap(),
+            &tau,
+        )
+        .unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                close(
+                    (0..k.min(j + 1))
+                        .map(|p| q[i * q_stride + p] * factors[p * stride + j])
+                        .sum(),
+                    fixture(i, j),
+                );
+            }
+            for j in 0..m {
+                close(
+                    (0..m)
+                        .map(|p| q[p * q_stride + i] * q[p * q_stride + j])
+                        .sum(),
+                    f64::from(i == j),
+                );
+            }
+            assert!(q[i * q_stride + m..(i + 1) * q_stride]
+                .iter()
+                .all(|&x| x == 88.));
+            if i + 1 < m {
+                assert!(factors[i * stride + n..(i + 1) * stride]
+                    .iter()
+                    .all(|&x| x == 77.));
+            }
+        }
+    }
+}
+
+#[test]
+fn ormqr_applies_q_on_both_sides_and_in_both_orders() {
+    let order = 133;
+    let k = 129;
+    let mut a: Vec<_> = (0..order * k).map(|z| fixture(z / k, z % k)).collect();
+    let mut tau = vec![0.; k];
+    geqrf(MatrixMut::new(&mut a, order, k).unwrap(), &mut tau).unwrap();
+    let mut q = vec![0.; order * order];
+    for i in 0..order {
+        q[i * order..i * order + k].copy_from_slice(&a[i * k..(i + 1) * k]);
+    }
+    orgqr(MatrixMut::new(&mut q, order, order).unwrap(), &tau).unwrap();
+    let a = MatrixRef::new(&a, order, k).unwrap();
+    for (side, m, n) in [(Side::Left, order, 67), (Side::Right, 69, order)] {
+        for op in [
+            Transpose::None,
+            Transpose::Transpose,
+            Transpose::ConjugateTranspose,
+        ] {
+            let stride = n + 1;
+            let mut c = vec![90.; m * stride];
+            for i in 0..m {
+                for j in 0..n {
+                    c[i * stride + j] = fixture(i, j);
+                }
+            }
+            ormqr(
+                side,
+                op,
+                a,
+                &tau,
+                MatrixMut::with_stride(&mut c, m, n, stride).unwrap(),
+            )
+            .unwrap();
+            let read_q = |i, j| {
+                if op == Transpose::None {
+                    q[i * order + j]
+                } else {
+                    q[j * order + i]
+                }
+            };
+            for i in 0..m {
+                for j in 0..n {
+                    let expected = (0..order)
+                        .map(|p| match side {
+                            Side::Left => read_q(i, p) * fixture(p, j),
+                            Side::Right => fixture(i, p) * read_q(p, j),
+                        })
+                        .sum();
+                    close(c[i * stride + j], expected);
+                }
+                assert_eq!(c[i * stride + n], 90.);
+            }
+        }
+    }
+}
+
+#[test]
+fn gels_solves_tall_wide_and_transposed_systems() {
+    let a = [1., 0., 0., 1., 1., 1.];
+    for (m, n, op) in [
+        (3, 2, Transpose::None),
+        (2, 3, Transpose::Transpose),
+        (2, 3, Transpose::None),
+        (3, 2, Transpose::ConjugateTranspose),
+    ] {
+        let mut factors = if m == 3 { a } else { [1., 0., 1., 0., 1., 1.] };
+        let tall = (m == 3) == (op == Transpose::None);
+        let mut b = if tall {
+            // solutions [2,3] and [-1,2], with residuals of norm sqrt(3) and zero
+            [3., -1., 99., 4., 2., 99., 4., 1., 99.]
+        } else {
+            // each solution lies in the span of the two rows of op(A)
+            [4., 1., 99., 5., -1., 99., f64::NAN, f64::NAN, 99.]
+        };
+        gels(
+            op,
+            MatrixMut::new(&mut factors, m, n).unwrap(),
+            MatrixMut::with_stride(&mut b, 3, 2, 3).unwrap(),
+        )
+        .unwrap();
+        if tall {
+            for (got, expected) in [
+                (b[0], 2.),
+                (b[3], 3.),
+                (b[1], -1.),
+                (b[4], 2.),
+                (b[6].abs(), 3_f64.sqrt()),
+                (b[7], 0.),
+            ] {
+                close(got, expected);
+            }
+        } else {
+            for (got, expected) in [
+                (b[0], 1.),
+                (b[3], 2.),
+                (b[6], 3.),
+                (b[1], 1.),
+                (b[4], -1.),
+                (b[7], 0.),
+            ] {
+                close(got, expected);
+            }
+        }
+        assert_eq!([b[2], b[5], b[8]], [99.; 3]);
+    }
+}
+
+#[test]
+fn qr_checks_shapes_and_gels_preserves_rhs_on_zero_pivot() {
+    let mut original = [1., 0., 0., 0., 0., 0.];
+    assert!(geqrf(MatrixMut::new(&mut original, 3, 2).unwrap(), &mut [0.]).is_err());
+    assert_eq!(original, [1., 0., 0., 0., 0., 0.]);
+    let mut b = [2., 3., 4.];
+    assert_eq!(
+        gels(
+            Transpose::None,
+            MatrixMut::new(&mut original, 3, 2).unwrap(),
+            MatrixMut::new(&mut b, 3, 1).unwrap()
+        ),
+        Err(LapackError::RankDeficient { index: 1 })
+    );
+    assert_eq!(b, [2., 3., 4.]);
+    let mut q = [99.; 6];
+    orgqr(MatrixMut::new(&mut q, 3, 2).unwrap(), &[]).unwrap();
+    assert_eq!(q, [1., 0., 0., 1., 0., 0.]);
+    gels(
+        Transpose::None,
+        MatrixMut::new(&mut [], 0, 2).unwrap(),
+        MatrixMut::new(&mut b[..2], 2, 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b, [0., 0., 4.]);
+}
+
+#[test]
+fn householder_and_gels_handle_subnormal_and_large_inputs() {
+    for scale in [1e-310_f64, 7e307] {
+        let mut a = [scale, scale, 0.];
+        let mut tau = [0.];
+        geqrf(MatrixMut::new(&mut a, 3, 1).unwrap(), &mut tau).unwrap();
+        close(a[0] / scale, -2_f64.sqrt());
+        assert!(tau[0].is_finite());
+        let mut a = [scale, scale, 0.];
+        let mut b = [scale, scale, 0.];
+        gels(
+            Transpose::None,
+            MatrixMut::new(&mut a, 3, 1).unwrap(),
+            MatrixMut::new(&mut b, 3, 1).unwrap(),
+        )
+        .unwrap();
+        close(b[0], 1.);
+    }
+    let mut a = [1e-40_f32, 1e-40];
+    let mut b = a;
+    gels(
+        Transpose::None,
+        MatrixMut::new(&mut a, 2, 1).unwrap(),
+        MatrixMut::new(&mut b, 2, 1).unwrap(),
+    )
+    .unwrap();
+    assert!((b[0] - 1.).abs() < 2e-6);
+}

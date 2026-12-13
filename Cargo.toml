@@ -72,3 +72,7 @@ required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm", "metal"]
 [[bench]]
 name = "lapack"
 harness = false
+
+[[bench]]
+name = "lapack_qr"
+harness = false

@@ -3,6 +3,9 @@
 //! Factors are stored in place. Indices, including LU pivots, are zero-based.
 
 mod cholesky;
+mod qr;
+
+pub use qr::{gels, geqrf, orgqr, ormqr};
 
 use std::fmt;
 
@@ -20,6 +23,12 @@ pub trait LapackReal: MatrixScalar<Real = Self> + PartialOrd {
     fn sqrt(self) -> Self;
     #[doc(hidden)]
     fn is_finite(self) -> bool;
+    #[doc(hidden)]
+    fn vector_norm(values: &[Self]) -> Self;
+    #[doc(hidden)]
+    fn scale_vector(values: &mut [Self], alpha: Self);
+    #[doc(hidden)]
+    fn minimum_normal() -> Self;
 }
 
 macro_rules! lapack_real {
@@ -33,6 +42,15 @@ macro_rules! lapack_real {
             }
             fn is_finite(self) -> bool {
                 self.is_finite()
+            }
+            fn vector_norm(values: &[Self]) -> Self {
+                crate::Vector::norm(values)
+            }
+            fn scale_vector(values: &mut [Self], alpha: Self) {
+                crate::VectorMut::scale(values, alpha);
+            }
+            fn minimum_normal() -> Self {
+                Self::MIN_POSITIVE
             }
         }
     };
@@ -70,11 +88,22 @@ pub enum LapackError {
         /// The zero-based diagonal position where the factorization failed.
         index: usize,
     },
+    /// The least-squares triangular factor has a zero diagonal.
+    RankDeficient {
+        /// The zero-based diagonal position.
+        index: usize,
+    },
+    /// The requested temporary storage could not be allocated.
+    WorkspaceAllocation,
 }
 
 impl fmt::Display for LapackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::RankDeficient { index } => {
+                write!(f, "zero least-squares diagonal at index {index}")
+            }
+            Self::WorkspaceAllocation => f.write_str("unable to allocate LAPACK workspace"),
             Self::ShapeMismatch => f.write_str("matrix shapes are incompatible"),
             Self::PivotLengthMismatch { expected, actual } => {
                 write!(f, "expected {expected} pivots, got {actual}")
