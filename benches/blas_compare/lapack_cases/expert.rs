@@ -15,7 +15,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Da
         let norm = (0..n)
             .map(|j| (0..n).map(|i| a[i * n + j].abs()).sum::<f64>())
             .fold(0., f64::max);
-        let vendor = load!(
+        let vendor = lapacke_fn!(
             lib,
             c"LAPACKE_dgecon",
             i32,
@@ -65,7 +65,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Da
         return;
     }
 
-    let vendor = load!(
+    let vendor = lapacke_fn!(
         lib,
         c"LAPACKE_dgerfs",
         i32,

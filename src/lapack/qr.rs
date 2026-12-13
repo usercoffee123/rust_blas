@@ -4,7 +4,8 @@ mod pivoted;
 
 pub use pivoted::{gelsy, geqp3};
 
-use super::{solve_triangle, LapackError, LapackReal};
+use super::qr_views::{fill_zero, read_reflector, subview};
+use super::{filled_workspace, solve_triangle, LapackError, LapackReal};
 use crate::{
     level2::{gemv, ger},
     Diagonal, GemmOptions, MatrixMut, MatrixRef, Side, Transpose, Triangle,
@@ -254,41 +255,8 @@ fn restore_r<T: LapackReal>(a: &mut MatrixMut<'_, T>, depth: usize, scale: T) {
     }
 }
 
-fn fill_zero<T: LapackReal>(mut a: MatrixMut<'_, T>) {
-    for i in 0..a.rows() {
-        a.row_mut(i).fill(T::zero());
-    }
-}
-
 fn workspace<T: LapackReal>(len: usize) -> Result<Vec<T>, LapackError> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(len)
-        .map_err(|_| LapackError::WorkspaceAllocation)?;
-    buffer.resize(len, T::zero());
-    Ok(buffer)
-}
-
-fn subview<'a, T>(
-    source: &'a mut MatrixMut<'_, T>,
-    row: usize,
-    col: usize,
-    rows: usize,
-    cols: usize,
-) -> MatrixMut<'a, T> {
-    let stride = source.row_stride();
-    let offset = if rows == 0 || cols == 0 {
-        0
-    } else {
-        row * stride + col
-    };
-    MatrixMut::with_stride(
-        &mut source.backing_slice_mut()[offset..],
-        rows,
-        cols,
-        stride,
-    )
-    .expect("subview fits the source matrix")
+    filled_workspace(len, T::zero())
 }
 
 fn max_abs<'a, T: LapackReal + 'a>(values: impl IntoIterator<Item = &'a T>) -> T {
@@ -326,13 +294,6 @@ fn make_reflector<T: LapackReal>(v: &mut [T]) -> (T, T) {
     T::scale_vector(tail, T::one() / (leading - beta));
     *alpha = T::one();
     (magnitude * beta, tau)
-}
-
-fn read_reflector<T: LapackReal>(a: MatrixRef<'_, T>, k: usize, v: &mut [T]) {
-    v[0] = T::one();
-    for (i, entry) in v.iter_mut().enumerate().skip(1) {
-        *entry = a[(k + i, k)];
-    }
 }
 
 fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], work: &mut [T]) {

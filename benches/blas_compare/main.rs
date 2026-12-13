@@ -12,8 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod cases;
 #[path = "../support/level3_ffi.rs"]
 mod ffi;
+mod fixture_data;
 mod kernels;
 mod lapack_cases;
+mod lapacke;
 mod profile;
 mod workflows;
 
@@ -523,12 +525,7 @@ impl Runner {
             .as_secs_f64()
             / self.remaining as f64;
         let seconds = case_budget / mode_order.len().max(1) as f64 / rounds as f64;
-        let case_seed = case
-            .id
-            .bytes()
-            .fold(self.options.order_seed, |state, byte| {
-                (state ^ u64::from(byte)).wrapping_mul(1099511628211)
-            });
+        let case_seed = fixture_data::keyed_seed(self.options.order_seed, case.id);
         shuffle(&mut mode_order, case_seed);
         let case_start = Instant::now();
         for round in 0..rounds {
@@ -592,13 +589,24 @@ impl Runner {
                 break;
             }
         }
+        self.write_summary(case, &samples, setup_us, measurement);
+    }
+
+    fn write_summary(
+        &mut self,
+        case: Workload<'_>,
+        samples: &[Vec<Sample>],
+        setup_us: f64,
+        measurement: &str,
+    ) {
+        let modes = &self.options.backends;
         let baseline = self
             .options
             .backends
             .iter()
             .position(|&b| b == Backend::OpenBlas);
         let mut columns = [const { None }; 4];
-        for (&mode, group) in modes.iter().zip(&samples) {
+        for (&mode, group) in modes.iter().zip(samples) {
             let column = Backend::ALL.iter().position(|&b| b == mode).unwrap();
             if group.is_empty() {
                 writeln!(
@@ -674,10 +682,23 @@ impl Runner {
     }
 }
 
-fn main() {
-    let Some(options) = Options::parse() else {
-        return;
-    };
+struct Selection {
+    fixtures: Vec<cases::Case>,
+    lapack: Vec<lapack_cases::Case>,
+    application: Vec<workflows::Case>,
+}
+
+impl Selection {
+    fn ids(&self) -> impl Iterator<Item = &str> {
+        self.fixtures
+            .iter()
+            .map(cases::Case::id)
+            .chain(self.lapack.iter().map(|case| case.id.as_str()))
+            .chain(self.application.iter().map(workflows::Case::id))
+    }
+}
+
+fn select_cases(options: &Options) -> Selection {
     let any_filter = !options.filter.is_empty() || !options.exact_cases.is_empty();
     let selected = |id: &str| {
         !any_filter
@@ -720,13 +741,13 @@ fn main() {
         workflows::inventory(options.tier)
     };
     application.retain(|case| selected(case.id()));
+    let selected = Selection {
+        fixtures,
+        lapack,
+        application,
+    };
     if !options.exact_cases.is_empty() {
-        let ids: std::collections::HashSet<_> = fixtures
-            .iter()
-            .map(cases::Case::id)
-            .chain(lapack.iter().map(|case| case.id.as_str()))
-            .chain(application.iter().map(workflows::Case::id))
-            .collect();
+        let ids: std::collections::HashSet<_> = selected.ids().collect();
         for id in &options.exact_cases {
             assert!(
                 ids.contains(id.as_str()),
@@ -734,25 +755,30 @@ fn main() {
             );
         }
     }
-    assert!(
-        !fixtures.is_empty() || !lapack.is_empty() || !application.is_empty(),
-        "no matching cases"
-    );
-    shuffle(&mut fixtures, options.order_seed);
-    shuffle(&mut lapack, options.order_seed);
-    shuffle(&mut application, options.order_seed);
+    assert!(selected.ids().next().is_some(), "no matching cases");
+    let mut selected = selected;
+    shuffle(&mut selected.fixtures, options.order_seed);
+    shuffle(&mut selected.lapack, options.order_seed);
+    shuffle(&mut selected.application, options.order_seed);
+    selected
+}
+
+fn main() {
+    let Some(options) = Options::parse() else {
+        return;
+    };
+    let selected = select_cases(&options);
     if options.list {
-        for case in fixtures {
-            println!("{}", case.id());
-        }
-        for case in lapack {
-            println!("{}", case.id);
-        }
-        for case in application {
-            println!("{}", case.id());
+        for id in selected.ids() {
+            println!("{id}");
         }
         return;
     }
+    let Selection {
+        ref fixtures,
+        ref lapack,
+        ref application,
+    } = selected;
     let [blas_budget, lapack_budget, workflow_budget] = options.budgets(
         !fixtures.is_empty(),
         !lapack.is_empty(),
@@ -818,7 +844,7 @@ fn main() {
         !vendor.contains("USE64BITINT"),
         "the benchmark requires the 32-bit CBLAS integer ABI"
     );
-    let lapacke = (!lapack.is_empty() || !application.is_empty()).then(lapack_cases::Lapacke::open);
+    let lapacke = (!lapack.is_empty() || !application.is_empty()).then(lapacke::Lapacke::open);
     let out = options.out.clone().unwrap_or_else(|| {
         PathBuf::from(format!(
             "target/blas-compare-{}",
@@ -833,12 +859,7 @@ fn main() {
     }
     fs::create_dir(&out).expect("output directory must be new");
     let mut manifest = BufWriter::new(File::create(out.join("cases.txt")).unwrap());
-    for id in fixtures
-        .iter()
-        .map(cases::Case::id)
-        .chain(lapack.iter().map(|case| case.id.as_str()))
-        .chain(application.iter().map(workflows::Case::id))
-    {
+    for id in selected.ids() {
         writeln!(manifest, "{id}").unwrap();
     }
     manifest.flush().unwrap();
@@ -868,7 +889,7 @@ fn main() {
     .unwrap();
     writeln!(metadata, "blas_case_count={}\nlapack_case_count={}\nworkflow_case_count={}\nblas_target_seconds={}\nlapack_target_seconds={}\nworkflow_target_seconds={}",
         fixtures.len(), lapack.len(), application.len(), blas_budget.as_secs_f64(), lapack_budget.as_secs_f64(), workflow_budget.as_secs_f64()).unwrap();
-    let image = lapack_cases::openblas_image();
+    let image = lapacke::openblas_image();
     if let Some(path) = image.to_str() {
         let hash = command_info("shasum", &["-a", "256", path]);
         writeln!(
@@ -940,6 +961,11 @@ fn main() {
     )
     .unwrap();
     let profile = options.profile_ms.map(|ms| profile::Profile::new(&out, ms));
+    let Selection {
+        fixtures,
+        lapack,
+        application,
+    } = selected;
     let mut runner = Runner {
         options,
         ctx,

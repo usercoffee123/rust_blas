@@ -211,6 +211,17 @@ def observations(runs):
                        speedup(attempt, attempts.get("openblas")), attempt.rate_unit, attempt.rate, attempt.prepare_us)
 
 
+@dataclass(frozen=True)
+class CaseSummary:
+    case: Case
+    backend: str
+    times: list[float]
+    ratios: list[float]
+    missing: int
+    routes: str
+    failures: Counter[str]
+
+
 def summarize(all_cases):
     for case, copies in sorted(all_cases.items()):
         for backend in BACKENDS:
@@ -222,31 +233,31 @@ def summarize(all_cases):
             ratios = [ratio for ratio in ratios if ratio is not None]
             routes = "+".join(sorted({sample.route for sample in selected if sample.route}))
             failures = Counter(sample.status for sample in selected if sample.status != "ok")
-            yield (case, backend, times, ratios, len(copies) - len(selected), routes, failures)
+            yield CaseSummary(case, backend, times, ratios, len(copies) - len(selected), routes, failures)
 
 
 def case_rows(summary):
-    for case, backend, times, ratios, missing, routes, failures in summary:
-        yield (*case.fields(), backend, len(times), sum(failures.values()), missing, routes,
-               ";".join(f"{status}={count}" for status, count in sorted(failures.items())),
-               *spread(times), len(ratios), *spread(ratios))
+    for row in summary:
+        yield (*row.case.fields(), row.backend, len(row.times), sum(row.failures.values()), row.missing, row.routes,
+               ";".join(f"{status}={count}" for status, count in sorted(row.failures.items())),
+               *spread(row.times), len(row.ratios), *spread(row.ratios))
 
 
 def scaling_rows(summary):
     one_worker = {}
-    for case, backend, times, *_ in summary:
-        scope = case.scope
+    for row in summary:
+        scope = row.case.scope
         if scope.protocol == "scaling" and scope.cpu_workers == 1:
-            one_worker[scope.tier, scope.timing, case.level, case.name, backend] = times
-    for case, backend, times, *_ in summary:
-        scope = case.scope
+            one_worker[scope.tier, scope.timing, row.case.level, row.case.name, row.backend] = row.times
+    for row in summary:
+        scope = row.case.scope
         if scope.protocol != "scaling" or scope.cpu_workers == 1:
             continue
-        base = one_worker.get((scope.tier, scope.timing, case.level, case.name, backend), [])
-        ratio = median(base) / median(times) if base and times else None
+        base = one_worker.get((scope.tier, scope.timing, row.case.level, row.case.name, row.backend), [])
+        ratio = median(base) / median(row.times) if base and row.times else None
         efficiency = ratio / scope.cpu_workers if ratio is not None else None
-        yield (*case.fields(), backend, len(base), len(times), median_or_empty(base),
-               median_or_empty(times), ratio, efficiency)
+        yield (*row.case.fields(), row.backend, len(base), len(row.times), median_or_empty(base),
+               median_or_empty(row.times), ratio, efficiency)
 
 
 def performance_profiles(all_cases):
@@ -284,13 +295,12 @@ def markdown(runs, summary):
             "| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     groups = defaultdict(list)
     for row in summary:
-        case, backend = row[:2]
-        groups[case.scope, case.family, backend].append(row)
+        groups[row.case.scope, row.case.family, row.backend].append(row)
     for (scope, family, backend), rows in sorted(groups.items()):
-        valid = sum(len(row[2]) for row in rows)
-        failed = sum(sum(row[6].values()) for row in rows)
-        unpaired = sum(len(row[2]) - len(row[3]) for row in rows)
-        ratios = [median(row[3]) for row in rows if row[3]]
+        valid = sum(len(row.times) for row in rows)
+        failed = sum(sum(row.failures.values()) for row in rows)
+        unpaired = sum(len(row.times) - len(row.ratios) for row in rows)
+        ratios = [median(row.ratios) for row in rows if row.ratios]
         ratio = f"{median(ratios):.3f}×" if ratios else "—"
         values = (*scope.fields(), family, backend, len(rows), valid, failed, unpaired, ratio)
         text.append("| " + " | ".join(map(str, values)) + " |")

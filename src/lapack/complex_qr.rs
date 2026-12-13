@@ -1,6 +1,7 @@
 //! Householder QR and least squares for complex row-major matrices.
 
-use super::{solve_triangle, swap_rows, LapackError, LapackReal, LapackScalar};
+use super::qr_views::{fill_zero, identity_permutation, read_reflector, subview};
+use super::{filled_workspace, solve_triangle, swap_rows, LapackError, LapackReal, LapackScalar};
 use crate::{
     level2::{gemv, gerc},
     matrix::matrix_dot_adjoint,
@@ -85,7 +86,7 @@ pub fn geqp3<T: LapackComplex>(
         return Ok(());
     }
     let mut scratch = Scratch::new(m, n)?;
-    let mut norms = allocate(n, Norm::default())?;
+    let mut norms = filled_workspace(n, Norm::default())?;
     factor_pivoted(&mut a, tau, permutation, &mut scratch, &mut norms);
     Ok(())
 }
@@ -267,9 +268,9 @@ pub fn gelsy<T: LapackComplex>(
 
     let mut tau = workspace(depth)?;
     let mut scratch = Scratch::new(m.max(n), n.max(b.cols()))?;
-    let mut norms = allocate(n, Norm::default())?;
+    let mut norms = filled_workspace(n, Norm::default())?;
     let mut estimate_vectors = matrix_workspace(2, depth)?;
-    let mut swaps = allocate(n, 0)?;
+    let mut swaps = filled_workspace(n, 0)?;
     let scale = scale_for_solve(a.reborrow());
     factor_pivoted(&mut a, &mut tau, permutation, &mut scratch, &mut norms);
     let rank = estimate_rank(
@@ -310,17 +311,8 @@ impl<T: MatrixScalar> Scratch<T> {
     }
 }
 
-fn allocate<T: Copy>(len: usize, init: T) -> Result<Vec<T>, LapackError> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(len)
-        .map_err(|_| LapackError::WorkspaceAllocation)?;
-    output.resize(len, init);
-    Ok(output)
-}
-
 fn workspace<T: MatrixScalar>(len: usize) -> Result<Vec<T>, LapackError> {
-    allocate(len, T::zero())
+    filled_workspace(len, T::zero())
 }
 
 fn matrix_workspace<T: MatrixScalar>(rows: usize, cols: usize) -> Result<Vec<T>, LapackError> {
@@ -330,45 +322,9 @@ fn matrix_workspace<T: MatrixScalar>(rows: usize, cols: usize) -> Result<Vec<T>,
     )
 }
 
-fn subview<'a, T>(
-    a: &'a mut MatrixMut<'_, T>,
-    row: usize,
-    col: usize,
-    rows: usize,
-    cols: usize,
-) -> MatrixMut<'a, T> {
-    let stride = a.row_stride();
-    let offset = if rows == 0 || cols == 0 {
-        0
-    } else {
-        row * stride + col
-    };
-    MatrixMut::with_stride(&mut a.backing_slice_mut()[offset..], rows, cols, stride)
-        .expect("subview within its source matrix")
-}
-
-fn fill_zero<T: MatrixScalar>(mut a: MatrixMut<'_, T>) {
-    for i in 0..a.rows() {
-        a.row_mut(i).fill(T::zero());
-    }
-}
-
 fn identity_column<T: MatrixScalar>(a: &mut MatrixMut<'_, T>, col: usize) {
     for i in 0..a.rows() {
         a[(i, col)] = if i == col { T::one() } else { T::zero() };
-    }
-}
-
-fn identity_permutation(p: &mut [usize]) {
-    for (i, entry) in p.iter_mut().enumerate() {
-        *entry = i;
-    }
-}
-
-fn read_reflector<T: MatrixScalar>(a: MatrixRef<'_, T>, k: usize, v: &mut [T]) {
-    v[0] = T::one();
-    for (i, value) in v.iter_mut().enumerate().skip(1) {
-        *value = a[(k + i, k)];
     }
 }
 

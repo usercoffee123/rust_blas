@@ -6,6 +6,7 @@ mod cholesky;
 pub mod complex_qr;
 mod general_eigen;
 mod qr;
+mod qr_views;
 mod structured;
 mod svd;
 mod symmetric_eigen;
@@ -155,6 +156,15 @@ macro_rules! lapack_real {
 
 lapack_real!(f32);
 lapack_real!(f64);
+
+fn filled_workspace<T: Copy>(len: usize, value: T) -> Result<Vec<T>, LapackError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| LapackError::WorkspaceAllocation)?;
+    values.resize(len, value);
+    Ok(values)
+}
 
 /// An invalid input or failed factorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

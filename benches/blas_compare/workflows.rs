@@ -1,18 +1,9 @@
-use super::lapack_cases::Lapacke;
+use super::fixture_data::{column_major as transpose, Data};
+use super::lapacke::{lapacke_fn, Lapacke, COL as COLUMN_MAJOR};
 use super::{Backend, Context, Route, Runner, Workload};
 use blas_rust::{MatrixMut, MatrixRef};
 use std::hint::black_box;
 use std::io::Write;
-
-const COLUMN_MAJOR: i32 = 102;
-
-macro_rules! lapacke_fn {
-    ($library:expr, $symbol:literal, $($parameter:ty),+ $(,)?) => {{
-        let address = $library.symbol($symbol);
-        // LAPACKE is loaded from the same LP64 OpenBLAS image as CBLAS.
-        unsafe { std::mem::transmute::<_, unsafe extern "C" fn($($parameter),+) -> i32>(address) }
-    }};
-}
 
 #[path = "workflows/inference.rs"]
 mod inference;
@@ -180,21 +171,6 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lapacke: &Lapacke) {
     }
 }
 
-struct Data(u64);
-
-impl Data {
-    fn new(seed: u64, id: &str) -> Self {
-        Self(id.bytes().fold(seed, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
-        }))
-    }
-
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((self.0 >> 48) as f64 - 32768.) / 32768.
-    }
-}
-
 type CallResult<T> = Result<(T, Route), String>;
 
 fn measure<T>(
@@ -259,10 +235,6 @@ fn compare_values(got: &[f64], expected: &[f64], tolerance: f64) -> Result<(), S
         }
     }
     Ok(())
-}
-
-fn transpose<T: Copy>(a: &[T], m: usize, n: usize) -> Vec<T> {
-    (0..n * m).map(|p| a[(p % m) * n + p / m]).collect()
 }
 
 fn transpose_into<T: Copy>(a: &[T], m: usize, n: usize, out: &mut [T]) {

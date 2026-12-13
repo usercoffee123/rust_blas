@@ -115,7 +115,7 @@ fn tri(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         3.
     };
     a[n - 1] = first;
-    let trf = load!(
+    let trf = lapacke_fn!(
         lib,
         c"LAPACKE_dgttrf",
         i32,
@@ -125,7 +125,7 @@ fn tri(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut f64,
         *mut i32
     );
-    let trs = load!(
+    let trs = lapacke_fn!(
         lib,
         c"LAPACKE_dgttrs",
         i32,
@@ -140,7 +140,7 @@ fn tri(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut f64,
         i32
     );
-    let sv = load!(
+    let sv = lapacke_fn!(
         lib,
         c"LAPACKE_dgtsv",
         i32,
@@ -257,7 +257,7 @@ fn band(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         a[kl + ku + 1] = 1.;
         a[width + kl + ku - 1] = 1.;
     }
-    let trf = load!(
+    let trf = lapacke_fn!(
         lib,
         c"LAPACKE_dgbtrf",
         i32,
@@ -269,7 +269,7 @@ fn band(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         i32,
         *mut i32
     );
-    let trs = load!(
+    let trs = lapacke_fn!(
         lib,
         c"LAPACKE_dgbtrs",
         i32,
@@ -284,7 +284,7 @@ fn band(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut f64,
         i32
     );
-    let sv = load!(
+    let sv = lapacke_fn!(
         lib,
         c"LAPACKE_dgbsv",
         i32,

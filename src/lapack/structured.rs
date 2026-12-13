@@ -1,6 +1,6 @@
 //! Compact linear system factorizations and solves.
 
-use super::{check_pivot_length, swap_rows, LapackError, LapackScalar};
+use super::{check_pivot_length, filled_workspace, swap_rows, LapackError, LapackScalar};
 mod expert;
 pub use expert::{gecon, gerfs, ConditionNorm};
 
@@ -8,15 +8,6 @@ mod indefinite;
 pub use indefinite::{hesv, hetrf, hetrs, sysv, sytrf, sytrs, SymmetricPivot};
 
 use crate::{MatrixMut, MatrixRef, Transpose};
-
-fn filled_vec<T: Copy>(len: usize, value: T) -> Result<Vec<T>, LapackError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| LapackError::WorkspaceAllocation)?;
-    values.resize(len, value);
-    Ok(values)
-}
 
 #[inline]
 fn subtract_row<T: LapackScalar>(b: &mut MatrixMut<'_, T>, dst: usize, src: usize, scale: T) {
@@ -187,8 +178,8 @@ pub fn gtsv<T: LapackScalar>(
     if b.rows() != n {
         return Err(LapackError::ShapeMismatch);
     }
-    let mut du2 = filled_vec(second_len, T::zero())?;
-    let mut pivots = filled_vec(n, 0)?;
+    let mut du2 = filled_workspace(second_len, T::zero())?;
+    let mut pivots = filled_workspace(n, 0)?;
     gttrf(dl, d, du, &mut du2, &mut pivots)?;
     gttrs(Transpose::None, dl, d, du, &du2, &pivots, b)?;
     dl[..second_len].copy_from_slice(&du2);

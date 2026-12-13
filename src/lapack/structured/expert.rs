@@ -1,6 +1,6 @@
 //! Condition estimation and iterative refinement for dense LU factors.
 
-use super::{check_band_pivots, filled_vec};
+use super::{check_band_pivots, filled_workspace};
 use crate::{
     lapack::{check_pivot_length, getrs, solve_triangle, LapackError, LapackReal, LapackScalar},
     level2::gemv,
@@ -51,7 +51,7 @@ where
     if original_norm == 0. || (0..n).any(|i| lu[(i, i)] == T::zero()) {
         return Ok(T::Real::zero());
     }
-    let mut work = filled_vec(n, T::zero())?;
+    let mut work = filled_workspace(n, T::zero())?;
     let inverse_norm = estimate_one_norm(&mut work, |vector, adjoint| {
         let adjoint = adjoint != (norm == ConditionNorm::Infinity);
         let mut b = MatrixMut::new(vector, n, 1).expect("condition vector has n entries");
@@ -219,9 +219,9 @@ where
         }
     }
 
-    let mut x = filled_vec(n, T::zero())?;
-    let mut residual = filled_vec(n, T::zero())?;
-    let mut weights = filled_vec(n, 0.)?;
+    let mut x = filled_workspace(n, T::zero())?;
+    let mut residual = filled_workspace(n, T::zero())?;
+    let mut weights = filled_workspace(n, 0.)?;
     let epsilon: f64 = T::Real::epsilon().into();
     let safe1 = (n as f64 + 1.) * T::Real::minimum_normal().into();
     let safe2 = safe1 / epsilon;

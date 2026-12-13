@@ -64,19 +64,8 @@ pub(super) fn repeated_solve(
     let n = order as i32;
     let nrhs = rhs as i32;
     if positive_definite {
-        let potrf = lapacke_fn!(lib, c"LAPACKE_dpotrf", i32, c_char, i32, *mut f64, i32);
-        let potrs = lapacke_fn!(
-            lib,
-            c"LAPACKE_dpotrs",
-            i32,
-            c_char,
-            i32,
-            i32,
-            *const f64,
-            i32,
-            *mut f64,
-            i32
-        );
+        let potrf = lib.dpotrf();
+        let potrs = lib.dpotrs();
         measure(
             runner,
             case,
@@ -120,29 +109,8 @@ pub(super) fn repeated_solve(
             |result| compare_values(result, &expected, 2e-10),
         );
     } else {
-        let getrf = lapacke_fn!(
-            lib,
-            c"LAPACKE_dgetrf",
-            i32,
-            i32,
-            i32,
-            *mut f64,
-            i32,
-            *mut i32
-        );
-        let getrs = lapacke_fn!(
-            lib,
-            c"LAPACKE_dgetrs",
-            i32,
-            c_char,
-            i32,
-            i32,
-            *const f64,
-            i32,
-            *const i32,
-            *mut f64,
-            i32
-        );
+        let getrf = lib.dgetrf();
+        let getrs = lib.dgetrs();
         measure(
             runner,
             case,

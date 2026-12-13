@@ -1,9 +1,12 @@
 //! Complex Schur forms and nonsymmetric eigensystems.
 
-use super::{complex_qr, getrf, getrs, LapackError, LapackScalar};
+use super::{complex_qr, filled_workspace, getrs, LapackError, LapackScalar};
 use crate::{
     level2::gemv, level3::gemm, Complex32, Complex64, MatrixMut, MatrixRef, Transpose, Vector,
 };
+
+mod pencil;
+use pencil::{pencil, reveal_infinite, Shift};
 
 type C = Complex64;
 const ZERO: C = C::new(0.0, 0.0);
@@ -186,9 +189,9 @@ pub fn gges<T: GeneralEigenScalar>(
     let pencil = pencil(a, b)?;
     let (form, right) = schur(pencil.reduced, n, true)?;
     let mut left = product(&pencil.member, &right, n)?;
-    let mut tau = allocate(n, ZERO)?;
+    let mut tau = filled_workspace(n, ZERO)?;
     complex_qr::geqrf(write(&mut left, n), &mut tau)?;
-    let mut triangular = allocate(square_len(n)?, ZERO)?;
+    let mut triangular = filled_workspace(square_len(n)?, ZERO)?;
     for i in 0..n {
         triangular[i * n + i..(i + 1) * n].copy_from_slice(&left[i * n + i..(i + 1) * n]);
     }
@@ -246,7 +249,7 @@ pub fn ggev<T: GeneralEigenScalar>(
         normalize_columns(left, n)?;
     }
     let mut alpha = diagonal(&form, n)?;
-    let mut beta = allocate(n, ONE)?;
+    let mut beta = filled_workspace(n, ONE)?;
     if let Shift::A(gamma) = pencil.shift {
         for (num, den) in alpha.iter_mut().zip(&mut beta) {
             *den = *num;
@@ -280,15 +283,6 @@ pub fn ggev<T: GeneralEigenScalar>(
     })
 }
 
-fn allocate<T: Copy>(len: usize, initial: T) -> Result<Vec<T>, LapackError> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| LapackError::WorkspaceAllocation)?;
-    values.resize(len, initial);
-    Ok(values)
-}
-
 fn square_len(n: usize) -> Result<usize, LapackError> {
     n.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)
 }
@@ -301,7 +295,7 @@ fn prepare<T: GeneralEigenScalar>(
     if a.cols() != n {
         return Err(LapackError::ShapeMismatch);
     }
-    let mut result = allocate(square_len(n)?, ZERO)?;
+    let mut result = filled_workspace(square_len(n)?, ZERO)?;
     for i in 0..n {
         for (j, &value) in a.row(i).iter().enumerate() {
             let value = value.to_eigen_work();
@@ -355,7 +349,7 @@ fn write(a: &mut [C], n: usize) -> MatrixMut<'_, C> {
 }
 
 fn product(a: &[C], b: &[C], n: usize) -> Result<Vec<C>, LapackError> {
-    let mut c = allocate(square_len(n)?, ZERO)?;
+    let mut c = filled_workspace(square_len(n)?, ZERO)?;
     gemm(
         ONE,
         read(a, n),
@@ -370,7 +364,7 @@ fn product(a: &[C], b: &[C], n: usize) -> Result<Vec<C>, LapackError> {
 }
 
 fn diagonal(a: &[C], n: usize) -> Result<Vec<C>, LapackError> {
-    let mut values = allocate(n, ZERO)?;
+    let mut values = filled_workspace(n, ZERO)?;
     for (i, value) in values.iter_mut().enumerate() {
         *value = a[i * n + i];
     }
@@ -434,7 +428,7 @@ fn right_rotate(a: &mut [C], n: usize, p: usize, rows: usize, c: f64, s: C) {
 
 fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>), LapackError> {
     let mut vectors = if want_vectors {
-        allocate(square_len(n)?, ZERO)?
+        filled_workspace(square_len(n)?, ZERO)?
     } else {
         Vec::new()
     };
@@ -589,9 +583,9 @@ fn eigenvectors(
 }
 
 fn backsolve(form: &[C], basis: &[C], n: usize, left: bool) -> Result<Vec<C>, LapackError> {
-    let mut result = allocate(square_len(n)?, ZERO)?;
-    let mut x = allocate(n, ZERO)?;
-    let mut rotated = allocate(n, ZERO)?;
+    let mut result = filled_workspace(square_len(n)?, ZERO)?;
+    let mut x = filled_workspace(n, ZERO)?;
+    let mut rotated = filled_workspace(n, ZERO)?;
     for j in 0..n {
         x.fill(ZERO);
         x[j] = ONE;
@@ -647,7 +641,7 @@ fn normalize(vector: &mut [C]) -> Result<(), LapackError> {
 }
 
 fn normalize_columns(matrix: &mut [C], n: usize) -> Result<(), LapackError> {
-    let mut column = allocate(n, ZERO)?;
+    let mut column = filled_workspace(n, ZERO)?;
     for j in 0..n {
         for i in 0..n {
             column[i] = matrix[i * n + j];
@@ -658,139 +652,4 @@ fn normalize_columns(matrix: &mut [C], n: usize) -> Result<(), LapackError> {
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum Shift {
-    B,
-    A(C),
-}
-
-struct Pencil {
-    member: Vec<C>,
-    lu: Vec<C>,
-    pivots: Vec<usize>,
-    reduced: Vec<C>,
-    shift: Shift,
-    scale_a: f64,
-    scale_b: f64,
-    nullity_b: usize,
-}
-
-fn pencil<T: GeneralEigenScalar>(
-    a: MatrixRef<'_, T>,
-    b: MatrixRef<'_, T>,
-) -> Result<Pencil, LapackError> {
-    let n = a.rows();
-    if b.shape() != (n, n) {
-        return Err(LapackError::ShapeMismatch);
-    }
-    let (a, scale_a) = prepare(a, true)?;
-    let (b, scale_b) = prepare(b, true)?;
-    let len = square_len(n)?;
-    let mut member = allocate(len, ZERO)?;
-    let mut lu = allocate(len, ZERO)?;
-    let mut pivots = allocate(n, 0)?;
-    let mut reduced = allocate(len, ZERO)?;
-    let mut nullity_b = 0;
-    let mut last_singular = 0;
-
-    // A regular pencil has only finitely many singular shifts. Try B,
-    // then A, and then more than n distinct points on the unit circle.
-    for trial in 0..n + 4 {
-        let shift = match trial {
-            0 => Shift::B,
-            1 => Shift::A(ZERO),
-            _ => {
-                let angle = std::f64::consts::TAU * (trial - 2) as f64 / (n + 2) as f64;
-                Shift::A(C::new(angle.cos(), angle.sin()))
-            }
-        };
-        match shift {
-            Shift::B => {
-                member.copy_from_slice(&b);
-                reduced.copy_from_slice(&a);
-            }
-            Shift::A(gamma) => {
-                for (value, (&x, &y)) in member.iter_mut().zip(a.iter().zip(&b)) {
-                    *value = x + gamma * y;
-                }
-                reduced.copy_from_slice(&b);
-            }
-        }
-        lu.copy_from_slice(&member);
-        match getrf(write(&mut lu, n), &mut pivots) {
-            Ok(()) => {}
-            Err(LapackError::Singular { index }) => {
-                if trial == 0 {
-                    // The zero pivot proves that B is singular. Zero rows of U
-                    // bound the nullity from below even without column pivoting.
-                    nullity_b = (0..n)
-                        .filter(|&i| lu[i * n + i..(i + 1) * n].iter().all(|&z| z == ZERO))
-                        .count()
-                        .max(1);
-                }
-                last_singular = index;
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        let scale = max_component(&lu);
-        if (0..n)
-            .any(|i| magnitude(lu[i * n + i]) <= 32. * f64::EPSILON * scale * (n as f64).max(1.))
-        {
-            continue;
-        }
-
-        getrs(
-            Transpose::None,
-            read(&lu, n),
-            &pivots,
-            write(&mut reduced, n),
-        )?;
-        let max = max_component(&reduced);
-        // Bound the amplification of the pencil reduction and refuse
-        // a non-finite result rather than iterating on it.
-        if max <= f64::EPSILON.sqrt().recip()
-            && reduced.iter().all(|z| z.re.is_finite() && z.im.is_finite())
-        {
-            return Ok(Pencil {
-                member,
-                lu,
-                pivots,
-                reduced,
-                shift,
-                scale_a,
-                scale_b,
-                nullity_b,
-            });
-        }
-    }
-    Err(LapackError::Singular {
-        index: last_singular,
-    })
-}
-
-fn reveal_infinite(beta: &mut [C], nullity: usize) {
-    let zeros = beta.iter().filter(|&&z| z == ZERO).count();
-    let missing = nullity.saturating_sub(zeros);
-    if missing == 0 {
-        return;
-    }
-    let tol = max_component(beta) * f64::EPSILON * 16. * beta.len() as f64;
-    // Use the pivot evidence to limit the correction. Other small denominators
-    // may represent finite eigenvalues of large magnitude.
-    for _ in 0..missing {
-        let Some(value) = beta
-            .iter_mut()
-            .filter(|value| **value != ZERO)
-            .min_by(|a, b| magnitude(**a).total_cmp(&magnitude(**b)))
-        else {
-            break;
-        };
-        if magnitude(*value) > tol {
-            break;
-        }
-        *value = ZERO;
-    }
 }

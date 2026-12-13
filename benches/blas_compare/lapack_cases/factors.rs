@@ -40,17 +40,8 @@ fn lu_and_cholesky(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut D
     let (n, rhs) = (case.n, case.rhs);
     let (ni, ri) = (n as i32, rhs as i32);
     let cholesky = matches!(case.routine, Potrf | Potrs);
-    let vendor_getrf = load!(
-        lib,
-        c"LAPACKE_dgetrf",
-        i32,
-        i32,
-        i32,
-        *mut f64,
-        i32,
-        *mut i32
-    );
-    let vendor_potrf = load!(lib, c"LAPACKE_dpotrf", i32, c_char, i32, *mut f64, i32);
+    let vendor_getrf = lib.dgetrf();
+    let vendor_potrf = lib.dpotrf();
     let factor = |mode, state: &mut Factors| -> Result<(), Failure> {
         let a = &mut state.a.work;
         match (mode, cholesky) {
@@ -135,31 +126,8 @@ fn lu_and_cholesky(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut D
         .unwrap_or_else(|error| panic!("{} setup: {error}", case.id));
     state.a.row.copy_from_slice(&state.a.work);
     let expected: Vec<_> = x.into_iter().map(Value::complex).collect();
-    let vendor_getrs = load!(
-        lib,
-        c"LAPACKE_dgetrs",
-        i32,
-        c_char,
-        i32,
-        i32,
-        *const f64,
-        i32,
-        *const i32,
-        *mut f64,
-        i32
-    );
-    let vendor_potrs = load!(
-        lib,
-        c"LAPACKE_dpotrs",
-        i32,
-        c_char,
-        i32,
-        i32,
-        *const f64,
-        i32,
-        *mut f64,
-        i32
-    );
+    let vendor_getrs = lib.dgetrs();
+    let vendor_potrs = lib.dpotrs();
     measure(
         runner,
         case,
@@ -244,7 +212,7 @@ fn qr(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         let mut expected = input.clone();
         apply_q(m, k, &mut expected, |i, j| qr[i * n + j], &state.tau);
         let expected: Vec<_> = expected.into_iter().map(Value::complex).collect();
-        let vendor = load!(
+        let vendor = lapacke_fn!(
             lib,
             c"LAPACKE_dormqr_work",
             i32,
@@ -308,7 +276,7 @@ fn qr(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         return;
     }
 
-    let vendor_geqrf = load!(
+    let vendor_geqrf = lapacke_fn!(
         lib,
         c"LAPACKE_dgeqrf_work",
         i32,
@@ -320,7 +288,7 @@ fn qr(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut f64,
         i32
     );
-    let vendor_geqp3 = load!(
+    let vendor_geqp3 = lapacke_fn!(
         lib,
         c"LAPACKE_dgeqp3_work",
         i32,

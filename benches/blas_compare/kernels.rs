@@ -1,4 +1,5 @@
 use super::cases::{Case, Op, Precision};
+use super::fixture_data::Data;
 use super::{ffi, Backend, Context, Route, Runner};
 use blas_rust::{
     level2, level3, Complex32, Complex64, Diagonal, GemmOptions, GemvBackend, GemvOptions,
@@ -229,12 +230,7 @@ fn shape(rows: usize, cols: usize, op: Transpose) -> (usize, usize) {
     }
 }
 
-struct Data(u64);
 impl Data {
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (((self.0 >> 48) as i32 - 32768) as f64) / 32768.
-    }
     fn vec<T: Value>(&mut self, len: usize) -> Vec<T> {
         (0..len)
             .map(|_| T::make(self.next(), self.next()))
@@ -1060,10 +1056,7 @@ fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
 pub fn run(runner: &mut Runner, case: &Case) {
     // Derive each fixture seed from the case ID so filters and tiers
     // keep identical inputs. Use a fixed hash instead of RandomState.
-    let seed = case.id().bytes().fold(runner.options.seed, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(1099511628211)
-    });
-    let mut data = Data(seed);
+    let mut data = Data::new(runner.options.seed, case.id());
     match (case.op, case.precision) {
         (Op::Gemm, Precision::S) => gemm::<f32>(runner, case, &mut data),
         (Op::Gemm, Precision::D) => gemm::<f64>(runner, case, &mut data),

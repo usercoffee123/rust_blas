@@ -147,7 +147,7 @@ fn svd(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
     let (m, n) = (case.m, case.n);
     let k = m.min(n);
     let (uc, vr) = if case.full { (m, n) } else { (k, k) };
-    let vendor = load!(
+    let vendor = lapacke_fn!(
         lib,
         c"LAPACKE_dgesvd_work",
         i32,
@@ -165,7 +165,7 @@ fn svd(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut f64,
         i32
     );
-    let divide = load!(
+    let divide = lapacke_fn!(
         lib,
         c"LAPACKE_dgesdd_work",
         i32,
@@ -344,7 +344,7 @@ fn general(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
             a[i * n + i] = a[i * n + i] + C::one();
         }
     }
-    let vendor_geev = load!(
+    let vendor_geev = lapacke_fn!(
         lib,
         c"LAPACKE_zgeev",
         i32,
@@ -359,7 +359,7 @@ fn general(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut C,
         i32
     );
-    let vendor_ggev = load!(
+    let vendor_ggev = lapacke_fn!(
         lib,
         c"LAPACKE_zggev",
         i32,
@@ -379,7 +379,7 @@ fn general(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
     );
     type Select = Option<unsafe extern "C" fn(*const C) -> i32>;
     type SelectPair = Option<unsafe extern "C" fn(*const C, *const C) -> i32>;
-    let vendor_gees = load!(
+    let vendor_gees = lapacke_fn!(
         lib,
         c"LAPACKE_zgees",
         i32,
@@ -394,7 +394,7 @@ fn general(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         *mut C,
         i32
     );
-    let vendor_gges = load!(
+    let vendor_gges = lapacke_fn!(
         lib,
         c"LAPACKE_zgges",
         i32,
@@ -649,7 +649,7 @@ fn general_residual(
 pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
     match case.routine {
         Routine::Syev | Routine::Syevd => {
-            let syev = load!(
+            let syev = lapacke_fn!(
                 lib,
                 c"LAPACKE_dsyev_work",
                 i32,
@@ -662,7 +662,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Da
                 *mut f64,
                 i32
             );
-            let syevd = load!(
+            let syevd = lapacke_fn!(
                 lib,
                 c"LAPACKE_dsyevd_work",
                 i32,
@@ -718,7 +718,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Da
             });
         }
         Routine::Heev => {
-            let vendor = load!(
+            let vendor = lapacke_fn!(
                 lib,
                 c"LAPACKE_zheev_work",
                 i32,

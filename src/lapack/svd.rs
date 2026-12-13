@@ -1,6 +1,6 @@
 //! One-sided Jacobi singular value decomposition and least squares.
 
-use super::{LapackError, LapackReal, LapackScalar};
+use super::{filled_workspace, LapackError, LapackReal, LapackScalar};
 use crate::{
     level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, MatrixMut, MatrixRef,
     MatrixScalar, Transpose, Vector,
@@ -108,7 +108,7 @@ fn svd_with_magnitudes<T: SvdScalar>(
     let need_rotations = if wide { u.is_some() } else { vh.is_some() };
     let need_left = if wide { vh.is_some() } else { u.is_some() };
     let mut basis = if need_left {
-        scratch(rows, T::zero())?
+        filled_workspace(rows, T::zero())?
     } else {
         Vec::new()
     };
@@ -130,8 +130,8 @@ fn svd_with_magnitudes<T: SvdScalar>(
             rotations[j * k + j] = T::one();
         }
     }
-    let mut norms = scratch(k, ColumnNorm::ZERO)?;
-    let mut order = scratch(k, 0_usize)?;
+    let mut norms = filled_workspace(k, ColumnNorm::ZERO)?;
+    let mut order = filled_workspace(k, 0_usize)?;
     let min_subnormal = ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
     let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
     diagonalize(
@@ -196,7 +196,7 @@ pub fn gelss<T: SvdScalar>(
     let mut b_scaled = buffer(m, nrhs, T::zero())?;
     let mut projected = buffer(k, nrhs, T::zero())?;
     let mut solution = buffer(n, nrhs, T::zero())?;
-    let mut magnitudes = scratch(k, ColumnNorm::ZERO)?;
+    let mut magnitudes = filled_workspace(k, ColumnNorm::ZERO)?;
     for (i, row) in b_scaled.chunks_mut(nrhs.max(1)).enumerate() {
         row.copy_from_slice(b.row(i));
     }
@@ -263,17 +263,8 @@ pub fn gelss<T: SvdScalar>(
     Ok(rank)
 }
 
-fn scratch<T: Copy>(len: usize, zero: T) -> Result<Vec<T>, LapackError> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(len)
-        .map_err(|_| LapackError::WorkspaceAllocation)?;
-    result.resize(len, zero);
-    Ok(result)
-}
-
 fn buffer<T: Copy>(m: usize, n: usize, zero: T) -> Result<Vec<T>, LapackError> {
-    scratch(
+    filled_workspace(
         m.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?,
         zero,
     )

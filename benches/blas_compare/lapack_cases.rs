@@ -1,13 +1,11 @@
+use super::fixture_data::{column_major, Data};
 use super::{Backend, Route, Runner, Workload};
 use blas_rust::{lapack, Complex32, Complex64, MatrixMut, MatrixScalar, Transpose, Triangle};
 use std::ffi::c_char;
 use std::hint::black_box;
 use std::io::Write;
 
-#[path = "lapack_cases/ffi.rs"]
-mod ffi;
-use ffi::COL;
-pub(super) use ffi::{openblas_image, Lapacke};
+use super::lapacke::{lapacke_fn, Lapacke, COL};
 
 const LOWER: c_char = b'L' as c_char;
 const NORMAL: c_char = b'N' as c_char;
@@ -373,8 +371,6 @@ fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
     }
 }
 
-struct Data(u64);
-
 impl Data {
     fn for_case(runner: &Runner, case: &Case) -> Self {
         use Routine::*;
@@ -399,14 +395,7 @@ impl Data {
             case.n,
             case.fixture.label()
         );
-        Self(key.bytes().fold(runner.options.seed, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(1099511628211)
-        }))
-    }
-
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((self.0 >> 48) as f64 - 32768.) / 32768.
+        Self::new(runner.options.seed, &key)
     }
 
     fn make<T: Value>(&mut self) -> T {
@@ -454,12 +443,6 @@ impl Value for Complex32 {
     fn complex(self) -> Complex64 {
         Complex64::new(f64::from(self.re), f64::from(self.im))
     }
-}
-
-fn column_major<T: Copy>(row: &[T], rows: usize, cols: usize) -> Vec<T> {
-    (0..rows * cols)
-        .map(|p| row[(p % rows) * cols + p / rows])
-        .collect()
 }
 
 struct Buffers<T> {
@@ -525,13 +508,6 @@ fn check_rank(actual: usize, expected: usize) -> Result<(), Failure> {
     } else {
         Err(Failure::Rank(actual))
     }
-}
-
-macro_rules! load {
-    ($lib:expr, $name:literal, $($arg:ty),+ $(,)?) => {{
-        let address = $lib.symbol($name);
-        unsafe { std::mem::transmute::<_, unsafe extern "C" fn($($arg),+) -> i32>(address) }
-    }};
 }
 
 #[path = "lapack_cases/expert.rs"]
@@ -931,7 +907,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         Gesv | Sgesv => {
             macro_rules! gesv {
                 ($ty:ty, $symbol:literal, $tolerance:expr) => {{
-                    let vendor = load!(
+                    let vendor = lapacke_fn!(
                         lib,
                         $symbol,
                         i32,
@@ -977,7 +953,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         Posv | Dposv | Zposv => {
             macro_rules! posv {
                 ($ty:ty, $symbol:literal, $tolerance:expr) => {{
-                    let vendor = load!(
+                    let vendor = lapacke_fn!(
                         lib,
                         $symbol,
                         i32,
@@ -1015,7 +991,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         Gels | Cgels | Zgels => {
             macro_rules! gels {
                 ($ty:ty, $name:literal, $rust:path, $tolerance:expr) => {{
-                    let vendor = load!(
+                    let vendor = lapacke_fn!(
                         lib,
                         $name,
                         i32,
@@ -1066,7 +1042,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
             let mut singular = vec![0.; m.min(n)];
             let mut rank = 0;
             let (gelsy, gelss) = (
-                load!(
+                lapacke_fn!(
                     lib,
                     c"LAPACKE_dgelsy",
                     i32,
@@ -1081,7 +1057,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
                     f64,
                     *mut i32
                 ),
-                load!(
+                lapacke_fn!(
                     lib,
                     c"LAPACKE_dgelss",
                     i32,
@@ -1161,7 +1137,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         Sysv | Hesv => {
             macro_rules! indefinite {
                 ($ty:ty, $symbol:literal, $rust:path) => {{
-                    let vendor = load!(
+                    let vendor = lapacke_fn!(
                         lib,
                         $symbol,
                         i32,

@@ -5,7 +5,11 @@ use super::{
     scale_for_solve, solve_triangle, subview, workspace, LapackError, LapackReal, MatrixMut,
     MatrixRef, Side, Transpose, Triangle,
 };
-use crate::{lapack::swap_rows, matrix::matrix_dot, Diagonal};
+use crate::{
+    lapack::{qr_views::identity_permutation, swap_rows},
+    matrix::matrix_dot,
+    Diagonal,
+};
 
 /// Factors `A × P = Q × R` with column pivoting. The compact factor
 /// layout matches [`super::geqrf`]. On output, `permutation[j]` is the
@@ -100,12 +104,6 @@ pub fn gelsy<T: LapackReal>(
     );
     restore_r(&mut a, depth, scale);
     result.map(|()| rank)
-}
-
-fn identity_permutation(permutation: &mut [usize]) {
-    for (i, index) in permutation.iter_mut().enumerate() {
-        *index = i;
-    }
 }
 
 fn column_norm<T: LapackReal>(

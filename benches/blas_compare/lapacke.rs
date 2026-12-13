@@ -3,6 +3,24 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
+macro_rules! lapacke_fn {
+    ($lib:expr, $name:literal, $($arg:ty),+ $(,)?) => {{
+        let address = $lib.symbol($name);
+        // LAPACKE is loaded from the same LP64 OpenBLAS image as CBLAS.
+        unsafe { std::mem::transmute::<_, unsafe extern "C" fn($($arg),+) -> i32>(address) }
+    }};
+}
+
+pub(super) use lapacke_fn;
+
+macro_rules! binding {
+    ($method:ident, $name:literal, $($arg:ty),+ $(,)?) => {
+        pub(super) fn $method(&self) -> unsafe extern "C" fn($($arg),+) -> i32 {
+            lapacke_fn!(self, $name, $($arg),+)
+        }
+    };
+}
+
 #[repr(C)]
 struct DlInfo {
     filename: *const c_char,
@@ -30,7 +48,7 @@ fn openblas_info() -> DlInfo {
         symbol: ptr::null(),
         address: ptr::null_mut(),
     };
-    let address = super::super::ffi::openblas_get_config as *const c_void;
+    let address = super::ffi::openblas_get_config as *const c_void;
     let found = unsafe { dladdr(address, &mut info) };
     assert!(
         found != 0 && !info.filename.is_null(),
@@ -45,6 +63,43 @@ pub(crate) fn openblas_image() -> PathBuf {
 }
 
 impl Lapacke {
+    binding!(
+        dgetrf,
+        c"LAPACKE_dgetrf",
+        i32,
+        i32,
+        i32,
+        *mut f64,
+        i32,
+        *mut i32
+    );
+    binding!(
+        dgetrs,
+        c"LAPACKE_dgetrs",
+        i32,
+        c_char,
+        i32,
+        i32,
+        *const f64,
+        i32,
+        *const i32,
+        *mut f64,
+        i32
+    );
+    binding!(dpotrf, c"LAPACKE_dpotrf", i32, c_char, i32, *mut f64, i32);
+    binding!(
+        dpotrs,
+        c"LAPACKE_dpotrs",
+        i32,
+        c_char,
+        i32,
+        i32,
+        *const f64,
+        i32,
+        *mut f64,
+        i32
+    );
+
     pub(crate) fn open() -> Self {
         let info = openblas_info();
         // Resolve LAPACKE from the same image as CBLAS, even when another
