@@ -1,0 +1,986 @@
+//! Householder QR and least squares for complex row-major matrices.
+
+use super::{solve_triangle, swap_rows, LapackError, LapackReal, LapackScalar};
+use crate::{
+    level2::{gemv, gerc},
+    matrix::matrix_dot_adjoint,
+    Complex32, Complex64, ComplexVectorMut, Diagonal, GemmOptions, GemmWorkspace, MatrixMut,
+    MatrixRef, MatrixScalar, Side, Transpose, Triangle, Vector, VectorMut,
+};
+
+/// Complex scalar supported by the complex QR and least-squares routines.
+pub trait LapackComplex: LapackScalar<Real: LapackReal> {
+    #[doc(hidden)]
+    fn imaginary(self) -> Self::Real;
+    #[doc(hidden)]
+    fn from_parts(re: Self::Real, im: Self::Real) -> Self;
+    #[doc(hidden)]
+    fn vector_norm(values: &[Self]) -> Self::Real;
+    #[doc(hidden)]
+    fn scale_vector(values: &mut [Self], factor: Self);
+    #[doc(hidden)]
+    fn scale_vector_real(values: &mut [Self], factor: Self::Real);
+}
+
+macro_rules! complex_scalar {
+    ($scalar:ty, $real:ty) => {
+        impl LapackComplex for $scalar {
+            fn imaginary(self) -> $real {
+                self.im
+            }
+
+            fn from_parts(re: $real, im: $real) -> Self {
+                Self::new(re, im)
+            }
+
+            fn vector_norm(values: &[Self]) -> $real {
+                values.norm()
+            }
+
+            fn scale_vector(values: &mut [Self], factor: Self) {
+                values.scale(factor)
+            }
+
+            fn scale_vector_real(values: &mut [Self], factor: $real) {
+                values.scale_real(factor)
+            }
+        }
+    };
+}
+
+complex_scalar!(Complex32, f32);
+complex_scalar!(Complex64, f64);
+
+/// Factors A in place as `Q × R`. Pass `min(m, n)` tau entries.
+/// R occupies the upper triangle and Q's Householder vector tails
+/// occupy the strict lower triangle.
+pub fn geqrf<T: LapackComplex>(mut a: MatrixMut<'_, T>, tau: &mut [T]) -> Result<(), LapackError> {
+    let (m, n) = a.shape();
+    if tau.len() != m.min(n) {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if !tau.is_empty() {
+        let mut scratch = Scratch::new(m, n)?;
+        factor(&mut a, tau, &mut scratch);
+    }
+    Ok(())
+}
+
+/// Factors `A × P = Q × R` with column pivoting. The compact
+/// factors use the [`geqrf`] layout. Every column is eligible for
+/// pivoting. On return `permutation[j]` is column j's original
+/// zero-based index. Pass n permutation entries and `min(m, n)` tau
+/// entries.
+pub fn geqp3<T: LapackComplex>(
+    mut a: MatrixMut<'_, T>,
+    tau: &mut [T],
+    permutation: &mut [usize],
+) -> Result<(), LapackError> {
+    let (m, n) = a.shape();
+    if tau.len() != m.min(n) || permutation.len() != n {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if tau.is_empty() {
+        identity_permutation(permutation);
+        return Ok(());
+    }
+    let mut scratch = Scratch::new(m, n)?;
+    let mut norms = allocate(n, Norm::default())?;
+    factor_pivoted(&mut a, tau, permutation, &mut scratch, &mut norms);
+    Ok(())
+}
+
+/// Replaces A with the first n columns of Q. A's reflectors occupy
+/// the first `tau.len()` columns. The dimensions satisfy
+/// `tau.len() ≤ n ≤ m`.
+pub fn ungqr<T: LapackComplex>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), LapackError> {
+    let (m, n) = a.shape();
+    if tau.len() > n || n > m {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    let mut scratch = Scratch::new(m, n)?;
+    for j in tau.len()..n {
+        identity_column(&mut a, j);
+    }
+    for (k, &scalar) in tau.iter().enumerate().rev() {
+        if scalar == T::zero() {
+            identity_column(&mut a, k);
+            continue;
+        }
+        let v = &mut scratch.vector[..m - k];
+        read_reflector(a.as_ref(), k, v);
+        apply_one(
+            Side::Left,
+            v,
+            scalar,
+            subview(&mut a, k, k + 1, m - k, n - k - 1),
+            &mut scratch.work,
+        );
+        T::scale_vector(&mut v[1..], -scalar);
+        for (i, &entry) in v.iter().enumerate().skip(1) {
+            a[(k + i, k)] = entry;
+        }
+        a[(k, k)] = T::one() - scalar;
+        for i in 0..k {
+            a[(i, k)] = T::zero();
+        }
+    }
+    Ok(())
+}
+
+/// Applies Q, Qᵀ, or Qᴴ from either side using factors from
+/// [`geqrf`] or [`geqp3`]. A shorter tau slice applies only that
+/// prefix of the reflectors.
+pub fn unmqr<T: LapackComplex>(
+    side: Side,
+    op: Transpose,
+    factors: MatrixRef<'_, T>,
+    tau: &[T],
+    mut c: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    let (order, work) = match side {
+        Side::Left => c.shape(),
+        Side::Right => (c.cols(), c.rows()),
+    };
+    if factors.rows() != order || tau.len() > order.min(factors.cols()) {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if !tau.is_empty() && work != 0 {
+        apply(
+            side,
+            op,
+            factors,
+            tau,
+            &mut c,
+            &mut Scratch::new(order, work)?,
+        );
+    }
+    Ok(())
+}
+
+/// Solves a full-rank least-squares problem or returns the minimum-norm
+/// solution of an underdetermined system. B has `max(m, n)` rows. Its
+/// first `op(A).rows()` rows contain the input and its first
+/// `op(A).cols()` rows receive the solution.
+///
+/// A stores a compact QR factorization for tall matrices or a compact
+/// LQ factorization for wide matrices. An exactly zero triangular
+/// diagonal returns [`LapackError::RankDeficient`] and preserves B.
+pub fn gels<T: LapackComplex>(
+    op: Transpose,
+    mut a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    let (m, n) = a.shape();
+    let order = m.max(n);
+    let depth = m.min(n);
+    if b.rows() != order {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if depth == 0 || b.cols() == 0 {
+        fill_zero(b);
+        return Ok(());
+    }
+
+    let tall = m >= n;
+    let direct = tall == (op == Transpose::None);
+    let conjugate_rhs = op == Transpose::Transpose;
+    let mut tau = workspace(depth)?;
+    let mut scratch = Scratch::new(order, depth.max(b.cols()))?;
+
+    if tall {
+        let scale = scale_for_solve(a.reborrow());
+        factor(&mut a, &mut tau, &mut scratch);
+        let result = least_squares(
+            direct,
+            conjugate_rhs,
+            a.as_ref(),
+            &tau,
+            scale,
+            b,
+            &mut scratch,
+        );
+        restore_upper(&mut a, depth, scale);
+        result
+    } else {
+        // Aᴴ = Qᵣ R means A = Rᴴ Qᵣᴴ; solve using the same QR path.
+        let mut transposed = matrix_workspace(n, m)?;
+        let mut qr = MatrixMut::new(&mut transposed, n, m).expect("allocated transposed factor");
+        for i in 0..n {
+            for (j, value) in qr.row_mut(i).iter_mut().enumerate() {
+                *value = a[(j, i)].conj();
+            }
+        }
+        let scale = scale_for_solve(qr.reborrow());
+        factor(&mut qr, &mut tau, &mut scratch);
+        let result = least_squares(
+            direct,
+            conjugate_rhs,
+            qr.as_ref(),
+            &tau,
+            scale,
+            b,
+            &mut scratch,
+        );
+        restore_upper(&mut qr, depth, scale);
+        for i in 0..n {
+            for (j, &value) in qr.row(i).iter().enumerate() {
+                a[(j, i)] = value.conj();
+            }
+        }
+        result
+    }
+}
+
+/// Solves a potentially rank-deficient least-squares problem and returns
+/// its effective rank. B has `max(m, n)` rows, and its first n rows
+/// receive the minimum-norm solution in original column order. A stores
+/// column-pivoted QR factors, and `permutation` stores the original
+/// indices of all n pivoted columns.
+///
+/// `rcond` is finite and in `[0, 1]`. A zero cutoff accepts every
+/// leading nonzero diagonal. Otherwise the implementation selects a
+/// leading triangular block by estimating its reciprocal condition
+/// number.
+pub fn gelsy<T: LapackComplex>(
+    mut a: MatrixMut<'_, T>,
+    mut b: MatrixMut<'_, T>,
+    permutation: &mut [usize],
+    rcond: T::Real,
+) -> Result<usize, LapackError> {
+    let (m, n) = a.shape();
+    if b.rows() != m.max(n) || permutation.len() != n {
+        return Err(LapackError::ShapeMismatch);
+    }
+    if !rcond.is_finite() || rcond < T::Real::zero() || rcond > T::Real::one() {
+        return Err(LapackError::InvalidRcond);
+    }
+    let depth = m.min(n);
+    if depth == 0 || b.cols() == 0 {
+        identity_permutation(permutation);
+        fill_zero(b);
+        return Ok(0);
+    }
+
+    let mut tau = workspace(depth)?;
+    let mut scratch = Scratch::new(m.max(n), n.max(b.cols()))?;
+    let mut norms = allocate(n, Norm::default())?;
+    let mut estimate_vectors = matrix_workspace(2, depth)?;
+    let mut swaps = allocate(n, 0)?;
+    let scale = scale_for_solve(a.reborrow());
+    factor_pivoted(&mut a, &mut tau, permutation, &mut scratch, &mut norms);
+    let rank = estimate_rank(
+        a.as_ref(),
+        rcond.into(),
+        &mut estimate_vectors,
+        &mut scratch.vector,
+    );
+    let result = if rank == 0 {
+        fill_zero(b);
+        Ok(())
+    } else {
+        swaps.copy_from_slice(permutation);
+        minimum_norm(
+            a.as_ref(),
+            &tau[..rank],
+            scale,
+            &mut b,
+            &mut swaps,
+            &mut scratch,
+        )
+    };
+    restore_upper(&mut a, depth, scale);
+    result.map(|()| rank)
+}
+
+struct Scratch<T> {
+    vector: Vec<T>,
+    work: Vec<T>,
+}
+
+impl<T: MatrixScalar> Scratch<T> {
+    fn new(length: usize, work: usize) -> Result<Self, LapackError> {
+        Ok(Self {
+            vector: workspace(length)?,
+            work: workspace(work)?,
+        })
+    }
+}
+
+fn allocate<T: Copy>(len: usize, init: T) -> Result<Vec<T>, LapackError> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|_| LapackError::WorkspaceAllocation)?;
+    output.resize(len, init);
+    Ok(output)
+}
+
+fn workspace<T: MatrixScalar>(len: usize) -> Result<Vec<T>, LapackError> {
+    allocate(len, T::zero())
+}
+
+fn matrix_workspace<T: MatrixScalar>(rows: usize, cols: usize) -> Result<Vec<T>, LapackError> {
+    workspace(
+        rows.checked_mul(cols)
+            .ok_or(LapackError::WorkspaceAllocation)?,
+    )
+}
+
+fn subview<'a, T>(
+    a: &'a mut MatrixMut<'_, T>,
+    row: usize,
+    col: usize,
+    rows: usize,
+    cols: usize,
+) -> MatrixMut<'a, T> {
+    let stride = a.row_stride();
+    let offset = if rows == 0 || cols == 0 {
+        0
+    } else {
+        row * stride + col
+    };
+    MatrixMut::with_stride(&mut a.backing_slice_mut()[offset..], rows, cols, stride)
+        .expect("subview within its source matrix")
+}
+
+fn fill_zero<T: MatrixScalar>(mut a: MatrixMut<'_, T>) {
+    for i in 0..a.rows() {
+        a.row_mut(i).fill(T::zero());
+    }
+}
+
+fn identity_column<T: MatrixScalar>(a: &mut MatrixMut<'_, T>, col: usize) {
+    for i in 0..a.rows() {
+        a[(i, col)] = if i == col { T::one() } else { T::zero() };
+    }
+}
+
+fn identity_permutation(p: &mut [usize]) {
+    for (i, entry) in p.iter_mut().enumerate() {
+        *entry = i;
+    }
+}
+
+fn read_reflector<T: MatrixScalar>(a: MatrixRef<'_, T>, k: usize, v: &mut [T]) {
+    v[0] = T::one();
+    for (i, value) in v.iter_mut().enumerate().skip(1) {
+        *value = a[(k + i, k)];
+    }
+}
+
+fn maximum<R: LapackReal>(a: R, b: R) -> R {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+fn max_component<T: LapackComplex>(x: T) -> T::Real {
+    maximum(x.real().abs(), x.imaginary().abs())
+}
+
+fn reflector<T: LapackComplex>(v: &mut [T]) -> (T, T) {
+    let (first, tail) = v.split_first_mut().expect("nonempty reflector");
+    if first.imaginary() == T::Real::zero() && tail.iter().all(|&x| x == T::zero()) {
+        return (*first, T::zero());
+    }
+    let scale = tail
+        .iter()
+        .copied()
+        .fold(max_component(*first), |largest, x| {
+            maximum(largest, max_component(x))
+        });
+    // Normalize each component by division. Using the reciprocal directly
+    // could overflow when all the entries are subnormal.
+    let re = first.real() / scale;
+    let im = first.imaginary() / scale;
+    for entry in tail.iter_mut() {
+        *entry = T::from_parts(entry.real() / scale, entry.imaginary() / scale);
+    }
+    let tail_norm = T::vector_norm(tail);
+    let length = (re * re + im * im + tail_norm * tail_norm).sqrt();
+    let beta = if re < T::Real::zero() {
+        length
+    } else {
+        -length
+    };
+    let tau = T::from_parts(T::Real::one() - re / beta, -im / beta);
+    T::scale_vector(tail, T::one() / T::from_parts(re - beta, im));
+    *first = T::one();
+    (T::from_real(beta * scale), tau)
+}
+
+fn apply_one<T: LapackComplex>(side: Side, v: &[T], tau: T, c: MatrixMut<'_, T>, work: &mut [T]) {
+    if tau == T::zero() || c.rows() == 0 || c.cols() == 0 {
+        return;
+    }
+    match side {
+        Side::Left => {
+            let w = &mut work[..c.cols()];
+            gemv(
+                Transpose::ConjugateTranspose,
+                T::one(),
+                c.as_ref(),
+                v,
+                T::zero(),
+                w,
+            )
+            .expect("left reflector projection");
+            gerc(-tau, v, w, c).expect("left reflector update");
+        }
+        Side::Right => {
+            let w = &mut work[..c.rows()];
+            gemv(Transpose::None, T::one(), c.as_ref(), v, T::zero(), w)
+                .expect("right reflector projection");
+            gerc(-tau, w, v, c).expect("right reflector update");
+        }
+    }
+}
+
+fn apply<T: LapackComplex>(
+    side: Side,
+    op: Transpose,
+    a: MatrixRef<'_, T>,
+    tau: &[T],
+    c: &mut MatrixMut<'_, T>,
+    scratch: &mut Scratch<T>,
+) {
+    let (m, n) = c.shape();
+    let forward = (side == Side::Left) == (op != Transpose::None);
+    for index in 0..tau.len() {
+        let k = if forward {
+            index
+        } else {
+            tau.len() - 1 - index
+        };
+        let scalar = tau[k];
+        if scalar == T::zero() {
+            continue;
+        }
+        let v = &mut scratch.vector[..a.rows() - k];
+        read_reflector(a, k, v);
+        if op == Transpose::Transpose {
+            for entry in v.iter_mut() {
+                *entry = entry.conj();
+            }
+        }
+        let scalar = if op == Transpose::ConjugateTranspose {
+            scalar.conj()
+        } else {
+            scalar
+        };
+        let output = match side {
+            Side::Left => subview(c, k, 0, m - k, n),
+            Side::Right => subview(c, 0, k, m, n - k),
+        };
+        apply_one(side, v, scalar, output, &mut scratch.work);
+    }
+}
+
+fn factor_one<T: LapackComplex>(
+    a: &mut MatrixMut<'_, T>,
+    k: usize,
+    end: usize,
+    scratch: &mut Scratch<T>,
+) -> T {
+    let rows = a.rows() - k;
+    let v = &mut scratch.vector[..rows];
+    for (i, entry) in v.iter_mut().enumerate() {
+        *entry = a[(k + i, k)];
+    }
+    let (beta, scalar) = reflector(v);
+    a[(k, k)] = beta;
+    for (i, &value) in v.iter().enumerate().skip(1) {
+        a[(k + i, k)] = value;
+    }
+    apply_one(
+        Side::Left,
+        v,
+        scalar.conj(),
+        subview(a, k, k + 1, rows, end - k - 1),
+        &mut scratch.work,
+    );
+    scalar
+}
+
+fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &mut Scratch<T>) {
+    const BLOCK: usize = 64;
+    let (m, n) = a.shape();
+    if tau.len() >= 2 * BLOCK && n >= 3 * BLOCK {
+        if let (Ok(mut vectors), Ok(mut weights), Ok(mut product)) = (
+            matrix_workspace(m, BLOCK),
+            matrix_workspace(m, BLOCK),
+            matrix_workspace(BLOCK, n),
+        ) {
+            let mut gemm = GemmWorkspace::new();
+            let mut start = 0;
+            while start + BLOCK < tau.len() && n - (start + BLOCK) >= BLOCK {
+                let end = start + BLOCK;
+                for (k, entry) in tau.iter_mut().enumerate().take(end).skip(start) {
+                    *entry = factor_one(a, k, end, scratch);
+                }
+                let (rows, cols) = (m - start, n - end);
+                let mut panel = MatrixMut::new(&mut vectors, rows, BLOCK).expect("allocated panel");
+                let mut weight =
+                    MatrixMut::new(&mut weights, rows, BLOCK).expect("allocated weights");
+                form_panel(
+                    a.as_ref(),
+                    start,
+                    &tau[start..end],
+                    &mut panel,
+                    &mut weight,
+                    scratch,
+                );
+                let mut product =
+                    MatrixMut::new(&mut product, BLOCK, cols).expect("allocated projection");
+                let trailing = subview(a, start, end, rows, cols);
+                // The panel's forward transform is I − W Vᴴ. Apply
+                // its adjoint to the trailing matrix.
+                gemm.mul_mat_into_with(
+                    weight.as_ref(),
+                    trailing.as_ref(),
+                    product.reborrow(),
+                    GemmOptions {
+                        op_a: Transpose::ConjugateTranspose,
+                        ..Default::default()
+                    },
+                )
+                .expect("panel projection shapes agree");
+                gemm.mul_mat_into_with(
+                    panel.as_ref(),
+                    product.as_ref(),
+                    trailing,
+                    GemmOptions {
+                        alpha: -T::one(),
+                        beta: T::one(),
+                        ..Default::default()
+                    },
+                )
+                .expect("panel update shapes agree");
+                start = end;
+            }
+            for (k, entry) in tau.iter_mut().enumerate().skip(start) {
+                *entry = factor_one(a, k, n, scratch);
+            }
+            return;
+        }
+    }
+    for (k, entry) in tau.iter_mut().enumerate() {
+        *entry = factor_one(a, k, n, scratch);
+    }
+}
+
+fn form_panel<T: LapackComplex>(
+    a: MatrixRef<'_, T>,
+    start: usize,
+    tau: &[T],
+    panel: &mut MatrixMut<'_, T>,
+    weight: &mut MatrixMut<'_, T>,
+    scratch: &mut Scratch<T>,
+) {
+    let rows = panel.rows();
+    let v = &mut scratch.vector[..rows];
+    for (j, &scalar) in tau.iter().enumerate() {
+        v.fill(T::zero());
+        if scalar != T::zero() {
+            read_reflector(a, start + j, &mut v[j..]);
+        }
+        for (i, &x) in v.iter().enumerate() {
+            panel[(i, j)] = x;
+        }
+        if j != 0 && scalar != T::zero() {
+            let work = &mut scratch.work[..j];
+            gemv(
+                Transpose::ConjugateTranspose,
+                T::one(),
+                panel.as_ref().submatrix(0..rows, 0..j),
+                v,
+                T::zero(),
+                work,
+            )
+            .expect("weight projection");
+            gemv(
+                Transpose::None,
+                -T::one(),
+                weight.as_ref().submatrix(0..rows, 0..j),
+                work,
+                T::one(),
+                v,
+            )
+            .expect("weight recurrence");
+        }
+        for (i, &x) in v.iter().enumerate() {
+            weight[(i, j)] = scalar * x;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Norm {
+    current: f64,
+    exact: f64,
+}
+
+fn column_norm<T: LapackComplex>(a: MatrixRef<'_, T>, start: usize, j: usize, v: &mut [T]) -> f64 {
+    let v = &mut v[..a.rows() - start];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = a[(start + i, j)];
+    }
+    T::vector_norm(v).into()
+}
+
+fn abs_complex<T: LapackComplex>(x: T) -> f64 {
+    x.real().into().hypot(x.imaginary().into())
+}
+
+fn factor_pivoted<T: LapackComplex>(
+    a: &mut MatrixMut<'_, T>,
+    tau: &mut [T],
+    permutation: &mut [usize],
+    scratch: &mut Scratch<T>,
+    norms: &mut [Norm],
+) {
+    let (m, n) = a.shape();
+    let depth = tau.len();
+    let tolerance = T::Real::epsilon().into().sqrt();
+    identity_permutation(permutation);
+    for (j, norm) in norms.iter_mut().enumerate() {
+        let value = column_norm(a.as_ref(), 0, j, &mut scratch.vector);
+        *norm = Norm {
+            current: value,
+            exact: value,
+        };
+    }
+    for (k, entry) in tau.iter_mut().enumerate() {
+        let mut pivot = k;
+        for j in k + 1..n {
+            if norms[j].current > norms[pivot].current {
+                pivot = j;
+            }
+        }
+        if pivot != k {
+            for i in 0..m {
+                a.row_mut(i).swap(k, pivot);
+            }
+            norms.swap(k, pivot);
+            permutation.swap(k, pivot);
+        }
+        *entry = factor_one(a, k, n, scratch);
+        if k + 1 == depth {
+            break;
+        }
+        for (j, norm) in norms.iter_mut().enumerate().skip(k + 1) {
+            if norm.current == 0. {
+                continue;
+            }
+            let removed = abs_complex(a[(k, j)]) / norm.current;
+            let remainder = ((1. - removed) * (1. + removed)).max(0.);
+            if remainder * (norm.current / norm.exact).powi(2) <= tolerance {
+                let exact = column_norm(a.as_ref(), k + 1, j, &mut scratch.vector);
+                *norm = Norm {
+                    current: exact,
+                    exact,
+                };
+            } else {
+                norm.current *= remainder.sqrt();
+            }
+        }
+    }
+}
+
+fn scale_for_solve<T: LapackComplex>(mut a: MatrixMut<'_, T>) -> T::Real {
+    let largest = (0..a.rows())
+        .flat_map(|i| a.row(i))
+        .copied()
+        .fold(T::Real::zero(), |largest, x| {
+            maximum(largest, max_component(x))
+        });
+    let one = T::Real::one();
+    let low = T::Real::minimum_normal().sqrt();
+    let high = one / low;
+    let scale = if largest > T::Real::zero() && largest < low {
+        low / largest
+    } else if largest.is_finite() && largest > high {
+        high / largest
+    } else {
+        return one;
+    };
+    for i in 0..a.rows() {
+        T::scale_vector_real(a.row_mut(i), scale);
+    }
+    scale
+}
+
+fn restore_upper<T: LapackComplex>(a: &mut MatrixMut<'_, T>, depth: usize, scale: T::Real) {
+    let one = T::Real::one();
+    if scale != one {
+        for i in 0..depth {
+            T::scale_vector_real(&mut a.row_mut(i)[i..], one / scale);
+        }
+    }
+}
+
+fn rescale_solution<T: LapackComplex>(
+    b: &mut MatrixMut<'_, T>,
+    rows: usize,
+    a_scale: T::Real,
+    b_scale: T::Real,
+) {
+    let one = T::Real::one();
+    let same_direction = (a_scale > one && b_scale < one) || (a_scale < one && b_scale > one);
+    for i in 0..b.rows() {
+        let row = b.row_mut(i);
+        if i >= rows {
+            if b_scale != one {
+                T::scale_vector_real(row, one / b_scale);
+            }
+        } else if same_direction {
+            T::scale_vector_real(row, a_scale);
+            T::scale_vector_real(row, one / b_scale);
+        } else if a_scale != b_scale {
+            T::scale_vector_real(row, a_scale / b_scale);
+        }
+    }
+}
+
+fn least_squares<T: LapackComplex>(
+    direct: bool,
+    conjugate_rhs: bool,
+    qr: MatrixRef<'_, T>,
+    tau: &[T],
+    coefficient_scale: T::Real,
+    mut b: MatrixMut<'_, T>,
+    scratch: &mut Scratch<T>,
+) -> Result<(), LapackError> {
+    let order = b.rows();
+    let nrhs = b.cols();
+    let k = tau.len();
+    let r = qr.submatrix(0..k, 0..k);
+    for i in 0..k {
+        if r[(i, i)] == T::zero() {
+            return Err(LapackError::RankDeficient { index: i });
+        }
+    }
+    let (rhs_rows, result_rows) = if direct { (order, k) } else { (k, order) };
+    // Aᵀ X = B is equivalent to Aᴴ conj(X) = conj(B).
+    if conjugate_rhs {
+        conjugate(&mut b, rhs_rows);
+    }
+    let b_scale = scale_for_solve(subview(&mut b, 0, 0, rhs_rows, nrhs));
+    if direct {
+        apply(
+            Side::Left,
+            Transpose::ConjugateTranspose,
+            qr,
+            tau,
+            &mut b,
+            scratch,
+        );
+    }
+    let orientation = if direct {
+        Transpose::None
+    } else {
+        Transpose::ConjugateTranspose
+    };
+    solve_triangle(
+        r,
+        orientation,
+        Triangle::Upper,
+        Diagonal::NonUnit,
+        subview(&mut b, 0, 0, k, nrhs),
+    )?;
+    if !direct {
+        fill_zero(subview(&mut b, k, 0, order - k, nrhs));
+        apply(Side::Left, Transpose::None, qr, tau, &mut b, scratch);
+    }
+    rescale_solution(&mut b, result_rows, coefficient_scale, b_scale);
+    if conjugate_rhs {
+        conjugate(&mut b, order);
+    }
+    Ok(())
+}
+
+fn conjugate<T: MatrixScalar>(b: &mut MatrixMut<'_, T>, rows: usize) {
+    for i in 0..rows {
+        for value in b.row_mut(i) {
+            *value = value.conj();
+        }
+    }
+}
+
+fn estimate_rank<T: LapackComplex>(
+    qr: MatrixRef<'_, T>,
+    rcond: f64,
+    vectors: &mut [T],
+    work: &mut [T],
+) -> usize {
+    let n = vectors.len() / 2;
+    let exact_rank = (0..n).take_while(|&i| qr[(i, i)] != T::zero()).count();
+    if exact_rank == 0 || rcond == 0. {
+        return exact_rank;
+    }
+    let (small, large) = vectors.split_at_mut(n);
+    small[0] = T::one();
+    large[0] = T::one();
+    let mut smin = abs_complex(qr[(0, 0)]);
+    let mut smax = smin;
+    for j in 1..exact_rank {
+        for (i, value) in work[..j].iter_mut().enumerate() {
+            *value = qr[(i, j)];
+        }
+        let diagonal = qr[(j, j)].real().into();
+        let (next_min, min_s, min_c) = extend_estimate(
+            smin,
+            matrix_dot_adjoint(&small[..j], &work[..j]),
+            diagonal,
+            true,
+        );
+        let (next_max, max_s, max_c) = extend_estimate(
+            smax,
+            matrix_dot_adjoint(&large[..j], &work[..j]),
+            diagonal,
+            false,
+        );
+        if next_min == 0. || next_min / next_max < rcond {
+            return j;
+        }
+        T::scale_vector(&mut small[..j], min_s);
+        T::scale_vector(&mut large[..j], max_s);
+        small[j] = min_c;
+        large[j] = max_c;
+        smin = next_min;
+        smax = next_max;
+    }
+    exact_rank
+}
+
+fn extend_estimate<T: LapackComplex>(
+    estimate: f64,
+    projection: T,
+    diagonal: f64,
+    smallest: bool,
+) -> (f64, T, T) {
+    // Restrict the enlarged triangular block's adjoint to the previous
+    // singular-vector estimate and the coordinate being appended.
+    // For [[estimate, 0], [projection, diagonal]], diagonal is real.
+    let (re, im): (f64, f64) = (projection.real().into(), projection.imaginary().into());
+    let scale = estimate
+        .abs()
+        .max(re.abs())
+        .max(im.abs())
+        .max(diagonal.abs());
+    let x = estimate / scale;
+    let yr = re / scale;
+    let yi = im / scale;
+    let z = diagonal / scale;
+    let a = x * x + yr * yr + yi * yi;
+    let d = z * z;
+    let (br, bi) = (yr * z, -yi * z);
+    let gap = (a - d) * 0.5;
+    let radius = gap.hypot(br.hypot(bi));
+    let root = ((a + d) * 0.5 + radius).sqrt();
+    let (sr, si, cr, ci) = if gap >= 0. {
+        (gap + radius, 0., br, -bi)
+    } else {
+        (br, bi, radius - gap, 0.)
+    };
+    let norm = sr.hypot(si).hypot(cr.hypot(ci));
+    let (s, c) = if norm == 0. {
+        (T::one(), T::zero())
+    } else {
+        let pack = |re: f64, im: f64| {
+            T::from_parts(T::Real::from_f64(re / norm), T::Real::from_f64(im / norm))
+        };
+        (pack(sr, si), pack(cr, ci))
+    };
+    if smallest {
+        (estimate * (z.abs() / root), -c.conj(), s.conj())
+    } else {
+        (scale * root, s, c)
+    }
+}
+
+fn minimum_norm<T: LapackComplex>(
+    qr: MatrixRef<'_, T>,
+    tau: &[T],
+    coefficient_scale: T::Real,
+    b: &mut MatrixMut<'_, T>,
+    swaps: &mut [usize],
+    scratch: &mut Scratch<T>,
+) -> Result<(), LapackError> {
+    let (m, n) = qr.shape();
+    let rank = tau.len();
+    let nrhs = b.cols();
+    let adjoint = Transpose::ConjugateTranspose;
+    let complete = if rank < n {
+        // H is the independent row block of R. Hᴴ = Z U gives
+        // the minimum-norm solution Z [U⁻ᴴ c; 0] of H x = c.
+        let mut z = matrix_workspace(n, rank)?;
+        let mut scalars = workspace(rank)?;
+        let mut factors = MatrixMut::new(&mut z, n, rank).expect("allocated row-space factor");
+        for i in 0..n {
+            for (j, x) in factors
+                .row_mut(i)
+                .iter_mut()
+                .enumerate()
+                .take((i + 1).min(rank))
+            {
+                *x = qr[(j, i)].conj();
+            }
+        }
+        factor(&mut factors, &mut scalars, scratch);
+        Some((z, scalars))
+    } else {
+        None
+    };
+    let b_scale = scale_for_solve(subview(b, 0, 0, m, nrhs));
+    apply(
+        Side::Left,
+        adjoint,
+        qr,
+        tau,
+        &mut subview(b, 0, 0, m, nrhs),
+        scratch,
+    );
+    if let Some((z, scalars)) = complete {
+        let factors = MatrixRef::new(&z, n, rank).expect("allocated row-space factor");
+        solve_triangle(
+            factors.submatrix(0..rank, 0..rank),
+            adjoint,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            subview(b, 0, 0, rank, nrhs),
+        )?;
+        fill_zero(subview(b, rank, 0, n - rank, nrhs));
+        apply(
+            Side::Left,
+            Transpose::None,
+            factors,
+            &scalars,
+            &mut subview(b, 0, 0, n, nrhs),
+            scratch,
+        );
+    } else {
+        solve_triangle(
+            qr.submatrix(0..rank, 0..rank),
+            Transpose::None,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            subview(b, 0, 0, rank, nrhs),
+        )?;
+    }
+    for i in 0..n {
+        while swaps[i] != i {
+            let destination = swaps[i];
+            swap_rows(b, i, destination);
+            swaps.swap(i, destination);
+        }
+    }
+    rescale_solution(b, n, coefficient_scale, b_scale);
+    Ok(())
+}

@@ -159,10 +159,10 @@ for cache-pressure runs and Instruments traces.
 
 ## Solve dense systems with LAPACK
 
-The `lapack` module provides in-place real and complex LU and Cholesky,
-plus real QR and rank-revealing least squares. It uses the same checked
-row-major matrix views as the BLAS routines. See the [LAPACK usage,
-coverage, and benchmark guide](LAPACK.md).
+The `lapack` module provides real and complex LU, Cholesky, QR, and
+least squares, along with structured solves and spectral decompositions.
+It uses the same checked row-major matrix views as the BLAS routines.
+See the [LAPACK usage, coverage, and benchmark guide](LAPACK.md).
 
 ## Verify and benchmark
 

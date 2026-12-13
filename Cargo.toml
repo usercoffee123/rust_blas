@@ -76,3 +76,23 @@ harness = false
 [[bench]]
 name = "lapack_qr"
 harness = false
+
+[[bench]]
+name = "lapack_symmetric_eigen"
+harness = false
+
+[[bench]]
+name = "lapack_complex_qr"
+harness = false
+
+[[bench]]
+name = "lapack_svd"
+harness = false
+
+[[bench]]
+name = "lapack_structured"
+harness = false
+
+[[bench]]
+name = "lapack_general_eigen"
+harness = false

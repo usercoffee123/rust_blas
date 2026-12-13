@@ -3,9 +3,24 @@
 //! Factors are stored in place. Indices, including LU pivots, are zero-based.
 
 mod cholesky;
+pub mod complex_qr;
+mod general_eigen;
 mod qr;
+mod structured;
+mod svd;
+mod symmetric_eigen;
 
+pub use general_eigen::{
+    gees, geev, gges, ggev, GeneralEigen, GeneralEigenScalar, GeneralEigenvectors,
+    GeneralizedEigen, GeneralizedSchur, Schur,
+};
 pub use qr::{gels, gelsy, geqp3, geqrf, orgqr, ormqr};
+pub use structured::{
+    gbsv, gbtrf, gbtrs, gecon, gerfs, gtsv, gttrf, gttrs, hesv, hetrf, hetrs, sysv, sytrf, sytrs,
+    ConditionNorm, SymmetricPivot,
+};
+pub use svd::{gelss, gesvd, SvdScalar};
+pub use symmetric_eigen::{heev, syev, Eigenvectors, HermitianEigenScalar};
 
 use std::fmt;
 
@@ -21,17 +36,24 @@ pub trait LapackScalar: MatrixScalar {
     #[doc(hidden)]
     fn pivot_magnitude(self) -> f64;
     #[doc(hidden)]
+    fn euclidean_magnitude(self) -> f64;
+    #[doc(hidden)]
     fn positive_diagonal(self) -> bool;
     #[doc(hidden)]
     fn root_diagonal(self) -> Self;
 }
 
 macro_rules! lapack_scalar {
-    ($ty:ty, $magnitude:expr) => {
+    ($ty:ty, $magnitude:expr, $euclidean:expr) => {
         impl LapackScalar for $ty {
             #[inline]
             fn pivot_magnitude(self) -> f64 {
                 ($magnitude)(self)
+            }
+
+            #[inline]
+            fn euclidean_magnitude(self) -> f64 {
+                ($euclidean)(self)
             }
 
             #[inline]
@@ -48,11 +70,20 @@ macro_rules! lapack_scalar {
     };
 }
 
-lapack_scalar!(f32, |x: f32| f64::from(x.abs()));
-lapack_scalar!(f64, |x: f64| x.abs());
-lapack_scalar!(Complex32, |x: Complex32| f64::from(x.re.abs())
-    + f64::from(x.im.abs()));
-lapack_scalar!(Complex64, |x: Complex64| x.re.abs() + x.im.abs());
+lapack_scalar!(f32, |x: f32| f64::from(x.abs()), |x: f32| f64::from(
+    x.abs()
+));
+lapack_scalar!(f64, |x: f64| x.abs(), |x: f64| x.abs());
+lapack_scalar!(
+    Complex32,
+    |x: Complex32| f64::from(x.re.abs()) + f64::from(x.im.abs()),
+    |x: Complex32| f64::from(x.re).hypot(f64::from(x.im))
+);
+lapack_scalar!(
+    Complex64,
+    |x: Complex64| x.re.abs() + x.im.abs(),
+    |x: Complex64| x.re.hypot(x.im)
+);
 
 /// A real scalar supported by the LAPACK routines.
 pub trait LapackReal: LapackScalar<Real = Self> + PartialOrd + Into<f64> {
@@ -146,6 +177,12 @@ pub enum LapackError {
     WorkspaceAllocation,
     /// The rank tolerance is outside the finite interval [0, 1].
     InvalidRcond,
+    /// An active input element is NaN or infinite.
+    NonFiniteInput,
+    /// An iterative factorization failed to converge.
+    NoConvergence,
+    /// A supplied norm is negative or non-finite.
+    InvalidNorm,
 }
 
 impl fmt::Display for LapackError {
@@ -155,6 +192,9 @@ impl fmt::Display for LapackError {
                 write!(f, "zero least-squares diagonal at index {index}")
             }
             Self::WorkspaceAllocation => f.write_str("unable to allocate LAPACK workspace"),
+            Self::NonFiniteInput => f.write_str("matrix contains a non-finite input"),
+            Self::NoConvergence => f.write_str("LAPACK iteration did not converge"),
+            Self::InvalidNorm => f.write_str("matrix norm must be finite and nonnegative"),
             Self::InvalidRcond => {
                 f.write_str("rank tolerance must be finite and between zero and one")
             }

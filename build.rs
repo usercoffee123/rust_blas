@@ -54,7 +54,6 @@ fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
         vendor.join("INSTALL/dlamch.f"),
         vendor.join("INSTALL/sroundup_lwork.f"),
         vendor.join("INSTALL/droundup_lwork.f"),
-        root.join("tests/support/reference_lapack.f90"),
     ]);
     let src = vendor.join("SRC");
     for precision in ['c', 'z'] {
@@ -109,8 +108,22 @@ fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
     orthogonal_sources
         .extend(["iladlc", "iladlr", "ilaslc", "ilaslr"].map(|name| src.join(format!("{name}.f"))));
     sources.extend(orthogonal_sources);
-    sources.push(root.join("tests/support/reference_qr.f90"));
-    sources.push(root.join("tests/support/reference_rank.f90"));
+    // This closure is kept separately from the build logic so the reference
+    // feature can link the additional drivers without compiling all of LAPACK.
+    let manifest = "tests/support/reference_lapack_sources.txt";
+    println!("cargo:rerun-if-changed={manifest}");
+    for name in include_str!("tests/support/reference_lapack_sources.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+    {
+        let path = vendor.join(name);
+        if !sources.contains(&path) {
+            sources.push(path);
+        }
+    }
+    let adapters = root.join("tests/support");
+    println!("cargo:rerun-if-changed={}", adapters.display());
+    sources.extend(source_files(&adapters, &["f90"]));
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }

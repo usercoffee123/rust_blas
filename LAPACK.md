@@ -1,9 +1,9 @@
 # LAPACK support
 
-The `blas_rust::lapack` module provides dense factorizations and solves
-in place using the existing checked row-major matrix views. LU and
-Cholesky support `f32`, `f64`, `Complex32`, and `Complex64`. QR and
-least squares support the two real precisions.
+The `blas_rust::lapack` module provides factorizations, solves, and
+eigenvalue decompositions using checked row-major matrix views.
+The real precisions are `f32` and `f64`, and their complex counterparts
+are `Complex32` and `Complex64`.
 
 | Routine | Operation |
 | --- | --- |
@@ -19,6 +19,16 @@ least squares support the two real precisions.
 | `gels` | Full-rank least squares or minimum-norm solve for a rectangular system |
 | `geqp3` | Householder QR with column pivoting |
 | `gelsy` | Rank-revealing minimum-norm least squares |
+| `complex_qr::{geqrf, ungqr, unmqr, gels, geqp3, gelsy}` | Complex QR, unitary Q formation and application, and least squares |
+| `syev`, `heev` | Symmetric and Hermitian eigenvalues and optional eigenvectors |
+| `gesvd`, `gelss` | Singular values and optional singular vectors, and SVD-based minimum-norm least squares |
+| `gees`, `geev` | Complex Schur form and general eigenvalues with optional left and right eigenvectors |
+| `gges`, `ggev` | Generalized Schur form and homogeneous eigenvalues of regular pencils |
+| `gttrf`, `gttrs`, `gtsv` | Tridiagonal LU and solves |
+| `gbtrf`, `gbtrs`, `gbsv` | General banded LU and solves using expanded band storage |
+| `sytrf`, `sytrs`, `sysv` | Symmetric indefinite factorization and solves |
+| `hetrf`, `hetrs`, `hesv` | Hermitian indefinite factorization and solves |
+| `gecon`, `gerfs` | Reciprocal condition estimation and iterative refinement with dense LU |
 
 Use `getrf` or `potrf` once when solving repeatedly with the same
 coefficient matrix. Each right-hand side is a column of B, even though
@@ -82,6 +92,57 @@ larger QR factorizations combine a panel of reflectors and update the
 trailing matrix through `GemmWorkspace`, which can use SME when enabled
 and the operands qualify. The crossover keeps the rank-one path for
 tall FP32 shapes, where it measured faster on the Apple M4.
+
+### Complex QR
+
+The `complex_qr` module provides the same compact QR storage for complex
+inputs, with complex reflector coefficients. `ungqr` forms columns of the
+unitary Q, and `unmqr` applies Q, Qᵀ, or Qᴴ from either side. `gels` and
+`gelsy` cover full-rank and rank-revealing solves, respectively. The
+complex implementation uses Rust GEMV, GERC, GEMM, and triangular solves.
+
+## Symmetric, Hermitian, and singular-value decompositions
+
+`syev` and `heev` use scaled cyclic Jacobi sweeps on the selected
+triangle. Eigenvalues are returned in ascending order. With
+`Eigenvectors::Compute`, A is overwritten by the eigenvectors as columns.
+The Hermitian path uses only the real part of each diagonal entry.
+
+`gesvd` borrows A read-only and computes singular values in descending
+order with one-sided Jacobi sweeps. Optional U and Vᴴ views can request
+thin or full singular vectors independently. `gelss` uses the singular
+values and the supplied cutoff to determine rank and find a minimum-norm
+least-squares solution. The driver accepts a negative cutoff to select
+machine epsilon. [Netlib LAPACK SVD routines](https://netlib.org/lapack/explore-html/d1/d7f/group__gesvd.html)
+
+## General and generalized eigenproblems
+
+`gees` returns a triangular Schur form and a unitary basis. `geev`
+returns eigenvalues and can compute left eigenvectors, right
+eigenvectors, or both. Real operands also produce complex eigenvalues
+and vectors. Both routines use a Hessenberg reduction and shifted QR.
+
+`gges` returns a generalized Schur form of a regular pencil `A − λB`.
+`ggev` returns homogeneous eigenvalue pairs `(alpha, beta)` and optional
+left and right eigenvectors. A zero `beta` represents an infinite
+eigenvalue. The reduction solves with a sufficiently well-conditioned
+member of the pencil, so it can handle a singular B when the pencil is
+regular. Singular pencils and failed reductions return an error.
+
+## Structured and expert solves
+
+Tridiagonal LU accepts the two off-diagonals and the diagonal as separate
+slices. Reusable factors include a second superdiagonal and zero-based
+row pivots. Expanded band storage uses one Rust row per original matrix
+column, with `2 * lower + upper + 1` slots and the diagonal in slot
+`lower + upper`. The extra slots store fill from pivoting.
+
+Symmetric and Hermitian indefinite solves use Bunch–Kaufman pivots with
+one- and two-row blocks. The chosen triangle stores the factors.
+`gecon` estimates a reciprocal condition number from dense LU factors
+and the original matrix norm. `gerfs` uses the original matrix and
+those factors to refine a solution and estimate forward and backward
+error.
 
 ## Tests and benchmarks
 
@@ -176,14 +237,59 @@ microseconds per call:
 The comparison uses the reference BLAS kernels shipped with Reference
 LAPACK. Results for a vendor LAPACK with tuned BLAS kernels can differ.
 
-## Development order
+## Extended benchmark targets
 
-1. Extend Householder QR and least squares to complex inputs.
-2. Add symmetric eigenvalue and singular-value decompositions. Check
-   residuals and invariant subspaces, including repeated eigenvalues
-   and clustered or tiny singular values. Add an SVD-based least-squares
-   driver once SVD is available.
-3. Add structured storage and expert drivers based on workload demand,
-   including banded systems, condition estimates, and iterative
-   refinement. Extend each precision and storage layout through the
-   same reference checks and benchmarks.
+```sh
+cargo bench --features reference-lapack --bench lapack_complex_qr
+cargo bench --features reference-lapack --bench lapack_symmetric_eigen
+cargo bench --features reference-lapack --bench lapack_svd
+cargo bench --features reference-lapack --bench lapack_general_eigen
+cargo bench --features reference-lapack --bench lapack_structured
+```
+
+The decomposition benchmarks cover real or complex precisions as
+applicable and measure vector-producing routines separately from
+values-only routines. The general-eigen benchmark covers all four
+precisions and compares the Complex64 cases with Reference LAPACK.
+The structured benchmark covers tridiagonal, banded, indefinite, and
+expert solves. It also measures factorization and reuse of factors
+individually with Rust. Each command writes CSV and accepts `-- --quick`.
+Inputs and layout conversion are prepared before timing. Rust driver
+timings include their internal working allocations. Reference
+LAPACK receives caller-allocated work buffers.
+
+Selected Apple M4 release medians using the portable Rust build and
+Reference LAPACK with its reference BLAS are shown below. The full run
+completed 267 cases, including 177 paired timings.
+
+| Workload | Rust | Reference LAPACK |
+| --- | ---: | ---: |
+| Complex64 GEQRF, order 256 | 4.71 ms | 5.20 ms |
+| FP64 SYEV with vectors, order 128 | 6.77 ms | 2.16 ms |
+| Complex64 HEEV with vectors, order 128 | 29.29 ms | 4.28 ms |
+| Complex64 GESVD with thin vectors, order 96 | 21.57 ms | 2.10 ms |
+| FP64 GBSV, order 512, 1 RHS | 22.28 µs | 15.59 µs |
+| FP64 GERFS, order 512, 1 RHS | 704.31 µs | 1,576.55 µs |
+| Complex64 GEEV with both vector sets, order 96 | 4.99 ms | 4.21 ms |
+| Complex64 GGEV with both vector sets, order 96 | 5.91 ms | 10.37 ms |
+
+The opt-in suite checks the extended drivers against the vendored
+Reference LAPACK. Native tests also check reconstruction, orthogonality,
+eigenpair and solve residuals, and selected rank-deficient, singular,
+and extreme-scale inputs.
+
+```sh
+cargo test --release --features reference-lapack \
+  --test lapack_complex_qr --test lapack_symmetric_eigen --test lapack_svd \
+  --test lapack_general_eigen --test reference_general_eigen \
+  --test lapack_structured --test reference_structured
+```
+
+## Remaining coverage
+
+The generalized drivers currently cover regular pencils through a
+shifted linear solve. A native QZ reduction, Schur reordering and
+condition estimates, divide-and-conquer drivers such as `gesdd` and
+`gelsd`, and additional storage-specific expert drivers remain outside
+the current API. The benchmark suite measures the performance of the
+current Jacobi-based spectral algorithms.
