@@ -5,18 +5,57 @@
 mod cholesky;
 mod qr;
 
-pub use qr::{gels, geqrf, orgqr, ormqr};
+pub use qr::{gels, gelsy, geqp3, geqrf, orgqr, ormqr};
 
 use std::fmt;
 
 use crate::{
     level3::{gemm, trsm},
-    matrix::matrix_dot,
-    Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle,
+    matrix::matrix_dot_adjoint,
+    Complex32, Complex64, Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side,
+    Transpose, Triangle,
 };
 
+/// A real or complex scalar supported by LU and Cholesky.
+pub trait LapackScalar: MatrixScalar {
+    #[doc(hidden)]
+    fn pivot_magnitude(self) -> f64;
+    #[doc(hidden)]
+    fn positive_diagonal(self) -> bool;
+    #[doc(hidden)]
+    fn root_diagonal(self) -> Self;
+}
+
+macro_rules! lapack_scalar {
+    ($ty:ty, $magnitude:expr) => {
+        impl LapackScalar for $ty {
+            #[inline]
+            fn pivot_magnitude(self) -> f64 {
+                ($magnitude)(self)
+            }
+
+            #[inline]
+            fn positive_diagonal(self) -> bool {
+                let value = self.real();
+                value.is_finite() && value > 0.
+            }
+
+            #[inline]
+            fn root_diagonal(self) -> Self {
+                Self::from_real(self.real().sqrt())
+            }
+        }
+    };
+}
+
+lapack_scalar!(f32, |x: f32| f64::from(x.abs()));
+lapack_scalar!(f64, |x: f64| x.abs());
+lapack_scalar!(Complex32, |x: Complex32| f64::from(x.re.abs())
+    + f64::from(x.im.abs()));
+lapack_scalar!(Complex64, |x: Complex64| x.re.abs() + x.im.abs());
+
 /// A real scalar supported by the LAPACK routines.
-pub trait LapackReal: MatrixScalar<Real = Self> + PartialOrd {
+pub trait LapackReal: LapackScalar<Real = Self> + PartialOrd + Into<f64> {
     #[doc(hidden)]
     fn abs(self) -> Self;
     #[doc(hidden)]
@@ -29,6 +68,10 @@ pub trait LapackReal: MatrixScalar<Real = Self> + PartialOrd {
     fn scale_vector(values: &mut [Self], alpha: Self);
     #[doc(hidden)]
     fn minimum_normal() -> Self;
+    #[doc(hidden)]
+    fn epsilon() -> Self;
+    #[doc(hidden)]
+    fn from_f64(value: f64) -> Self;
 }
 
 macro_rules! lapack_real {
@@ -51,6 +94,12 @@ macro_rules! lapack_real {
             }
             fn minimum_normal() -> Self {
                 Self::MIN_POSITIVE
+            }
+            fn epsilon() -> Self {
+                Self::EPSILON
+            }
+            fn from_f64(value: f64) -> Self {
+                value as Self
             }
         }
     };
@@ -95,6 +144,8 @@ pub enum LapackError {
     },
     /// The requested temporary storage could not be allocated.
     WorkspaceAllocation,
+    /// The rank tolerance is outside the finite interval [0, 1].
+    InvalidRcond,
 }
 
 impl fmt::Display for LapackError {
@@ -104,6 +155,9 @@ impl fmt::Display for LapackError {
                 write!(f, "zero least-squares diagonal at index {index}")
             }
             Self::WorkspaceAllocation => f.write_str("unable to allocate LAPACK workspace"),
+            Self::InvalidRcond => {
+                f.write_str("rank tolerance must be finite and between zero and one")
+            }
             Self::ShapeMismatch => f.write_str("matrix shapes are incompatible"),
             Self::PivotLengthMismatch { expected, actual } => {
                 write!(f, "expected {expected} pivots, got {actual}")
@@ -130,7 +184,7 @@ impl std::error::Error for LapackError {}
 /// upper part stores U. Apply the `min(m, n)` row swaps in order to the
 /// original matrix to obtain L × U. The first zero pivot is reported after
 /// completing the factorization. Invalid pivot storage leaves A unchanged.
-pub fn getrf<T: LapackReal>(
+pub fn getrf<T: LapackScalar>(
     mut a: MatrixMut<'_, T>,
     pivots: &mut [usize],
 ) -> Result<(), LapackError> {
@@ -164,7 +218,7 @@ pub fn getrf<T: LapackReal>(
     first_zero.map_or(Ok(()), Err)
 }
 
-fn factor_lu_panel<T: LapackReal>(
+fn factor_lu_panel<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     pivots: &mut [usize],
     start: usize,
@@ -174,9 +228,9 @@ fn factor_lu_panel<T: LapackReal>(
     for (offset, pivot) in pivots.iter_mut().enumerate() {
         let k = start + offset;
         let mut row = k;
-        let mut largest = a[(k, k)].abs();
+        let mut largest = a[(k, k)].pivot_magnitude();
         for candidate in k + 1..a.rows() {
-            let value = a[(candidate, k)].abs();
+            let value = a[(candidate, k)].pivot_magnitude();
             if value > largest {
                 row = candidate;
                 largest = value;
@@ -209,7 +263,7 @@ fn factor_lu_panel<T: LapackReal>(
     }
 }
 
-fn update_lu_trailing<T: LapackReal>(
+fn update_lu_trailing<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
     start: usize,
@@ -267,7 +321,7 @@ fn update_lu_trailing<T: LapackReal>(
 ///
 /// B is overwritten with X. For real scalars, conjugate transpose is the
 /// same as transpose. Invalid inputs leave B unchanged.
-pub fn getrs<T: LapackReal>(
+pub fn getrs<T: LapackScalar>(
     op: Transpose,
     lu: MatrixRef<'_, T>,
     pivots: &[usize],
@@ -309,7 +363,7 @@ pub fn getrs<T: LapackReal>(
 ///
 /// A and the pivot buffer retain the factorization. B is overwritten with X
 /// only if factorization succeeds.
-pub fn gesv<T: LapackReal>(
+pub fn gesv<T: LapackScalar>(
     mut a: MatrixMut<'_, T>,
     pivots: &mut [usize],
     b: MatrixMut<'_, T>,
@@ -319,13 +373,14 @@ pub fn gesv<T: LapackReal>(
     getrs(Transpose::None, a.as_ref(), pivots, b)
 }
 
-/// Computes an in-place Cholesky factorization of a real symmetric
+/// Computes an in-place Cholesky factorization of a symmetric or Hermitian
 /// positive-definite matrix.
 ///
 /// Only the selected triangle is accessed. It is overwritten with L
-/// for `A = L × Lᵀ` or U for `A = Uᵀ × U`. On failure the leading part
-/// may already contain factors.
-pub fn potrf<T: LapackReal>(
+/// for `A = L × Lᴴ` or U for `A = Uᴴ × U`. Only the real part of each
+/// input diagonal entry is read. On failure the leading part may already
+/// contain factors.
+pub fn potrf<T: LapackScalar>(
     triangle: Triangle,
     mut a: MatrixMut<'_, T>,
 ) -> Result<(), LapackError> {
@@ -336,7 +391,7 @@ pub fn potrf<T: LapackReal>(
     potrf_unblocked(triangle, a)
 }
 
-fn potrf_unblocked<T: LapackReal>(
+fn potrf_unblocked<T: LapackScalar>(
     triangle: Triangle,
     mut a: MatrixMut<'_, T>,
 ) -> Result<(), LapackError> {
@@ -345,19 +400,19 @@ fn potrf_unblocked<T: LapackReal>(
             for i in 0..a.rows() {
                 for j in 0..i {
                     let (row, previous) = a.row_update(i, j);
-                    row[j] = (row[j] - matrix_dot(&row[..j], &previous[..j])) / previous[j];
+                    row[j] = (row[j] - matrix_dot_adjoint(&row[..j], &previous[..j])) / previous[j];
                 }
                 let row = a.row_mut(i);
-                row[i] = row[i] - matrix_dot(&row[..i], &row[..i]);
+                row[i] = T::from_real((row[i] - matrix_dot_adjoint(&row[..i], &row[..i])).real());
                 check_positive_pivot(i, row[i])?;
-                row[i] = row[i].sqrt();
+                row[i] = row[i].root_diagonal();
             }
         }
         Triangle::Upper => {
             for k in 0..a.rows() {
                 let diagonal = a[(k, k)];
                 check_positive_pivot(k, diagonal)?;
-                let root = diagonal.sqrt();
+                let root = diagonal.root_diagonal();
                 let row = a.row_mut(k);
                 row[k] = root;
                 for entry in &mut row[k + 1..] {
@@ -365,7 +420,7 @@ fn potrf_unblocked<T: LapackReal>(
                 }
                 for i in k + 1..a.rows() {
                     let (row, upper) = a.row_update(i, k);
-                    let scalar = upper[i];
+                    let scalar = upper[i].conj();
                     for (entry, &u) in row[i..].iter_mut().zip(&upper[i..]) {
                         *entry = *entry - scalar * u;
                     }
@@ -378,7 +433,7 @@ fn potrf_unblocked<T: LapackReal>(
 
 /// Solves `A × X = B` using the selected triangle of a Cholesky factor
 /// from [`potrf`]. B is overwritten with X.
-pub fn potrs<T: LapackReal>(
+pub fn potrs<T: LapackScalar>(
     triangle: Triangle,
     factor: MatrixRef<'_, T>,
     mut b: MatrixMut<'_, T>,
@@ -391,8 +446,8 @@ pub fn potrs<T: LapackReal>(
         check_positive_pivot(index, factor[(index, index)])?;
     }
     let (first, second) = match triangle {
-        Triangle::Lower => (Transpose::None, Transpose::Transpose),
-        Triangle::Upper => (Transpose::Transpose, Transpose::None),
+        Triangle::Lower => (Transpose::None, Transpose::ConjugateTranspose),
+        Triangle::Upper => (Transpose::ConjugateTranspose, Transpose::None),
     };
     solve_triangle(factor, first, triangle, Diagonal::NonUnit, b.reborrow())?;
     solve_triangle(factor, second, triangle, Diagonal::NonUnit, b)
@@ -400,7 +455,7 @@ pub fn potrs<T: LapackReal>(
 
 /// Factors the selected triangle of A with [`potrf`] and solves
 /// `A × X = B`. B is overwritten with X only if factorization succeeds.
-pub fn posv<T: LapackReal>(
+pub fn posv<T: LapackScalar>(
     triangle: Triangle,
     mut a: MatrixMut<'_, T>,
     b: MatrixMut<'_, T>,
@@ -424,8 +479,8 @@ fn check_solve_shapes((rows, cols): (usize, usize), rhs_rows: usize) -> Result<(
     Ok(())
 }
 
-fn check_positive_pivot<T: LapackReal>(index: usize, pivot: T) -> Result<(), LapackError> {
-    if !pivot.is_finite() || pivot <= T::zero() {
+fn check_positive_pivot<T: LapackScalar>(index: usize, pivot: T) -> Result<(), LapackError> {
+    if !pivot.positive_diagonal() {
         return Err(LapackError::NotPositiveDefinite { index });
     }
     Ok(())
@@ -439,7 +494,7 @@ fn swap_rows<T>(a: &mut MatrixMut<'_, T>, i: usize, j: usize) {
     }
 }
 
-fn solve_triangle<T: LapackReal>(
+fn solve_triangle<T: LapackScalar>(
     a: MatrixRef<'_, T>,
     op: Transpose,
     triangle: Triangle,

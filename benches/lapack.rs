@@ -2,7 +2,7 @@
 //! happen outside the timed batches. The optional reference arm uses packed
 //! column-major inputs, including any conversion outside the measured interval.
 
-use blas_rust::{lapack, MatrixMut, MatrixRef, Transpose, Triangle};
+use blas_rust::{lapack, Complex32, Complex64, MatrixMut, MatrixRef, Transpose, Triangle};
 use std::hint::black_box;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
@@ -87,25 +87,25 @@ trait BenchScalar: Copy {
     const LABEL: &'static str;
     const TOLERANCE: f64;
 
-    fn from_f64(x: f64) -> Self;
-    fn to_f64(x: Self) -> f64;
+    fn from_parts(re: f64, im: f64) -> Self;
+    fn parts(x: Self) -> (f64, f64);
     fn rust(routine: Routine, input: &mut Inputs<Self>);
     #[cfg(feature = "reference-lapack")]
     fn reference(routine: Routine, input: &mut Inputs<Self>);
 }
 
 macro_rules! bench_scalar {
-    ($scalar:ty, $tolerance:expr) => {
+    ($scalar:ident, $tolerance:expr, $from:expr, $parts:expr) => {
         impl BenchScalar for $scalar {
             const LABEL: &'static str = stringify!($scalar);
             const TOLERANCE: f64 = $tolerance;
 
-            fn from_f64(x: f64) -> Self {
-                x as Self
+            fn from_parts(re: f64, im: f64) -> Self {
+                ($from)(re, im)
             }
 
-            fn to_f64(x: Self) -> f64 {
-                f64::from(x)
+            fn parts(x: Self) -> (f64, f64) {
+                ($parts)(x)
             }
 
             fn rust(routine: Routine, input: &mut Inputs<Self>) {
@@ -173,8 +173,17 @@ macro_rules! bench_scalar {
     };
 }
 
-bench_scalar!(f32, 3e-5);
-bench_scalar!(f64, 2e-12);
+bench_scalar!(f32, 3e-5, |re, _| re as f32, |x| (f64::from(x), 0.));
+bench_scalar!(f64, 2e-12, |re, _| re, |x| (x, 0.));
+bench_scalar!(
+    Complex32,
+    3e-5,
+    |re, im| Complex32::new(re as f32, im as f32),
+    |x: Complex32| (f64::from(x.re), f64::from(x.im))
+);
+bench_scalar!(Complex64, 2e-12, Complex64::new, |x: Complex64| (
+    x.re, x.im
+));
 
 fn matrix_ref<T>(data: &[T], rows: usize, cols: usize) -> MatrixRef<'_, T> {
     MatrixRef::new(data, rows, cols).unwrap()
@@ -189,23 +198,28 @@ fn input<T: BenchScalar>(
     n: usize,
     nrhs: usize,
     triangle: Triangle,
-) -> (Inputs<T>, Vec<f64>) {
+) -> (Inputs<T>, Vec<T>) {
     let mut a = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
-            let value = if i == j {
-                4.
+            let (re, im) = if i == j {
+                (4., 0.)
             } else {
-                // Strict diagonal dominance makes this symmetric case SPD.
+                // Strict diagonal dominance makes the Hermitian case positive definite.
                 let (r, c) = if routine.is_lu() {
                     (i, j)
                 } else {
                     (i.min(j), i.max(j))
                 };
+                let sign = if !routine.is_lu() && i > j { -1. } else { 1. };
                 let pattern = (r * 101 + c * 53 + (r * c) % 997) % 41;
-                (pattern as f64 - 20.) / (80. * n as f64)
+                let imag_pattern = (r * 17 + c * 13) % 31;
+                (
+                    (pattern as f64 - 20.) / (80. * n as f64),
+                    sign * (imag_pattern as f64 - 15.) / (80. * n as f64),
+                )
             };
-            a.push(T::from_f64(value));
+            a.push(T::from_parts(re, im));
         }
     }
     if routine.is_lu() {
@@ -216,17 +230,25 @@ fn input<T: BenchScalar>(
     }
 
     let expected: Vec<_> = (0..n * nrhs)
-        .map(|i| ((i * 13 % 41) as f64 - 20.) / 19.)
+        .map(|i| {
+            T::from_parts(
+                ((i * 13 % 41) as f64 - 20.) / 19.,
+                ((i * 17 % 31) as f64 - 15.) / 19.,
+            )
+        })
         .collect();
-    let mut b = vec![T::from_f64(0.); n * nrhs];
+    let mut b = vec![T::from_parts(0., 0.); n * nrhs];
     for (row, values) in a.chunks_exact(n).enumerate() {
         for col in 0..nrhs {
-            let sum = values
+            let (re, im) = values
                 .iter()
                 .enumerate()
-                .map(|(p, &aip)| T::to_f64(aip) * expected[p * nrhs + col])
-                .sum();
-            b[row * nrhs + col] = T::from_f64(sum);
+                .fold((0., 0.), |(sr, si), (p, &aip)| {
+                    let (ar, ai) = T::parts(aip);
+                    let (xr, xi) = T::parts(expected[p * nrhs + col]);
+                    (sr + ar * xr - ai * xi, si + ar * xi + ai * xr)
+                });
+            b[row * nrhs + col] = T::from_parts(re, im);
         }
     }
     (
@@ -258,7 +280,7 @@ fn reorder<T: Copy>(input: &[T], rows: usize, cols: usize) -> Vec<T> {
 fn prepare_and_check<T: BenchScalar>(
     mut input: Inputs<T>,
     routine: Routine,
-    expected: &[f64],
+    expected: &[T],
     run: fn(Routine, &mut Inputs<T>),
     column_major: bool,
 ) -> Inputs<T> {
@@ -276,10 +298,12 @@ fn prepare_and_check<T: BenchScalar>(
         } else {
             i
         };
-        let actual = T::to_f64(check.b[index]);
+        let (got_re, got_im) = T::parts(check.b[index]);
+        let (want_re, want_im) = T::parts(value);
         assert!(
-            (actual - value).abs() <= T::TOLERANCE * (1. + value.abs()),
-            "{} {} n={} nrhs={} index={i}: {actual} vs {value}",
+            (got_re - want_re).hypot(got_im - want_im)
+                <= T::TOLERANCE * (1. + want_re.hypot(want_im)),
+            "{} {} n={} nrhs={} index={i}: ({got_re}, {got_im}) vs ({want_re}, {want_im})",
             T::LABEL,
             routine.label(),
             input.n,
@@ -389,6 +413,7 @@ fn main() {
     let mut sizes: &[usize] = &[32, 128, 512];
     let mut rhs_counts: &[usize] = &[1, 8];
     let mut triangle = Triangle::Lower;
+    let mut complex = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--bench" => {}
@@ -401,8 +426,9 @@ fn main() {
                 rhs_counts = &[1, 8];
             }
             "--upper" => triangle = Triangle::Upper,
+            "--complex" => complex = true,
             "--help" | "-h" => {
-                println!("lapack [--quick | --large] [--upper]");
+                println!("lapack [--quick | --large] [--upper] [--complex]");
                 return;
             }
             _ => panic!("unrecognized argument {arg}"),
@@ -412,6 +438,11 @@ fn main() {
     #[cfg(feature = "reference-lapack")]
     print!(",reference_us,reference_over_rust");
     println!(",triangle");
-    run::<f32>(sizes, rhs_counts, triangle);
-    run::<f64>(sizes, rhs_counts, triangle);
+    if complex {
+        run::<Complex32>(sizes, rhs_counts, triangle);
+        run::<Complex64>(sizes, rhs_counts, triangle);
+    } else {
+        run::<f32>(sizes, rhs_counts, triangle);
+        run::<f64>(sizes, rhs_counts, triangle);
+    }
 }

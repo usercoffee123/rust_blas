@@ -159,11 +159,10 @@ for cache-pressure runs and Instruments traces.
 
 ## Solve dense systems with LAPACK
 
-The `lapack` module provides in-place LU, Cholesky, and QR factorization,
-orthogonal transformations, and linear and least-squares solves for
-`f32` and `f64`. It uses the same checked row-major matrix
-views as the BLAS routines. See the [LAPACK usage, coverage, and benchmark
-guide](LAPACK.md).
+The `lapack` module provides in-place real and complex LU and Cholesky,
+plus real QR and rank-revealing least squares. It uses the same checked
+row-major matrix views as the BLAS routines. See the [LAPACK usage,
+coverage, and benchmark guide](LAPACK.md).
 
 ## Verify and benchmark
 

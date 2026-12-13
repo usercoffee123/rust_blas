@@ -2,13 +2,16 @@
 
 use std::mem::size_of;
 
-use crate::{level3::syrk, matrix::matrix_dot, MatrixMut, MatrixRef, Transpose, Triangle};
+use crate::{
+    level3::herk, matrix::matrix_dot_adjoint, MatrixMut, MatrixRef, MatrixScalar, Transpose,
+    Triangle,
+};
 
-use super::{potrf_unblocked, LapackError, LapackReal};
+use super::{potrf_unblocked, LapackError, LapackScalar};
 
 const BLOCK: usize = 64;
 
-pub(super) fn try_potrf<T: LapackReal>(
+pub(super) fn try_potrf<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
 ) -> Option<Result<(), LapackError>> {
@@ -28,7 +31,7 @@ pub(super) fn try_potrf<T: LapackReal>(
     Some(factor(triangle, a, &mut panel))
 }
 
-fn factor<T: LapackReal>(
+fn factor<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
@@ -62,7 +65,7 @@ fn factor<T: LapackReal>(
                     row.copy_from_slice(&a.row(end + i)[first..end]);
                     for j in 0..width {
                         let diag = &a.row(first + j)[first..end];
-                        row[j] = (row[j] - matrix_dot(&row[..j], &diag[..j])) / diag[j];
+                        row[j] = (row[j] - matrix_dot_adjoint(&row[..j], &diag[..j])) / diag[j];
                     }
                     a.row_mut(end + i)[first..end].copy_from_slice(row);
                 }
@@ -71,15 +74,16 @@ fn factor<T: LapackReal>(
                 let mut transposed = [[T::zero(); BLOCK]; BLOCK];
                 for j in 0..width {
                     for (k, row) in transposed[j..width].iter_mut().enumerate() {
-                        row[j] = a[(first + j, first + j + k)];
+                        row[j] = a[(first + j, first + j + k)].conj();
                     }
                 }
                 for (i, row) in panel.chunks_exact_mut(width).enumerate() {
                     for j in 0..width {
                         let diag = &transposed[j];
-                        row[j] =
-                            (a[(first + j, end + i)] - matrix_dot(&row[..j], &diag[..j])) / diag[j];
-                        a[(first + j, end + i)] = row[j];
+                        row[j] = (a[(first + j, end + i)].conj()
+                            - matrix_dot_adjoint(&row[..j], &diag[..j]))
+                            / diag[j];
+                        a[(first + j, end + i)] = row[j].conj();
                     }
                 }
             }
@@ -93,12 +97,12 @@ fn factor<T: LapackReal>(
             stride,
         )
         .expect("trailing matrix is in bounds");
-        syrk(
-            -T::one(),
+        herk(
+            -T::Real::one(),
             panel,
             Transpose::None,
             triangle,
-            T::one(),
+            T::Real::one(),
             output,
         )
         .expect("factor panel and trailing matrix have matching row counts");

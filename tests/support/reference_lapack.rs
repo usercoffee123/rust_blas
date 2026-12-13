@@ -139,3 +139,23 @@ bind_reference_lapack!(
     rust_ref_dpotrs,
     rust_ref_dposv
 );
+
+bind_reference_lapack!(
+    blas_rust::Complex32,
+    rust_ref_cgetrf,
+    rust_ref_cgetrs,
+    rust_ref_cgesv,
+    rust_ref_cpotrf,
+    rust_ref_cpotrs,
+    rust_ref_cposv
+);
+
+bind_reference_lapack!(
+    blas_rust::Complex64,
+    rust_ref_zgetrf,
+    rust_ref_zgetrs,
+    rust_ref_zgesv,
+    rust_ref_zpotrf,
+    rust_ref_zpotrs,
+    rust_ref_zposv
+);

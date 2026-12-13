@@ -40,7 +40,7 @@ fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
     let object_dir = out.join("lapack");
     fs::create_dir_all(&object_dir).expect("create Reference-LAPACK object directory");
 
-    // The real LU, Cholesky, QR and least-squares routines and their dependencies.
+    // The LU, Cholesky, QR and least-squares routines and their dependencies.
     let mut sources: Vec<_> = [
         "sgetrf", "dgetrf", "sgetrf2", "dgetrf2", "sgetrs", "dgetrs", "sgesv", "dgesv", "spotrf",
         "dpotrf", "spotrf2", "dpotrf2", "spotrs", "dpotrs", "sposv", "dposv", "slaswp", "dlaswp",
@@ -57,6 +57,15 @@ fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
         root.join("tests/support/reference_lapack.f90"),
     ]);
     let src = vendor.join("SRC");
+    for precision in ['c', 'z'] {
+        sources.extend(
+            [
+                "getrf", "getrf2", "getrs", "gesv", "laswp", "potrf", "potrf2", "potrs", "posv",
+            ]
+            .into_iter()
+            .map(|routine| src.join(format!("{precision}{routine}.f"))),
+        );
+    }
     // These Fortran modules must be compiled before the scaled norms.
     let mut orthogonal_sources: Vec<_> = ["la_constants.f90", "la_xisnan.F90"]
         .into_iter()
@@ -89,12 +98,19 @@ fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
         ] {
             orthogonal_sources.push(src.join(format!("{precision}{routine}.f")));
         }
+        for routine in [
+            "gelsy", "geqp3", "laic1", "laqp2", "laqps", "larz", "larzb", "larzt", "latrz",
+            "ormr3", "ormrz", "tzrzf",
+        ] {
+            orthogonal_sources.push(src.join(format!("{precision}{routine}.f")));
+        }
         orthogonal_sources.push(src.join(format!("{precision}lassq.f90")));
     }
     orthogonal_sources
         .extend(["iladlc", "iladlr", "ilaslc", "ilaslr"].map(|name| src.join(format!("{name}.f"))));
     sources.extend(orthogonal_sources);
     sources.push(root.join("tests/support/reference_qr.f90"));
+    sources.push(root.join("tests/support/reference_rank.f90"));
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }

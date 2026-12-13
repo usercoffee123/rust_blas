@@ -1,5 +1,9 @@
 //! Real Householder QR and least squares.
 
+mod pivoted;
+
+pub use pivoted::{gelsy, geqp3};
+
 use super::{solve_triangle, LapackError, LapackReal};
 use crate::{
     level2::{gemv, ger},
@@ -197,6 +201,16 @@ fn least_squares<T: LapackReal>(
         }
         apply(Side::Left, Transpose::None, qr, tau, &mut b, v, work);
     }
+    rescale_solution(&mut b, result_rows, coefficient_scale, rhs_scale);
+    Ok(())
+}
+
+fn rescale_solution<T: LapackReal>(
+    b: &mut MatrixMut<'_, T>,
+    result_rows: usize,
+    coefficient_scale: T,
+    rhs_scale: T,
+) {
     for i in 0..b.rows() {
         let row = b.row_mut(i);
         if i < result_rows {
@@ -212,7 +226,6 @@ fn least_squares<T: LapackReal>(
             T::scale_vector(row, T::one() / rhs_scale);
         }
     }
-    Ok(())
 }
 
 fn scale_for_solve<T: LapackReal>(mut a: MatrixMut<'_, T>) -> T {
@@ -450,27 +463,36 @@ fn factor_panel<T: LapackReal>(
     v: &mut [T],
     work: &mut [T],
 ) {
-    let m = a.rows();
     for (offset, t) in tau.iter_mut().enumerate() {
-        let k = start + offset;
-        let active = &mut v[..m - k];
-        for (i, entry) in active.iter_mut().enumerate() {
-            *entry = a[(k + i, k)];
-        }
-        let (beta, scalar) = make_reflector(active);
-        *t = scalar;
-        a[(k, k)] = beta;
-        for (i, &entry) in active.iter().enumerate().skip(1) {
-            a[(k + i, k)] = entry;
-        }
-        apply_one(
-            Side::Left,
-            active,
-            scalar,
-            subview(a, k, k + 1, m - k, end - k - 1),
-            work,
-        );
+        *t = factor_step(a, start + offset, end, v, work);
     }
+}
+
+fn factor_step<T: LapackReal>(
+    a: &mut MatrixMut<'_, T>,
+    k: usize,
+    end: usize,
+    v: &mut [T],
+    work: &mut [T],
+) -> T {
+    let rows = a.rows() - k;
+    let active = &mut v[..rows];
+    for (i, entry) in active.iter_mut().enumerate() {
+        *entry = a[(k + i, k)];
+    }
+    let (beta, scalar) = make_reflector(active);
+    a[(k, k)] = beta;
+    for (i, &entry) in active.iter().enumerate().skip(1) {
+        a[(k + i, k)] = entry;
+    }
+    apply_one(
+        Side::Left,
+        active,
+        scalar,
+        subview(a, k, k + 1, rows, end - k - 1),
+        work,
+    );
+    scalar
 }
 
 fn apply<T: LapackReal>(

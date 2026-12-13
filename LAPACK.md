@@ -1,26 +1,31 @@
 # LAPACK support
 
-The `blas_rust::lapack` module provides real FP32 and FP64 dense
-factorizations and linear solves in place using the existing checked
-row-major matrix views.
+The `blas_rust::lapack` module provides dense factorizations and solves
+in place using the existing checked row-major matrix views. LU and
+Cholesky support `f32`, `f64`, `Complex32`, and `Complex64`. QR and
+least squares support the two real precisions.
 
 | Routine | Operation |
 | --- | --- |
 | `getrf` | Rectangular LU factorization with partial row pivoting |
-| `getrs` | Solve from square LU factors with normal or transposed A |
+| `getrs` | Solve from square LU factors with normal, transposed, or conjugate-transposed A |
 | `gesv` | Factor and solve a general square system |
-| `potrf` | Cholesky factorization using the selected triangle of an SPD matrix |
+| `potrf` | Cholesky factorization using the selected triangle of a symmetric or Hermitian positive-definite matrix |
 | `potrs` | Solve using a Cholesky factor |
 | `posv` | Factor and solve an SPD system |
 | `geqrf` | Rectangular Householder QR factorization |
 | `orgqr` | Form selected leading columns of Q from Householder factors |
 | `ormqr` | Apply Q or Qᵀ to another matrix from either side |
 | `gels` | Full-rank least squares or minimum-norm solve for a rectangular system |
+| `geqp3` | Householder QR with column pivoting |
+| `gelsy` | Rank-revealing minimum-norm least squares |
 
 Use `getrf` or `potrf` once when solving repeatedly with the same
 coefficient matrix. Each right-hand side is a column of B, even though
 the storage is row-major. LU pivots record zero-based row swaps. Cholesky
 reads and writes only the selected triangle.
+Complex Cholesky reads only the real part of the input diagonal. It
+uses conjugate-transpose solves and Hermitian rank-k updates.
 
 ```rust
 use blas_rust::{lapack, MatrixMut, MatrixRef, Transpose};
@@ -57,8 +62,18 @@ Use a B view with `max(m, n)` rows and put the inputs in its leading
 rows. The solution overwrites the leading rows of B. In an
 overdetermined problem, the remaining rows contain orthogonally
 transformed residuals. An exactly zero diagonal of the triangular
-factor is reported as `RankDeficient`. Rank-revealing least squares
-requires a pivoted or SVD-based driver. [Reference LAPACK GELS](https://www.netlib.org/lapack/lapack_routine/dgels.f)
+factor is reported as `RankDeficient`. [Reference LAPACK GELS](https://www.netlib.org/lapack/lapack_routine/dgels.f)
+
+`geqp3` adds column pivoting and writes the permutation into an output
+slice of length n. The permutation gives the original zero-based column
+index at each pivoted position. Its reflectors work with `orgqr` and
+`ormqr`. Every column is eligible for pivoting.
+
+`gelsy` uses pivoted QR and an incremental condition estimate to select
+the effective rank. Supply an `rcond` cutoff in `[0, 1]`. The solver
+returns the rank and writes the minimum-norm solution to the first n
+rows of B. It accepts rectangular and rank-deficient matrices and
+multiple right-hand sides. [Reference LAPACK GELSY](https://www.netlib.org/lapack/explore-html/dc/d8b/group__gelsy_ga6d1d46ead18df76e993cd4eda6dc1bbb.html)
 
 The implementations reuse the Rust BLAS vector norm and scaling
 kernels, GEMV and GER for individual Householder transformations,
@@ -102,6 +117,28 @@ square operands. Inputs and layout conversion are outside the timed
 interval. It includes one and eight right-hand sides and accepts
 `-- --quick` for a shorter run.
 
+The extended tests compare complex direct solves, pivoted QR, and
+rank-revealing solutions with Reference LAPACK in both precisions.
+
+```sh
+cargo test --release --features reference-lapack --test reference_complex --test reference_rank
+cargo bench --features reference-lapack --bench lapack -- --complex
+cargo bench --features reference-lapack --bench lapack_qr -- --pivoted
+```
+
+Use `-- --complex --upper` for upper Hermitian storage. The pivoted
+benchmark includes rank-deficient tall and wide fixtures.
+
+Selected Apple M4 medians for the extended routines:
+
+| Fixture | Rust | Reference LAPACK |
+| --- | ---: | ---: |
+| Complex64 GETRF, order 512 | 11.77 ms | 13.59 ms |
+| Complex64 lower POTRF, order 512 | 7.12 ms | 7.21 ms |
+| Complex64 upper POTRF, order 512 | 6.83 ms | 12.66 ms |
+| FP64 GEQP3, `512 × 256` | 4.72 ms | 15.15 ms |
+| FP64 GELSY, `512 × 256`, 8 RHS | 5.94 ms | 16.00 ms |
+
 On the Apple M4, FP64 QR at order 512 took **8.90 ms** with portable
 blocked updates, down from **11.98 ms** with rank-one updates alone.
 It took **4.24 ms** with `sme2-gemm` enabled. Reference LAPACK with
@@ -141,15 +178,12 @@ LAPACK. Results for a vendor LAPACK with tuned BLAS kernels can differ.
 
 ## Development order
 
-1. Establish the dense direct solves and measure the effects of panel
-   size and using BLAS-3 updates. Extend the same routines to complex
-   inputs with conjugation and magnitude tests.
-2. Extend Householder QR and least squares to complex inputs and add
-   pivoted QR and rank-revealing least-squares drivers.
-3. Add symmetric eigenvalue and singular-value decompositions. Check
+1. Extend Householder QR and least squares to complex inputs.
+2. Add symmetric eigenvalue and singular-value decompositions. Check
    residuals and invariant subspaces, including repeated eigenvalues
-   and clustered or tiny singular values.
-4. Add structured storage and expert drivers based on workload demand,
+   and clustered or tiny singular values. Add an SVD-based least-squares
+   driver once SVD is available.
+3. Add structured storage and expert drivers based on workload demand,
    including banded systems, condition estimates, and iterative
    refinement. Extend each precision and storage layout through the
    same reference checks and benchmarks.
