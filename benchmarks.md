@@ -156,6 +156,13 @@ Counter values are estimates from sampled P-core execution. Timing claims
 above come from separate, uninstrumented calls. The raw captures and
 experimental variants remain under [the profiling run directory](target/sgemm-gap.imNjdKxp/).
 
+## Full Small run on Apple M4
+
+The Small profile completed in **12 minutes and 0.01 seconds**. All
+**1,084 case/backend results** passed validation across 271 cases.
+The archived report includes every latency, the actual execution routes,
+and the raw timing rounds. [Full Small OpenBLAS comparison](benchmark-results/apple-m4-small-97076bd/README.md)
+
 ## Presentation suite pilot on Apple M4
 
 The expanded suite ran all three nested inventories against the pinned

@@ -1,0 +1,44 @@
+arguments=["--tier", "small", "--out", "<repo>/target/openblas-small-full.zYN4S5/results", "--bench"]
+tier=small
+target_seconds=720
+rounds=5
+seed=20261212
+case_count=271
+openblas_config=OpenBLAS 0.3.34.dev NO_AFFINITY VORTEXM4 MAX_THREADS=4
+openblas_core=VORTEXM4
+openblas_threads=1
+openblas_verbose=
+architecture=aarch64
+os=Darwin 27.2.0
+revision=2f9989fa391c873c423e00142c2020a04d76f5a5
+rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+cpu=Apple M4
+working_tree="M README.md\n M benches/blas_compare/cases.rs\n M benches/blas_compare/kernels.rs\n M benches/blas_compare/main.rs\n M benchmarks.md\n M experiments/performance/blas-comparison.md\n M experiments/performance/blas-profiling.md\n M experiments/performance/run-blas-profiles.py\n M src/lapack.rs\n M src/lapack/complex_qr.rs\n M src/lapack/qr.rs\n?? benches/blas_compare/lapack_cases.rs\n?? benches/blas_compare/lapack_cases/\n?? benches/blas_compare/vector_kernels.rs\n?? benches/blas_compare/workflows.rs\n?? benches/blas_compare/workflows/\n?? experiments/performance/openblas-benchmark-design.md\n?? experiments/performance/report-blas-comparison.py\n?? src/lapack/benchmark.rs"
+vendored_openblas_revision=93a2969ea669278b463ce8c73e501ca804ed9f56
+rustflags=Some("-L native=<repo>/target/blas-compare-lapack-threaded")
+blas_case_count=196
+lapack_case_count=61
+workflow_case_count=14
+blas_target_seconds=600
+lapack_target_seconds=96
+workflow_target_seconds=24
+openblas_image=<repo>/target/blas-compare-lapack-threaded/libopenblas_vortexm4p-r0.3.34.dev.dylib
+openblas_sha256=10dfdd335050241f901f3a792a67a4eb8fdee77b13bd83f215fc647e0caacd0d
+workflow_rounds=5
+order_seed=20261212
+timing=routine
+cpu_workers_requested=1
+scaling=false
+openblas_build_flags="TARGET=VORTEXM4 USE_THREAD=1 NUM_THREADS=4"
+load_start="{ 1.97 3.44 4.23 }"
+thermal_start="Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+benchmark_sha256=588687f46d15f1eb8a36f196e67c108a35cbcf94fcb30ee327c13f1f50881fd6
+openblas_link=<repo>/target/blas-compare-lapack-threaded/exports/../libopenblas.0.dylib (compatibility version 0.0.0, current version 0.0.0)
+elapsed_seconds=720.005871
+blas_elapsed_seconds=600.000227
+lapack_elapsed_seconds=96.002655
+workflow_elapsed_seconds=24.002989
+invalid_case_backend_pairs=0
+load_end="{ 2.10 2.49 3.23 }"
+thermal_end="Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+status=complete
