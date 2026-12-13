@@ -157,6 +157,13 @@ Use `--shape 256x4096x1024 --backend metal-raw --backend metal-prepared` to
 compare ordinary and prepared calls for one shape. See the [profiling guide](experiments/metal/README.md)
 for cache-pressure runs and Instruments traces.
 
+## Solve dense systems with LAPACK
+
+The `lapack` module provides in-place LU and Cholesky factorization and
+solves for `f32` and `f64`. It uses the same checked row-major matrix
+views as the BLAS routines. See the [LAPACK usage, coverage, and benchmark
+guide](LAPACK.md).
+
 ## Verify and benchmark
 
 ```sh

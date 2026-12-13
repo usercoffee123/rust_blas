@@ -4,6 +4,7 @@
 mod gemm;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod gemv;
+pub mod lapack;
 pub mod level2;
 pub mod level3;
 pub mod matrix;

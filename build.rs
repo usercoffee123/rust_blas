@@ -33,7 +33,55 @@ fn source_files(directory: &Path, extensions: &[&str]) -> Vec<PathBuf> {
 fn archive(ar: &str, archive: &Path, objects: &[PathBuf]) {
     let mut command = Command::new(ar);
     command.arg("crs").arg(archive).args(objects);
-    run(&mut command, "archiving reference BLAS objects");
+    run(&mut command, "archiving reference objects");
+}
+
+fn build_reference_lapack(root: &Path, vendor: &Path, out: &Path, fc: &str) {
+    let object_dir = out.join("lapack");
+    fs::create_dir_all(&object_dir).expect("create Reference-LAPACK object directory");
+
+    // The six real factor-and-solve routines, plus their non-BLAS dependencies.
+    let mut sources: Vec<_> = [
+        "sgetrf", "dgetrf", "sgetrf2", "dgetrf2", "sgetrs", "dgetrs", "sgesv", "dgesv", "spotrf",
+        "dpotrf", "spotrf2", "dpotrf2", "spotrs", "dpotrs", "sposv", "dposv", "slaswp", "dlaswp",
+        "ilaenv", "ieeeck", "iparmq", "sisnan", "disnan", "slaisnan", "dlaisnan",
+    ]
+    .into_iter()
+    .map(|name| vendor.join("SRC").join(format!("{name}.f")))
+    .collect();
+    sources.extend([
+        vendor.join("INSTALL/slamch.f"),
+        vendor.join("INSTALL/dlamch.f"),
+        root.join("tests/support/reference_lapack.f90"),
+    ]);
+    for source in &sources {
+        println!("cargo:rerun-if-changed={}", source.display());
+    }
+    let mut compile = Command::new(fc);
+    compile
+        .args(["-O2", "-fPIC", "-c"])
+        .args(&sources)
+        .current_dir(&object_dir);
+    run(
+        &mut compile,
+        "compiling Reference-LAPACK factorization and solve routines",
+    );
+
+    let objects = sources
+        .iter()
+        .map(|source| {
+            object_dir
+                .join(source.file_stem().unwrap())
+                .with_extension("o")
+        })
+        .collect::<Vec<_>>();
+    archive(
+        &env::var("AR").unwrap_or_else(|_| "ar".into()),
+        &out.join("libreferencelapack.a"),
+        &objects,
+    );
+    // Static LAPACK depends on static BLAS, which is linked below.
+    println!("cargo:rustc-link-lib=static=referencelapack");
 }
 
 fn build_reference() {
@@ -152,6 +200,9 @@ fn build_reference() {
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=referencecblas");
+    if env::var_os("CARGO_FEATURE_REFERENCE_LAPACK").is_some() {
+        build_reference_lapack(&root, &vendor, &out, &fc);
+    }
     println!("cargo:rustc-link-lib=static=referenceblas");
     if let Ok(output) = Command::new(&fc)
         .arg(

@@ -332,12 +332,15 @@ impl<T> MatrixMut<'_, T> {
         self.data
     }
 
-    pub(crate) fn split_rows(&mut self, row: usize) -> (MatrixMut<'_, T>, MatrixMut<'_, T>) {
+    pub(crate) fn reborrow(&mut self) -> MatrixMut<'_, T> {
         MatrixMut {
             data: self.data,
             layout: self.layout,
         }
-        .into_split_rows(row)
+    }
+
+    pub(crate) fn split_rows(&mut self, row: usize) -> (MatrixMut<'_, T>, MatrixMut<'_, T>) {
+        self.reborrow().into_split_rows(row)
     }
 }
 
