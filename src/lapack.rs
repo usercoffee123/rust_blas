@@ -10,6 +10,23 @@ mod structured;
 mod svd;
 mod symmetric_eigen;
 
+#[cfg(feature = "openblas-bench")]
+#[doc(hidden)]
+pub mod benchmark;
+
+fn qr_workspace() -> crate::GemmWorkspace {
+    #[cfg(feature = "openblas-bench")]
+    if benchmark::force_portable() {
+        return crate::GemmWorkspace::portable();
+    }
+    crate::GemmWorkspace::new()
+}
+
+fn report_qr_backend(_backend: crate::GemmBackend) {
+    #[cfg(feature = "openblas-bench")]
+    benchmark::record(_backend);
+}
+
 pub use general_eigen::{
     gees, geev, gges, ggev, GeneralEigen, GeneralEigenScalar, GeneralEigenvectors,
     GeneralizedEigen, GeneralizedSchur, Schur,

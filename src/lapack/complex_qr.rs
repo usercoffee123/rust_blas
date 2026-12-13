@@ -4,8 +4,8 @@ use super::{solve_triangle, swap_rows, LapackError, LapackReal, LapackScalar};
 use crate::{
     level2::{gemv, gerc},
     matrix::matrix_dot_adjoint,
-    Complex32, Complex64, ComplexVectorMut, Diagonal, GemmOptions, GemmWorkspace, MatrixMut,
-    MatrixRef, MatrixScalar, Side, Transpose, Triangle, Vector, VectorMut,
+    Complex32, Complex64, ComplexVectorMut, Diagonal, GemmOptions, MatrixMut, MatrixRef,
+    MatrixScalar, Side, Transpose, Triangle, Vector, VectorMut,
 };
 
 /// Complex scalar supported by the complex QR and least-squares routines.
@@ -517,7 +517,7 @@ fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &m
             matrix_workspace(m, BLOCK),
             matrix_workspace(BLOCK, n),
         ) {
-            let mut gemm = GemmWorkspace::new();
+            let mut gemm = super::qr_workspace();
             let mut start = 0;
             while start + BLOCK < tau.len() && n - (start + BLOCK) >= BLOCK {
                 let end = start + BLOCK;
@@ -541,27 +541,31 @@ fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &m
                 let trailing = subview(a, start, end, rows, cols);
                 // The panel's forward transform is I − W Vᴴ. Apply
                 // its adjoint to the trailing matrix.
-                gemm.mul_mat_into_with(
-                    weight.as_ref(),
-                    trailing.as_ref(),
-                    product.reborrow(),
-                    GemmOptions {
-                        op_a: Transpose::ConjugateTranspose,
-                        ..Default::default()
-                    },
-                )
-                .expect("panel projection shapes agree");
-                gemm.mul_mat_into_with(
-                    panel.as_ref(),
-                    product.as_ref(),
-                    trailing,
-                    GemmOptions {
-                        alpha: -T::one(),
-                        beta: T::one(),
-                        ..Default::default()
-                    },
-                )
-                .expect("panel update shapes agree");
+                super::report_qr_backend(
+                    gemm.mul_mat_into_with(
+                        weight.as_ref(),
+                        trailing.as_ref(),
+                        product.reborrow(),
+                        GemmOptions {
+                            op_a: Transpose::ConjugateTranspose,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("panel projection shapes agree"),
+                );
+                super::report_qr_backend(
+                    gemm.mul_mat_into_with(
+                        panel.as_ref(),
+                        product.as_ref(),
+                        trailing,
+                        GemmOptions {
+                            alpha: -T::one(),
+                            beta: T::one(),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("panel update shapes agree"),
+                );
                 start = end;
             }
             for (k, entry) in tau.iter_mut().enumerate().skip(start) {

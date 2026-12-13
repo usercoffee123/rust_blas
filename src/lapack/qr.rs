@@ -7,7 +7,7 @@ pub use pivoted::{gelsy, geqp3};
 use super::{solve_triangle, LapackError, LapackReal};
 use crate::{
     level2::{gemv, ger},
-    Diagonal, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Side, Transpose, Triangle,
+    Diagonal, GemmOptions, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
 
 /// Factors A in place as `Q × R`. A stores R on and above the diagonal
@@ -352,7 +352,7 @@ fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], w
         factor_panel(a, tau, 0, n, v, work);
         return;
     };
-    let mut gemm = GemmWorkspace::new();
+    let mut gemm = super::qr_workspace();
     for start in (0..tau.len()).step_by(BLOCK) {
         let end = start + BLOCK;
         if end >= tau.len() || n - end < BLOCK {
@@ -379,27 +379,31 @@ fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], w
         // The forward product of reflectors is I - W Vᵀ. Factorizing
         // applies its transpose, so the trailing update is C - V(Wᵀ C).
         let trailing = subview(a, start, end, rows, cols);
-        gemm.mul_mat_into_with(
-            transform.as_ref(),
-            trailing.as_ref(),
-            product.reborrow(),
-            GemmOptions {
-                op_a: Transpose::Transpose,
-                ..Default::default()
-            },
-        )
-        .expect("QR block projection shapes agree");
-        gemm.mul_mat_into_with(
-            panel.as_ref(),
-            product.as_ref(),
-            trailing,
-            GemmOptions {
-                alpha: -T::one(),
-                beta: T::one(),
-                ..Default::default()
-            },
-        )
-        .expect("QR block update shapes agree");
+        super::report_qr_backend(
+            gemm.mul_mat_into_with(
+                transform.as_ref(),
+                trailing.as_ref(),
+                product.reborrow(),
+                GemmOptions {
+                    op_a: Transpose::Transpose,
+                    ..Default::default()
+                },
+            )
+            .expect("QR block projection shapes agree"),
+        );
+        super::report_qr_backend(
+            gemm.mul_mat_into_with(
+                panel.as_ref(),
+                product.as_ref(),
+                trailing,
+                GemmOptions {
+                    alpha: -T::one(),
+                    beta: T::one(),
+                    ..Default::default()
+                },
+            )
+            .expect("QR block update shapes agree"),
+        );
     }
 }
 

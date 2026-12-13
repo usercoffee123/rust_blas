@@ -188,6 +188,8 @@ Use `LD_LIBRARY_PATH` on Linux. Add `openblas-bench` for OpenBLAS in the
 Level 2 and 3 targets. Use `-- --large` for the large GEMM sweep. Run
 benchmarks one at a time. For Reference-LAPACK correctness checks, install
 GNU Fortran and Clang and run `cargo test --release --features reference-blas`.
+The tiered [BLAS and LAPACK comparison](experiments/performance/blas-comparison.md)
+uses a LAPACKE-enabled OpenBLAS shared library and reports the four benchmark arms.
 
 The default library forbids unsafe code. The portable SIMD dependency
 `wide` encapsulates SIMD intrinsics. Optional native kernels and CBLAS

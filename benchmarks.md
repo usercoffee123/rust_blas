@@ -156,7 +156,44 @@ Counter values are estimates from sampled P-core execution. Timing claims
 above come from separate, uninstrumented calls. The raw captures and
 experimental variants remain under [the profiling run directory](target/sgemm-gap.imNjdKxp/).
 
+## Presentation suite pilot on Apple M4
+
+The expanded suite ran all three nested inventories against the pinned
+thread-enabled `VORTEXM4` OpenBLAS build. Each pilot used a single CPU
+worker per arm and one measured round, with the same fixture seed. Every
+case validated on OpenBLAS, portable Rust, SME-enabled Rust, and the
+Metal arm. The route column identifies where Metal actually used the
+GPU. [Workload and timing protocol](experiments/performance/blas-comparison.md)
+
+| Tier | Cases | Valid case/backend rows | GPU routes | Pilot target | Pilot elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small | 271 | 1084 | 2 | 15 s | 15.5 s |
+| Medium | 584 | 2336 | 9 | 24 s | 30.3 s |
+| Large | 787 | 3148 | 16 | 36 s | 161.4 s |
+
+Large spent 45.9 seconds on BLAS, 89.2 seconds on LAPACK, and 26.3
+seconds on workflows. Validation and one complete call per participating
+arm set a time floor for these short runs, especially for order-512
+spectral jobs and the largest workflows. The 12-, 36-, and 72-minute
+budgets are pacing targets for the regular profiles. [Per-tier pilot report](target/openblas-presentation-m4.pfBW3p/tier-report/report.md)
+
+The CPU scaling pilot verified OpenBLAS worker limits of 1, 2, and 4
+on matching FP32 and FP64 GEMM shapes. Five fresh processes also
+repeated the same five headline fixtures while varying backend order.
+A separate sampling run found `sme_sgemm_kernel` and `sme_dgemm_kernel`
+on the respective OpenBLAS 2048³ call stacks. [CPU scaling](target/openblas-presentation-m4.pfBW3p/scaling-report/cpu-scaling.csv) · [Repeated runs](target/openblas-presentation-m4.pfBW3p/repeat-report/case-results.csv) · [OpenBLAS dispatch sample](target/openblas-presentation-m4.pfBW3p/openblas-hotspot.txt)
+
+Same-host STREAM used three 128 MiB arrays and 20 iterations per
+process. All three independent runs passed STREAM validation. Triad's
+best rate per process was 96.6, 96.6, and 96.4 GB/s. This gives the
+vector and matrix-vector results a measured memory-bandwidth reference.
+[STREAM control](target/openblas-presentation-stream/stream-1.txt)
+
 ## Completed 10-, 30-, and 60-minute runs
+
+The measurements in this section are from the historical BLAS-only run.
+The presentation suite adds LAPACK and application workflows, bringing
+the default targets to 12, 36, and 72 minutes. [Current workloads and reproduction commands](experiments/performance/blas-comparison.md)
 
 The tiers contain nested case inventories. Small includes real Level 1
 and Level 2 kernels, all four GEMM precisions, and structured Level 3

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use blas_rust::Transpose::{self, ConjugateTranspose as H, None as N, Transpose as T};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,14 +40,25 @@ pub enum Op {
     Dot,
     Norm,
     Copy,
+    Scal,
+    Iamax,
+    Rot,
     Gemv,
     Symv,
+    Hemv,
     Gbmv,
+    Ger,
+    Gerc,
+    Trmv,
     Trsv,
+    Tbsv,
     Gemm,
     Syrk,
+    Syr2k,
     Herk,
+    Her2k,
     Symm,
+    Hemm,
     Trmm,
     Trsm,
 }
@@ -71,6 +84,8 @@ pub struct Case {
     pub blocks: usize,
     pub inc: isize,
     pub scaled: bool,
+    pub accumulate: bool,
+    pub batch: usize,
     pub prepared: bool,
     pub work: f64,
     pub unit: &'static str,
@@ -91,6 +106,8 @@ impl Case {
             blocks: 1,
             inc: 1,
             scaled: false,
+            accumulate: false,
+            batch: 0,
             prepared: false,
             work: 0.,
             unit: "GFLOP/s",
@@ -99,8 +116,8 @@ impl Case {
     }
     pub fn level(&self) -> u8 {
         match self.op {
-            Axpy | Dot | Norm | Copy => 1,
-            Gemv | Symv | Gbmv | Trsv => 2,
+            Axpy | Dot | Norm | Copy | Scal | Iamax | Rot => 1,
+            Gemv | Symv | Hemv | Gbmv | Ger | Gerc | Trmv | Trsv | Tbsv => 2,
             _ => 3,
         }
     }
@@ -111,45 +128,85 @@ impl Case {
     fn finish(mut self) -> Self {
         let routine = match self.op {
             Axpy => "axpy",
+            Dot if matches!(self.precision, Precision::C | Precision::Z) => "dotc",
             Dot => "dot",
             Norm => "nrm2",
             Copy => "copy",
+            Scal => "scal",
+            Iamax => "amax",
+            Rot => "rot",
             Gemv => "gemv",
             Symv => "symv",
+            Hemv => "hemv",
             Gbmv => "gbmv",
+            Ger => "ger",
+            Gerc => "gerc",
+            Trmv => "trmv",
             Trsv => "trsv",
+            Tbsv => "tbsv",
             Gemm => "gemm",
             Syrk => "syrk",
+            Syr2k => "syr2k",
             Herk => "herk",
+            Her2k => "her2k",
             Symm => "symm",
+            Hemm => "hemm",
             Trmm => "trmm",
             Trsm => "trsm",
         };
-        let mut id = format!("L{}-{}{routine}", self.level(), self.precision.prefix());
+        let prefix = self.precision.prefix();
+        let name = match (self.op, self.precision) {
+            (Norm, Precision::C) => "scnrm2".to_owned(),
+            (Norm, Precision::Z) => "dznrm2".to_owned(),
+            (Rot, Precision::C) => "csrot".to_owned(),
+            (Rot, Precision::Z) => "zdrot".to_owned(),
+            (Iamax, _) => format!("i{prefix}{routine}"),
+            _ => format!("{prefix}{routine}"),
+        };
+        let mut id = format!("L{}-{name}", self.level());
         let (m, n, k) = (self.m as f64, self.n as f64, self.k as f64);
         self.work = match self.op {
-            Axpy | Dot | Copy | Norm => {
-                self.unit = "effective_GB/s";
+            Axpy | Dot | Copy | Norm | Scal | Iamax | Rot => {
+                self.unit = "logical_GB/s";
                 let elements = match self.op {
-                    Axpy => 3. * m + 2. * ((m - 1.) * self.inc.unsigned_abs() as f64 + 1.),
-                    Norm => m,
+                    Axpy => 3. * m,
+                    Norm | Iamax => m,
+                    Rot => 4. * m,
                     _ => 2. * m,
                 };
                 elements * self.precision.bytes()
             }
-            Gemv | Symv => self.precision.fma() * m * n,
-            Gbmv => 2. * (m * (2. * k + 1.) - k * (k + 1.)),
-            Trsv => m * m,
+            Gemv | Symv | Hemv | Gbmv | Ger | Gerc | Trmv | Trsv | Tbsv => {
+                self.unit = "logical_GB/s";
+                let elements = match self.op {
+                    Gemv => {
+                        let y = if self.ta == N { m } else { n };
+                        m * n + m + n + if self.scaled { y } else { 0. }
+                    }
+                    Symv | Hemv => m * (m + 1.) / 2. + 2. * m,
+                    Gbmv => m * (2. * k + 1.) - k * (k + 1.) + m + n,
+                    Ger | Gerc => 2. * m * n + m + n,
+                    Tbsv => m * (k + 1.) - k * (k + 1.) / 2. + 2. * m,
+                    _ => m * (m + 1.) / 2. + 2. * m,
+                };
+                elements * self.precision.bytes()
+            }
+            Gemm if self.batch > 0 => {
+                self.unit = "problems/s";
+                self.batch as f64 * 1e9
+            }
             Gemm => self.precision.fma() * m * n * k,
             Syrk | Herk => self.precision.fma() * m * (m + 1.) * k / 2.,
-            Symm => 2. * m * m * n,
+            Syr2k | Her2k => self.precision.fma() * m * (m + 1.) * k,
+            Symm | Hemm => self.precision.fma() * m * m * n,
             Trmm | Trsm => m * m * n,
         };
         let size = match self.level() {
             1 => format!("-{}-inc{}", self.m, self.inc),
             2 => match self.op {
                 Gemv => format!("-{}x{}-{}", self.m, self.n, letter(self.ta)),
-                Gbmv => format!("-{}-bw{}", self.m, self.k),
+                Ger | Gerc => format!("-{}x{}", self.m, self.n),
+                Gbmv | Tbsv => format!("-{}-bw{}", self.m, self.k),
                 _ => format!("-{}", self.m),
             },
             _ => match self.op {
@@ -161,11 +218,15 @@ impl Case {
                     letter(self.ta),
                     letter(self.tb)
                 ),
-                Syrk | Herk => format!("-{}x{}", self.m, self.k),
+                Syrk | Syr2k | Herk | Her2k => format!("-{}x{}", self.m, self.k),
                 _ => format!("-{}x{}", self.m, self.n),
             },
         };
         id.push_str(&size);
+        if matches!(self.op, Gbmv | Trmv | Trsv | Tbsv) && self.ta != N {
+            id.push('-');
+            id.push(letter(self.ta));
+        }
         if self.pad > 0 {
             id.push_str(&format!("-pad{}", self.pad));
         }
@@ -175,10 +236,20 @@ impl Case {
         if self.scaled {
             id.push_str("-scaled");
         }
+        if self.accumulate {
+            id.push_str("-beta1");
+        }
+        if self.batch > 0 {
+            id.push_str(&format!("-batch{}", self.batch));
+        }
         if self.prepared {
             id.push_str("-reuse-b");
         }
-        if matches!(self.op, Axpy | Trsv | Trmm | Trsm) {
+        if matches!(
+            self.op,
+            Axpy | Scal | Rot | Ger | Gerc | Trmv | Trsv | Tbsv | Trmm | Trsm
+        ) || self.accumulate
+        {
             id.push_str("-reset");
         }
         self.id = id;
@@ -189,7 +260,13 @@ impl Case {
 pub fn inventory(tier: usize) -> Vec<Case> {
     use Precision::*;
     let mut list = Vec::new();
-    let mut push = |case: Case| list.push(case.finish());
+    let mut ids = HashSet::new();
+    let mut push = |case: Case| {
+        let case = case.finish();
+        if ids.insert(case.id.clone()) {
+            list.push(case);
+        }
+    };
     for p in [S, D] {
         for len in [32, 256, 4096, 65_536, 1 << 20] {
             for op in [Axpy, Dot, Norm] {
@@ -393,5 +470,181 @@ pub fn inventory(tier: usize) -> Vec<Case> {
             }
         }
     }
+    presentation_cases(tier, push);
     list
+}
+
+fn presentation_cases(tier: usize, mut push: impl FnMut(Case)) {
+    use Precision::*;
+
+    // Exact OpenBLAS CI size anchors and the low-latency and complex controls.
+    for p in [S, D, C, Z] {
+        for n in [100, 1000] {
+            push(Case::new(Axpy, p, n, 0, 0));
+            push(Case::new(Gemv, p, n, n, 0));
+            push(Case::new(Gbmv, p, n, n, 1));
+            push(Case::new(Gemm, p, n, n, n));
+            push(Case::new(Syrk, p, n, n, n));
+        }
+        for n in [8, 32, 4096] {
+            for op in [Axpy, Dot, Norm] {
+                push(Case::new(op, p, n, 0, 0));
+            }
+        }
+        for op in [Copy, Scal, Iamax, Rot] {
+            push(Case::new(op, p, 4096, 0, 0));
+        }
+        for n in [16, 64, 256] {
+            push(Case::new(Gemm, p, n, n, n));
+        }
+    }
+    for n in [100, 1000] {
+        push(Case::new(Herk, Z, n, n, n));
+    }
+    for p in [S, D] {
+        push(Case::new(Gemv, p, 64, 64, 0));
+    }
+    push(Case::new(Ger, D, 256, 256, 0));
+    push(Case::new(Gerc, Z, 256, 256, 0));
+    push(Case::new(Hemv, Z, 256, 256, 0));
+    push(Case::new(Trmv, D, 256, 256, 0));
+    push(Case::new(Tbsv, D, 256, 256, 8));
+    push(Case::new(Syr2k, D, 256, 256, 64));
+    push(Case::new(Her2k, Z, 256, 256, 64));
+    push(Case::new(Hemm, Z, 256, 256, 0));
+    for batch in [1, 32] {
+        push(Case {
+            batch,
+            ..Case::new(Gemm, D, 32, 32, 32)
+        });
+    }
+
+    if tier >= 1 {
+        for p in [S, D, C, Z] {
+            for (n, inc) in [(256, 2), (4096, 4)] {
+                for op in [Axpy, Dot, Norm, Copy, Scal, Iamax, Rot] {
+                    push(Case {
+                        inc,
+                        ..Case::new(op, p, n, 0, 0)
+                    });
+                }
+            }
+            for (ta, tb) in [(N, T), (T, N), (T, T)] {
+                push(Case {
+                    ta,
+                    tb,
+                    ..Case::new(Gemm, p, 512, 512, 512)
+                });
+            }
+        }
+        for p in [C, Z] {
+            push(Case {
+                ta: T,
+                ..Case::new(Gemv, p, 512, 512, 0)
+            });
+            for (m, n) in [(2048, 128), (128, 2048)] {
+                push(Case {
+                    ta: H,
+                    ..Case::new(Gemv, p, m, n, 0)
+                });
+            }
+        }
+        for p in [S, D] {
+            for n in [127, 128, 129, 511, 512, 513] {
+                push(Case::new(Gemm, p, n, n, n));
+            }
+            push(Case {
+                pad: 1,
+                accumulate: true,
+                ..Case::new(Gemm, p, 513, 513, 513)
+            });
+            for batch in [1, 32] {
+                for n in [16, 32, 64] {
+                    push(Case {
+                        batch,
+                        ..Case::new(Gemm, p, n, n, n)
+                    });
+                }
+            }
+        }
+        for k in [1, 16, 64] {
+            for (m, n, k) in [(512, 512, k), (512, k, 512), (k, 512, 512)] {
+                push(Case::new(Gemm, S, m, n, k));
+            }
+        }
+        for n in [256, 1024] {
+            for rhs in [1, 8, 32, 128] {
+                for op in [Trmm, Trsm] {
+                    push(Case::new(op, D, n, rhs, 0));
+                }
+            }
+        }
+        for n in [1 << 14, 1 << 17, 1 << 21] {
+            for blocks in [1, 4] {
+                push(Case {
+                    blocks,
+                    ..Case::new(Axpy, D, n, 0, 0)
+                });
+                push(Case {
+                    blocks,
+                    ..Case::new(Norm, D, n, 0, 0)
+                });
+            }
+        }
+        push(Case {
+            blocks: 8,
+            ..Case::new(Gemv, S, 1024, 1024, 0)
+        });
+        push(Case::new(Trmv, D, 1024, 1024, 0));
+        push(Case::new(Tbsv, D, 1024, 1024, 32));
+        for (op, bandwidth) in [(Trmv, 0), (Trsv, 0), (Tbsv, 32)] {
+            push(Case {
+                ta: T,
+                ..Case::new(op, D, 1024, 1024, bandwidth)
+            });
+        }
+    }
+
+    if tier >= 2 {
+        for p in [S, D, C, Z] {
+            for op in [Axpy, Dot, Copy] {
+                push(Case {
+                    inc: -1,
+                    ..Case::new(op, p, 4096, 0, 0)
+                });
+            }
+        }
+        for p in [S, D] {
+            for n in [16, 32, 64] {
+                push(Case {
+                    batch: 256,
+                    ..Case::new(Gemm, p, n, n, n)
+                });
+            }
+            for blocks in [1, 2] {
+                push(Case {
+                    blocks,
+                    ..Case::new(Norm, p, 1 << 24, 0, 0)
+                });
+            }
+        }
+        for k in [1, 16, 64] {
+            for (m, n, k) in [(2048, 2048, k), (2048, k, 2048), (k, 2048, 2048)] {
+                for p in [S, D] {
+                    push(Case::new(Gemm, p, m, n, k));
+                }
+            }
+        }
+        for p in [C, Z] {
+            push(Case::new(Gemm, p, 2048, 2048, 2048));
+        }
+        push(Case {
+            blocks: 4,
+            ..Case::new(Gemv, D, 4096, 4096, 0)
+        });
+        push(Case::new(Hemv, Z, 2048, 2048, 0));
+        push(Case::new(Syr2k, D, 1024, 1024, 64));
+        push(Case::new(Her2k, Z, 1024, 1024, 64));
+        push(Case::new(Hemm, Z, 1024, 32, 0));
+    }
 }

@@ -1,8 +1,11 @@
-# Rust BLAS versus OpenBLAS
+# Rust BLAS and LAPACK versus OpenBLAS
+
+The [presentation benchmark design](openblas-benchmark-design.md) gives the
+literature-backed workload matrix, timing protocol, and reporting plan.
 
 Run `blas_compare` for four side-by-side measurements from the same
-process. Every arm uses a one-worker CPU limit and the same seeded,
-row-major operands, coefficients, storage, and output size.
+process. The standard run uses one CPU worker per arm and the same
+seeded operands, coefficients, storage, and output size.
 
 | Arm | Execution path |
 | --- | --- |
@@ -18,39 +21,49 @@ corresponding arm is selected. On the Apple M4, check that the
 OpenBLAS core reported in `run.txt` matches the intended build, such as
 `VORTEXM4`.
 
-| Tier | Wall-time target per invocation | Rounds per case | Cases |
-| --- | ---: | ---: | ---: |
-| `small` | 10 minutes | 5 | 90 |
-| `medium` | 30 minutes | 7 | 159 |
-| `large` | 60 minutes | 9 | 203 |
+| Tier | BLAS cases | LAPACK cases | Workflow cases | BLAS budget | LAPACK and workflow budget | Total target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small` | 196 | 61 | 14 | 10 min | 2 min | 12 min |
+| `medium` | 392 | 160 | 32 | 30 min | 6 min | 36 min |
+| `large` | 479 | 259 | 49 | 60 min | 12 min | 72 min |
 
-Each tier includes the smaller tier's fixtures. Small covers real
-AXPY, DOT, and NRM2, real GEMV in both orientations, SYMV and TRSV,
-GEMM across FP32, FP64, and both complex precisions, and SYRK, HERK,
-and TRSM. GEMM includes squares, examples with each of M, N, and K
-short, and the M4 narrow, wide, and both-transposed cases. Medium adds
-copy, strided vectors, a GEMV matrix pool, banded GEMV, complex
-adjoints, odd and padded matrices, scaled operations, SYMM, TRMM,
-and separate reused-B Metal cases. Large adds reverse strides, larger
-squares, more rotating matrices, and larger structured cases.
+Each tier includes the smaller tier's fixtures. The BLAS inventory
+includes call-latency anchors, cache and stride sweeps, square and
+rectangular GEMM, structured operations, and batches of independent
+small products. The LAPACK phase measures factorizations, solve reuse,
+complete drivers, and values-only and vector-producing spectral jobs.
+The last phase measures solve, regression, PCA, and inference workflows.
+The `LAPACK-` and `workflow-` prefixes select the latter two phases.
+When both phases are selected, LAPACK receives four-fifths of their
+shared budget. Worker scaling is a separate GEMM invocation.
+
+The OpenBLAS LAPACK arm uses LAPACKE from the same shared library as
+CBLAS. Rust's portable arm forces portable QR updates. The native arm
+enables SME where the public Rust LAPACK routine can use it. The Metal
+arm runs that same CPU path for LAPACK. `portable+sme` means at least
+one QR update used SME. Other LAPACK cases report `portable`.
 
 ## Run on Apple Silicon
 
 From the repository root, use the vendored OpenBLAS build or an
-equivalent tuned 32-bit CBLAS install. Set `OPENBLAS_DYLIB` to select a
-different dylib. The vendored build instructions are in the [README](../../README.md#verify-and-benchmark).
+equivalent tuned shared library with the 32-bit CBLAS and LAPACKE ABI.
+The LAPACK build requires a Fortran compiler. The example builds the
+pinned source in `target`, leaving an existing BLAS-only build available
+for historical comparisons. To use another build, point both linker
+paths to its shared library directory.
 
 ```sh
-mkdir -p target/blas-compare-link
-ln -sfn "${OPENBLAS_DYLIB:-"$PWD/vendor/openblas/libopenblas.0.dylib"}" \
-  target/blas-compare-link/libopenblas.dylib
-export RUSTFLAGS="-L native=$PWD/target/blas-compare-link"
-export DYLD_LIBRARY_PATH="$PWD/target/blas-compare-link"
+mkdir -p target/blas-compare-lapack-threaded
+git -C vendor/openblas archive HEAD | tar -xf - -C target/blas-compare-lapack-threaded
+make -C target/blas-compare-lapack-threaded -j8 TARGET=VORTEXM4 USE_THREAD=1 NUM_THREADS=4
+export RUSTFLAGS="-L native=$PWD/target/blas-compare-lapack-threaded"
+export DYLD_LIBRARY_PATH="$PWD/target/blas-compare-lapack-threaded"
+export OPENBLAS_BUILD_FLAGS="TARGET=VORTEXM4 USE_THREAD=1 NUM_THREADS=4"
 export OPENBLAS_NUM_THREADS=1
 export OMP_NUM_THREADS=1
 
 cargo bench --locked --bench blas_compare \
-  --features openblas-bench,sme2-gemv,sme2-gemm,metal \
+  --features openblas-bench,sme2-gemv,sme2-gemm,metal,threading \
   -- --tier small --out target/compare-small
 ```
 
@@ -59,15 +72,51 @@ Omit `--out` for an automatically named directory under `target`.
 On systems without SME or Metal, select `--backend openblas --backend portable`
 and use the platform's OpenBLAS linker path. Repeat `--backend` to choose
 any combination. A single-backend invocation receives the entire tier's
-time budget and still uses OpenBLAS to validate Rust results.
+time budget and still uses OpenBLAS to validate Rust results. Pass
+`--blas-only` for the 10-, 30-, or 60-minute BLAS phase or to use a
+BLAS-only OpenBLAS build.
 
 For a short four-arm smoke run, add
-`--seconds 20 --rounds 2 --case sgemm-2048x2048x2048 --case dgemv-1024x1024`.
+`--seconds 20 --rounds 2 --case sgemm-512x512x512 --case LAPACK-dgesv --case workflow-inference-sgemm-1x512x512-reuse1`.
 Repeated `--case` filters form a union. Use `--list` to print the selected
-case IDs. Repeat a presentation run in fresh processes with distinct
-`--seed` values and publish the separate results. Seeds control both
-case order and operand generation. Use the same seed when repeating an
-exact fixture set in a different process.
+case IDs. `--case-id` matches an exact ID and `--case-file` reads exact
+IDs from a newline-delimited list such as the emitted `cases.txt`.
+`--seconds` overrides the total budget and splits it in proportion to
+the selected phases. Repeat presentation cells in fresh processes with
+the same fixture `--seed` and different `--order-seed` values.
+
+For a matched CPU scaling sweep, use the thread-enabled build above and
+run the following with one, two, and four workers. `--scaling` uses a
+common set of large FP32 and FP64 GEMM cases and selects the CPU arms.
+The limit is checked against the OpenBLAS runtime. Each backend can use
+fewer workers on a shape according to its dispatch policy.
+
+```sh
+for workers in 1 2 4; do
+  cargo bench --locked --bench blas_compare \
+    --features openblas-bench,sme2-gemv,sme2-gemm,metal,threading \
+    -- --tier large --scaling --threads "$workers" --seconds 30 \
+       --out "target/compare-scaling-$workers"
+done
+```
+
+## Measure the memory-bandwidth control
+
+Use the official STREAM C source and arrays larger than the shared cache.
+The commands below use three 128 MiB arrays and report the standard
+Copy, Scale, Add, and Triad results. Keep this control separate from the
+BLAS timings. [STREAM reference and run rules](https://www.cs.virginia.edu/stream/ref.html)
+
+```sh
+mkdir -p target/openblas-presentation-stream
+curl -fsSL https://www.cs.virginia.edu/stream/FTP/Code/stream.c \
+  -o target/openblas-presentation-stream/stream.c
+shasum -a 256 target/openblas-presentation-stream/stream.c
+xcrun clang -O3 -mcpu=apple-m4 -DSTREAM_ARRAY_SIZE=16777216 -DNTIMES=20 \
+  target/openblas-presentation-stream/stream.c \
+  -o target/openblas-presentation-stream/stream
+target/openblas-presentation-stream/stream
+```
 
 ## Read the results
 
@@ -77,33 +126,62 @@ exact fixture set in a different process.
   median of the within-round OpenBLAS/Rust latency ratios. A ratio
   above 1 favors Rust. The spread describes this run's samples.
   Independent process runs capture additional variation.
-- `samples.csv` contains the individual timed rounds and call counts.
-  Vector bandwidth uses logical bytes processed, including the reset
-  copy on AXPY. Matrix throughput uses nominal arithmetic counts.
+- `samples.csv` contains each round's timed and wall seconds and call
+  count. Vector bandwidth uses logical kernel bytes. Matrix throughput
+  uses nominal arithmetic counts. An independent small-matrix batch can
+  also report problems per second.
 - `validation.tsv` records the first numerical mismatch per case and
   arm. An invalid arm has a blank latency in the comparison and gets
   excluded from speedup calculation. The suite continues with valid
   arms and reports the failure count in `run.txt`. Completion and
   numerical validity are separate fields.
-- `run.txt` records the revision, toolchain, detected OpenBLAS target,
-  requested budget, observed wall time, and completion status.
+- `run.txt` records the revision, toolchain, detected OpenBLAS target and
+  binary hashes, timing scope, worker limit, load and thermal snapshots,
+  requested and observed wall times by phase, and completion status.
+  `cases.txt` records the fixture IDs in execution order.
+
+Summarize fresh-process repeats or the scaling sweep with the same
+analysis command. The output contains per-case paired ratios, run-to-run
+spread, CPU scaling, and performance profiles that retain failed cases.
+The reporter groups by tier, timing scope, and worker count and checks
+the build and seed metadata before combining results.
+
+```sh
+python3 experiments/performance/report-blas-comparison.py \
+  --out target/compare-scaling-report target/compare-scaling-{1,2,4}
+```
 
 Timed samples use warmed public calls and wall-clock time. Batches grow
 adaptively so the timer is amortized for short calls. The runner shuffles
-cases with the run seed and rotates the starting backend within a case.
+cases using the order seed and rotates the starting backend within a case.
 The budget covers all selected arms, data setup, validation, and output
 after compilation. It is approximate because the runner finishes every
 selected case and executes at least one call per valid arm per round.
 On a very short smoke budget or slow hardware, those calls can exceed the
-target.
+target. Sample caps are 5, 7, and 9 rounds across the three tiers and at
+most five for workflows. A slow case stops between complete backend
+rounds when it reaches its time share. `--rounds` requests an exact count
+for each case.
 
-Cases ending in `-reset` include the same output/RHS copy on each
-timed call, including for AXPY and destructive triangular operations.
+Cases ending in `-reset` restore the same output or RHS before each
+call. The default `--timing routine` restores before starting the
+timer, using a bounded destination pool for short BLAS calls.
+`--timing include-reset` includes those copies. Both modes charge
+allocations inside the public routine. Workflow rows always time
+end-to-end. The CSVs record the measurement scope and CPU worker limit.
 Scaled matrix cases use `alpha = 0.75` and `beta = -0.25` with the
 same initialized output at each sample start. Rotating cases cycle
 through a fixed operand pool. Compare them with the corresponding
 single-operand case to see the effect of reduced reuse. The label
 describes the pool size.
+
+LAPACK compares the same mathematical inputs in the layouts each API
+uses. Layout conversion and setup of reused LU factors happen before
+timing. The Rust or LAPACKE routine's internal workspace allocations are
+timed. LAPACKE's input NaN scan is disabled for the seeded finite
+fixtures. LAPACK reports latency. Validation checks known solutions,
+effective ranks, eigenvalue or singular-value agreement, and residuals
+for the symmetric, Hermitian, and thin-SVD vector cases.
 
 Metal times include staging, submission, completion, and returning
 the result to host memory. The initial device probe occurs before the
@@ -115,8 +193,8 @@ Metal microseconds before comparing with the other arms.
 ## Profiling
 
 The [Apple M4 profiling guide](blas-profiling.md) replays the same
-fixtures in Instruments and matches cache, TLB, CPU hotspot, and Metal
-GPU samples to individual cases.
+BLAS fixtures in Instruments and matches cache, TLB, CPU hotspot, and
+Metal GPU samples to individual cases. `--profile-ms` selects BLAS only.
 
 ## Methodology references
 

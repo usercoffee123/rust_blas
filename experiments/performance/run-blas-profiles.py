@@ -17,18 +17,18 @@ def read_csv(path):
         return list(csv.DictReader(source))
 
 
-def record(out, exe, marker, backend, ms, gpu_cases=None):
-    label = backend if gpu_cases is None else "metal-gpu"
+def record(out, exe, marker, backend, ms, cases, cpu, seeds):
+    label = backend if cpu else "metal-gpu"
     phases = out / label
     trace = out / f"{label}.trace"
     env = dict(os.environ, BLAS_PROFILE_MARKERS=str(marker), BLAS_PROFILE_START_DELAY_MS="4000",
                OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", OPENBLAS_DEFAULT_NUM_THREADS="1")
     workload = [str(exe), "--tier", "large", "--backend", backend, "--profile-ms", str(ms),
                 "--out", str(phases)]
-    cpu = gpu_cases is None
-    if gpu_cases is not None:
-        for case in gpu_cases:
-            workload += ["--case", case]
+    for flag, value in seeds.items():
+        workload += [flag, value]
+    for case in cases:
+        workload += ["--case-id", case]
     record_args = [
         "xcrun", "xctrace", "record", "--template", "CPU Counters" if cpu else "Metal System Trace",
         "--output", str(trace), "--time-limit", "5m", "--no-prompt",
@@ -78,13 +78,24 @@ def main():
     with (out / "build.jsonl").open() as source:
         exe = next(Path(row["executable"]) for row in map(json.loads, source)
                    if row.get("executable") and row.get("target", {}).get("name") == "blas_compare")
-    baseline = read_csv(args.baseline)
+    baseline = [row for row in read_csv(args.baseline) if row["level"] in ("1", "2", "3")]
+    if not baseline:
+        raise ValueError("baseline contains no BLAS fixture results")
+    metadata = args.baseline.with_name("run.txt")
+    seeds = {}
+    if metadata.is_file():
+        settings = dict(line.split("=", 1) for line in metadata.read_text().splitlines() if "=" in line)
+        if "seed" in settings:
+            seeds["--seed"] = settings["seed"]
+            seeds["--order-seed"] = settings.get("order_seed", settings["seed"])
     captures = args.capture or [*BACKENDS, "metal-gpu"]
     for label in captures:
-        gpu = [r["case"] for r in baseline if r["metal_actual"] == "gpu"] if label == "metal-gpu" else None
-        record(out, exe, out / "markers.dylib", "metal" if gpu is not None else label, args.ms, gpu)
+        cpu = label != "metal-gpu"
+        expected = {r["case"] for r in baseline if cpu or r["metal_actual"] == "gpu"}
+        if not expected:
+            raise ValueError(f"baseline contains no fixtures for {label}; select CPU captures with --capture")
+        record(out, exe, out / "markers.dylib", label if cpu else "metal", args.ms, sorted(expected), cpu, seeds)
         actual = {r["case"] for r in read_csv(out / label / "phases.csv")}
-        expected = set(gpu) if gpu is not None else {r["case"] for r in baseline}
         if actual != expected:
             raise RuntimeError(f"{label} fixture coverage differs, missing {expected-actual}, extra {actual-expected}")
 

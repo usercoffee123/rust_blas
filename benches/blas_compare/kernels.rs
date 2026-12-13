@@ -2,8 +2,8 @@ use super::cases::{Case, Op, Precision};
 use super::{ffi, Backend, Context, Route, Runner};
 use blas_rust::{
     level2, level3, Complex32, Complex64, Diagonal, GemmOptions, GemvBackend, GemvOptions,
-    MatrixMut, MatrixRef, MatrixScalar, MetalGemmBackend, MetalRhs, MetalWorkspace, Side, Strided,
-    StridedMut, Transpose, Triangle, Vector, VectorMut,
+    MatrixMut, MatrixRef, MatrixScalar, MetalGemmBackend, MetalRhs, MetalWorkspace, Side,
+    Transpose, Triangle,
 };
 use std::fmt::Debug;
 use std::hint::black_box;
@@ -12,19 +12,14 @@ use std::time::Instant;
 use ffi::{LEFT, NON_UNIT, NO_TRANS, ROW_MAJOR as ROW, UPPER};
 use Transpose::{ConjugateTranspose as H, None as N, Transpose as T};
 
+#[path = "vector_kernels.rs"]
+mod vector_kernels;
+
 #[link(name = "openblas")]
 extern "C" {
     pub fn openblas_get_corename() -> *const std::ffi::c_char;
     pub fn openblas_get_num_threads() -> i32;
 
-    fn cblas_saxpy(n: i32, alpha: f32, x: *const f32, ix: i32, y: *mut f32, iy: i32);
-    fn cblas_daxpy(n: i32, alpha: f64, x: *const f64, ix: i32, y: *mut f64, iy: i32);
-    fn cblas_sdot(n: i32, x: *const f32, ix: i32, y: *const f32, iy: i32) -> f32;
-    fn cblas_ddot(n: i32, x: *const f64, ix: i32, y: *const f64, iy: i32) -> f64;
-    fn cblas_snrm2(n: i32, x: *const f32, ix: i32) -> f32;
-    fn cblas_dnrm2(n: i32, x: *const f64, ix: i32) -> f64;
-    fn cblas_scopy(n: i32, x: *const f32, ix: i32, y: *mut f32, iy: i32);
-    fn cblas_dcopy(n: i32, x: *const f64, ix: i32, y: *mut f64, iy: i32);
     fn cblas_sgemv(
         layout: i32,
         op: i32,
@@ -94,22 +89,6 @@ extern "C" {
         y: *mut f64,
         iy: i32,
     );
-    fn cblas_dgbmv(
-        layout: i32,
-        op: i32,
-        m: i32,
-        n: i32,
-        kl: i32,
-        ku: i32,
-        alpha: f64,
-        a: *const f64,
-        lda: i32,
-        x: *const f64,
-        ix: i32,
-        beta: f64,
-        y: *mut f64,
-        iy: i32,
-    );
     fn cblas_dtrsv(
         layout: i32,
         uplo: i32,
@@ -121,7 +100,119 @@ extern "C" {
         x: *mut f64,
         ix: i32,
     );
+    fn cblas_dtrmv(
+        layout: i32,
+        uplo: i32,
+        op: i32,
+        diag: i32,
+        n: i32,
+        a: *const f64,
+        lda: i32,
+        x: *mut f64,
+        ix: i32,
+    );
+    fn cblas_dtbsv(
+        layout: i32,
+        uplo: i32,
+        op: i32,
+        diag: i32,
+        n: i32,
+        bandwidth: i32,
+        a: *const f64,
+        lda: i32,
+        x: *mut f64,
+        ix: i32,
+    );
+    fn cblas_dger(
+        layout: i32,
+        m: i32,
+        n: i32,
+        alpha: f64,
+        x: *const f64,
+        ix: i32,
+        y: *const f64,
+        iy: i32,
+        a: *mut f64,
+        lda: i32,
+    );
+    fn cblas_zgerc(
+        layout: i32,
+        m: i32,
+        n: i32,
+        alpha: *const Complex64,
+        x: *const Complex64,
+        ix: i32,
+        y: *const Complex64,
+        iy: i32,
+        a: *mut Complex64,
+        lda: i32,
+    );
+    fn cblas_zhemv(
+        layout: i32,
+        uplo: i32,
+        n: i32,
+        alpha: *const Complex64,
+        a: *const Complex64,
+        lda: i32,
+        x: *const Complex64,
+        ix: i32,
+        beta: *const Complex64,
+        y: *mut Complex64,
+        iy: i32,
+    );
 }
+
+macro_rules! declare_gbmv {
+    ($function:ident, $scalar:ty, $coefficient:ty) => {
+        extern "C" {
+            fn $function(
+                layout: i32,
+                trans: i32,
+                m: i32,
+                n: i32,
+                kl: i32,
+                ku: i32,
+                alpha: $coefficient,
+                a: *const $scalar,
+                lda: i32,
+                x: *const $scalar,
+                ix: i32,
+                beta: $coefficient,
+                y: *mut $scalar,
+                iy: i32,
+            );
+        }
+    };
+}
+
+declare_gbmv!(cblas_sgbmv, f32, f32);
+declare_gbmv!(cblas_dgbmv, f64, f64);
+declare_gbmv!(cblas_cgbmv, Complex32, *const Complex32);
+declare_gbmv!(cblas_zgbmv, Complex64, *const Complex64);
+
+macro_rules! declare_syrk {
+    ($function:ident, $scalar:ty, $coefficient:ty) => {
+        extern "C" {
+            fn $function(
+                layout: i32,
+                uplo: i32,
+                trans: i32,
+                n: i32,
+                k: i32,
+                alpha: $coefficient,
+                a: *const $scalar,
+                lda: i32,
+                beta: $coefficient,
+                c: *mut $scalar,
+                ldc: i32,
+            );
+        }
+    };
+}
+
+declare_syrk!(cblas_ssyrk, f32, f32);
+declare_syrk!(cblas_csyrk, Complex32, *const Complex32);
+declare_syrk!(cblas_zsyrk, Complex64, *const Complex64);
 
 fn trans(op: Transpose) -> i32 {
     match op {
@@ -164,6 +255,8 @@ trait Value: MatrixScalar + Copy + Debug {
     fn close(got: Self, expected: Self) -> bool;
     fn open_gemm(call: &Product<'_, Self>, out: &mut [Self]);
     fn open_gemv(case: &Case, options: GemvOptions<Self>, a: &[Self], x: &[Self], y: &mut [Self]);
+    fn open_gbmv(case: &Case, a: &[Self], x: &[Self], y: &mut [Self]);
+    fn open_syrk(case: &Case, a: &[Self], c: &mut [Self]);
 
     fn cpu_gemv(
         ctx: &Context,
@@ -216,7 +309,7 @@ impl<T: Value> Product<'_, T> {
 // Each precision uses the corresponding CBLAS ABI. Complex scalar
 // coefficients are passed by address, and Complex32/64 have C layout.
 macro_rules! open_kernels {
-    ($gemm:path, $gemv:path, $arg:expr) => {
+    ($gemm:path, $gemv:path, $gbmv:path, $syrk:path, $arg:expr) => {
         fn open_gemm(call: &Product<'_, Self>, c: &mut [Self]) {
             let Product {
                 a,
@@ -269,6 +362,47 @@ macro_rules! open_kernels {
                 );
             }
         }
+        fn open_gbmv(case: &Case, a: &[Self], x: &[Self], y: &mut [Self]) {
+            let alpha = Self::one();
+            let beta = Self::zero();
+            unsafe {
+                $gbmv(
+                    ROW,
+                    trans(case.ta),
+                    case.m as i32,
+                    case.n as i32,
+                    case.k as i32,
+                    case.k as i32,
+                    $arg(&alpha),
+                    a.as_ptr(),
+                    (2 * case.k + 1 + case.pad) as i32,
+                    x.as_ptr(),
+                    1,
+                    $arg(&beta),
+                    y.as_mut_ptr(),
+                    1,
+                );
+            }
+        }
+        fn open_syrk(case: &Case, a: &[Self], c: &mut [Self]) {
+            let alpha = Self::one();
+            let beta = Self::zero();
+            unsafe {
+                $syrk(
+                    ROW,
+                    UPPER,
+                    NO_TRANS,
+                    case.m as i32,
+                    case.k as i32,
+                    $arg(&alpha),
+                    a.as_ptr(),
+                    (case.k + case.pad) as i32,
+                    $arg(&beta),
+                    c.as_mut_ptr(),
+                    (case.m + case.pad) as i32,
+                );
+            }
+        }
     };
 }
 macro_rules! cpu_metal {
@@ -293,7 +427,13 @@ impl Value for f32 {
     fn close(got: Self, expected: Self) -> bool {
         got == expected || (got - expected).abs() <= 0.0005 * (1. + expected.abs())
     }
-    open_kernels!(ffi::cblas_sgemm, cblas_sgemv, |x: &f32| *x);
+    open_kernels!(
+        ffi::cblas_sgemm,
+        cblas_sgemv,
+        cblas_sgbmv,
+        cblas_ssyrk,
+        |x: &f32| *x
+    );
     fn prepare<'a>(ctx: &MetalWorkspace, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
         ctx.prepare_rhs(b)
     }
@@ -346,7 +486,13 @@ impl Value for f64 {
     fn close(got: Self, expected: Self) -> bool {
         got == expected || (got - expected).abs() <= 1e-10 * (1. + expected.abs())
     }
-    open_kernels!(ffi::cblas_dgemm, cblas_dgemv, |x: &f64| *x);
+    open_kernels!(
+        ffi::cblas_dgemm,
+        cblas_dgemv,
+        cblas_dgbmv,
+        ffi::cblas_dsyrk,
+        |x: &f64| *x
+    );
     cpu_metal!();
     fn cpu_gemv(
         ctx: &Context,
@@ -371,7 +517,7 @@ impl Value for f64 {
     }
 }
 macro_rules! complex {
-    ($ty:ty,$p:ty,$gemm:path,$gemv:path) => {
+    ($ty:ty,$p:ty,$gemm:path,$gemv:path,$gbmv:path,$syrk:path) => {
         impl Value for $ty {
             fn make(re: f64, im: f64) -> Self {
                 Self::new(re as $p, im as $p)
@@ -380,15 +526,32 @@ macro_rules! complex {
                 <$p as Value>::close(got.re, expected.re)
                     && <$p as Value>::close(got.im, expected.im)
             }
-            open_kernels!($gemm, $gemv, |x: &$ty| std::ptr::from_ref(x));
+            open_kernels!($gemm, $gemv, $gbmv, $syrk, |x: &$ty| std::ptr::from_ref(x));
             cpu_metal!();
         }
     };
 }
-complex!(Complex32, f32, ffi::cblas_cgemm, cblas_cgemv);
-complex!(Complex64, f64, ffi::cblas_zgemm, cblas_zgemv);
+complex!(
+    Complex32,
+    f32,
+    ffi::cblas_cgemm,
+    cblas_cgemv,
+    cblas_cgbmv,
+    cblas_csyrk
+);
+complex!(
+    Complex64,
+    f64,
+    ffi::cblas_zgemm,
+    cblas_zgemv,
+    cblas_zgbmv,
+    cblas_zsyrk
+);
 
 fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
+    if case.batch > 0 {
+        return gemm_batch::<V>(runner, case, data);
+    }
     let (ar, ac) = shape(case.m, case.k, case.ta);
     let (br, bc) = shape(case.k, case.n, case.tb);
     let a: Vec<_> = (0..case.blocks)
@@ -407,7 +570,9 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     let setup = prepared
         .as_ref()
         .map_or(0., |_| start.elapsed().as_secs_f64() * 1e6);
-    let (alpha, beta) = if case.scaled {
+    let (alpha, beta) = if case.accumulate {
+        (V::one(), V::one())
+    } else if case.scaled {
         (V::make(0.75, 0.), V::make(-0.25, 0.))
     } else {
         (V::make(1., 0.), V::make(0., 0.))
@@ -421,7 +586,7 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     runner.compare(
         case,
         &out,
-        false,
+        case.accumulate || case.scaled,
         case.blocks,
         setup,
         V::close,
@@ -444,6 +609,40 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
             }
         },
     );
+}
+
+fn gemm_batch<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
+    let (m, n, k) = (case.m, case.n, case.k);
+    let a = data.vec::<V>(case.batch * m * k);
+    let b = data.vec::<V>(case.batch * k * n);
+    let seed = vec![V::zero(); case.batch * m * n];
+    let products: Vec<_> = a
+        .chunks_exact(m * k)
+        .zip(b.chunks_exact(k * n))
+        .map(|(a, b)| Product {
+            a,
+            b,
+            av: MatrixRef::new(a, m, k).unwrap(),
+            bv: MatrixRef::new(b, k, n).unwrap(),
+            case,
+            options: GemmOptions::default(),
+        })
+        .collect();
+    runner.compare(case, &seed, false, 1, 0., V::close, |ctx, mode, out, _| {
+        // Each independent problem has the same shape and dispatch choice.
+        let mut route = Route::Portable;
+        for (product, c) in products.iter().zip(out.chunks_exact_mut(m * n)) {
+            route = match mode {
+                Backend::OpenBlas => {
+                    V::open_gemm(product, c);
+                    Route::OpenBlas
+                }
+                Backend::Metal => V::metal(product, ctx, c, None),
+                _ => product.cpu(ctx, mode, c),
+            };
+        }
+        route
+    });
 }
 
 fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
@@ -470,7 +669,7 @@ fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     runner.compare(
         case,
         &y,
-        false,
+        case.scaled,
         case.blocks,
         0.,
         V::close,
@@ -485,96 +684,60 @@ fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     );
 }
 
-macro_rules! vectors {
-    ($name:ident,$ty:ty,$axpy:path,$dot:path,$norm:path,$copy:path) => {
-        fn $name(runner: &mut Runner, case: &Case, data: &mut Data) {
-            let len = case.m;
-            let inc = case.inc;
-            let last = (len - 1) * inc.unsigned_abs();
-            let start = if inc < 0 { last } else { 0 };
-            let x = data.vec::<$ty>(last + 1);
-            let y = data.vec::<$ty>(last + 1);
-            let xs = Strided::new(&x, start, inc, len).unwrap();
-            let ys = Strided::new(&y, start, inc, len).unwrap();
-            let (n, step) = (len as i32, inc as i32);
-            let is_scalar = matches!(case.op, Op::Dot | Op::Norm);
-            let seed = if is_scalar { &y[..1] } else { &y };
-            runner.compare(
-                case,
-                seed,
-                case.op == Op::Axpy,
-                1,
-                0.,
-                <$ty>::close,
-                |_, mode, out, _| {
-                    if mode == Backend::OpenBlas {
-                        unsafe {
-                            match case.op {
-                                Op::Axpy => $axpy(n, 0.5, x.as_ptr(), step, out.as_mut_ptr(), step),
-                                Op::Copy => $copy(n, x.as_ptr(), step, out.as_mut_ptr(), step),
-                                Op::Dot => out[0] = $dot(n, x.as_ptr(), step, y.as_ptr(), step),
-                                Op::Norm => out[0] = $norm(n, x.as_ptr(), step),
-                                _ => unreachable!(),
-                            }
-                        }
-                        Route::OpenBlas
-                    } else {
-                        match (case.op, inc) {
-                            (Op::Axpy, 1) => out.add_scaled(0.5, black_box(&x)).unwrap(),
-                            (Op::Copy, 1) => out.copy_from_slice(black_box(&x)),
-                            (Op::Dot, 1) => {
-                                out[0] = black_box(x.as_slice())
-                                    .dot(black_box(y.as_slice()))
-                                    .unwrap()
-                            }
-                            (Op::Norm, 1) => out[0] = black_box(x.as_slice()).norm(),
-                            (Op::Axpy, _) => StridedMut::new(out, start, inc, len)
-                                .unwrap()
-                                .add_scaled(0.5, &xs)
-                                .unwrap(),
-                            (Op::Copy, _) => StridedMut::new(out, start, inc, len)
-                                .unwrap()
-                                .copy_from(&xs)
-                                .unwrap(),
-                            (Op::Dot, _) => out[0] = black_box(&xs).dot(black_box(&ys)).unwrap(),
-                            (Op::Norm, _) => out[0] = black_box(&xs).norm(),
-                            _ => unreachable!(),
-                        }
-                        Route::Portable
-                    }
-                },
-            );
+fn gbmv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
+    let (m, n, k) = (case.m, case.n, case.k);
+    let width = 2 * k + 1;
+    let a = data.matrix::<V>(m, width, case.pad);
+    let av = MatrixRef::with_stride(&a, m, width, width + case.pad).unwrap();
+    let (y_len, x_len) = shape(m, n, case.ta);
+    let x = data.vec::<V>(x_len);
+    let y = data.vec::<V>(y_len);
+    runner.compare(case, &y, false, 1, 0., V::close, |_, mode, out, _| {
+        if mode == Backend::OpenBlas {
+            V::open_gbmv(case, &a, &x, out);
+            Route::OpenBlas
+        } else {
+            level2::gbmv(case.ta, V::one(), av, n, k, k, &x, V::zero(), out).unwrap();
+            Route::Portable
         }
-    };
+    });
 }
-vectors!(
-    vectors_f32,
-    f32,
-    cblas_saxpy,
-    cblas_sdot,
-    cblas_snrm2,
-    cblas_scopy
-);
-vectors!(
-    vectors_f64,
-    f64,
-    cblas_daxpy,
-    cblas_ddot,
-    cblas_dnrm2,
-    cblas_dcopy
-);
+
+fn syrk<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
+    let (n, k, pad) = (case.m, case.k, case.pad);
+    let a = data.matrix::<V>(n, k, pad);
+    let av = MatrixRef::with_stride(&a, n, k, k + pad).unwrap();
+    let c = data.matrix::<V>(n, n, pad);
+    runner.compare(case, &c, false, 1, 0., V::close, |_, mode, out, _| {
+        if mode == Backend::OpenBlas {
+            V::open_syrk(case, &a, out);
+            Route::OpenBlas
+        } else {
+            let cv = MatrixMut::with_stride(out, n, n, n + pad).unwrap();
+            level3::syrk(V::one(), av, N, Triangle::Upper, V::zero(), cv).unwrap();
+            Route::Portable
+        }
+    });
+}
 
 fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
     let Case {
         m, n, k, pad, op, ..
     } = *case;
     let a_cols = match op {
-        Op::Gbmv => 2 * k + 1,
-        Op::Syrk => k,
+        Op::Tbsv => k + 1,
+        Op::Syr2k => k,
         _ => m,
     };
     let mut a = data.matrix::<f64>(m, a_cols, pad);
-    if matches!(op, Op::Trsv | Op::Trmm | Op::Trsm) {
+    if op == Op::Tbsv {
+        for row in a.chunks_exact_mut(a_cols + pad) {
+            row[0] = 1.5;
+            for value in &mut row[1..a_cols] {
+                *value *= 0.5 / a_cols as f64;
+            }
+        }
+    } else if matches!(op, Op::Trmv | Op::Trsv | Op::Trmm | Op::Trsm) {
         for (i, row) in a.chunks_exact_mut(a_cols + pad).enumerate() {
             for v in &mut row[i + 1..m] {
                 *v *= 0.5 / m as f64;
@@ -583,25 +746,32 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
         }
     }
     let av = MatrixRef::with_stride(&a, m, a_cols, a_cols + pad).unwrap();
-    let matrix_output = case.level() == 3;
-    let out_cols = if op == Op::Syrk { m } else { n };
+    let matrix_output = case.level() == 3 || op == Op::Ger;
+    let out_cols = if op == Op::Syr2k { m } else { n };
     let out = if matrix_output {
         data.matrix::<f64>(m, out_cols, pad)
     } else {
         data.vec::<f64>(m)
     };
     let x = data.vec::<f64>(m);
-    let b = data.matrix::<f64>(m, n, pad);
-    let bv = MatrixRef::with_stride(&b, m, n, n + pad).unwrap();
+    let y = (op == Op::Ger).then(|| data.vec::<f64>(n));
+    let b_cols = if op == Op::Syr2k { k } else { n };
+    let b = matches!(op, Op::Symm | Op::Syr2k).then(|| data.matrix::<f64>(m, b_cols, pad));
+    let bv = b
+        .as_ref()
+        .map(|b| MatrixRef::with_stride(b, m, b_cols, b_cols + pad).unwrap());
     let (m, n, k, lda, ldb, ldc) = (
         m as i32,
         n as i32,
         k as i32,
         (a_cols + pad) as i32,
-        (n + pad) as i32,
+        (b_cols + pad) as i32,
         (out_cols + pad) as i32,
     );
-    let reset = matches!(op, Op::Trsv | Op::Trmm | Op::Trsm);
+    let reset = matches!(
+        op,
+        Op::Ger | Op::Trmv | Op::Trsv | Op::Tbsv | Op::Trmm | Op::Trsm
+    );
     runner.compare(case, &out, reset, 1, 0., f64::close, |_, mode, out, _| {
         if mode == Backend::OpenBlas {
             unsafe {
@@ -619,26 +789,10 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                         out.as_mut_ptr(),
                         1,
                     ),
-                    Op::Gbmv => cblas_dgbmv(
-                        ROW,
-                        NO_TRANS,
-                        m,
-                        n,
-                        k,
-                        k,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        x.as_ptr(),
-                        1,
-                        0.,
-                        out.as_mut_ptr(),
-                        1,
-                    ),
                     Op::Trsv => cblas_dtrsv(
                         ROW,
                         UPPER,
-                        NO_TRANS,
+                        trans(case.ta),
                         NON_UNIT,
                         m,
                         a.as_ptr(),
@@ -646,7 +800,42 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                         out.as_mut_ptr(),
                         1,
                     ),
-                    Op::Syrk => ffi::cblas_dsyrk(
+                    Op::Trmv => cblas_dtrmv(
+                        ROW,
+                        UPPER,
+                        trans(case.ta),
+                        NON_UNIT,
+                        m,
+                        a.as_ptr(),
+                        lda,
+                        out.as_mut_ptr(),
+                        1,
+                    ),
+                    Op::Tbsv => cblas_dtbsv(
+                        ROW,
+                        UPPER,
+                        trans(case.ta),
+                        NON_UNIT,
+                        m,
+                        k,
+                        a.as_ptr(),
+                        lda,
+                        out.as_mut_ptr(),
+                        1,
+                    ),
+                    Op::Ger => cblas_dger(
+                        ROW,
+                        m,
+                        n,
+                        1.,
+                        x.as_ptr(),
+                        1,
+                        y.as_ref().unwrap().as_ptr(),
+                        1,
+                        out.as_mut_ptr(),
+                        ldc,
+                    ),
+                    Op::Syr2k => ffi::cblas_dsyr2k(
                         ROW,
                         UPPER,
                         NO_TRANS,
@@ -655,6 +844,8 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                         1.,
                         a.as_ptr(),
                         lda,
+                        b.as_ref().unwrap().as_ptr(),
+                        ldb,
                         0.,
                         out.as_mut_ptr(),
                         ldc,
@@ -668,7 +859,7 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                         1.,
                         a.as_ptr(),
                         lda,
-                        b.as_ptr(),
+                        b.as_ref().unwrap().as_ptr(),
                         ldb,
                         0.,
                         out.as_mut_ptr(),
@@ -713,12 +904,12 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                 |out| MatrixMut::with_stride(out, m as usize, out_cols, ldc as usize).unwrap();
             match op {
                 Op::Symv => level2::symv(tri, 1., av, &x, 0., out),
-                Op::Gbmv => {
-                    level2::gbmv(N, 1., av, n as usize, k as usize, k as usize, &x, 0., out)
-                }
-                Op::Trsv => level2::trsv(tri, N, diag, av, out),
-                Op::Syrk => level3::syrk(1., av, N, tri, 0., output(out)),
-                Op::Symm => level3::symm(1., av, bv, Side::Left, tri, 0., output(out)),
+                Op::Trsv => level2::trsv(tri, case.ta, diag, av, out),
+                Op::Trmv => level2::trmv(tri, case.ta, diag, av, out),
+                Op::Tbsv => level2::tbsv(tri, case.ta, diag, av, k as usize, out),
+                Op::Ger => level2::ger(1., &x, y.as_ref().unwrap(), output(out)),
+                Op::Syr2k => level3::syr2k(1., av, bv.unwrap(), N, tri, 0., output(out)),
+                Op::Symm => level3::symm(1., av, bv.unwrap(), Side::Left, tri, 0., output(out)),
                 Op::Trmm => level3::trmm(1., av, N, Side::Left, tri, diag, output(out)),
                 Op::Trsm => level3::trsm(1., av, N, Side::Left, tri, diag, output(out)),
                 _ => unreachable!(),
@@ -729,45 +920,136 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
     });
 }
 
-fn herk(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let (m, k) = (case.m, case.k);
-    let a = data.matrix::<Complex64>(m, k, 0);
-    let av = MatrixRef::new(&a, m, k).unwrap();
-    let y = data.matrix::<Complex64>(m, m, 0);
+fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
+    use Op::{Gerc, Hemm, Hemv, Her2k, Herk};
+    type C = Complex64;
+    let (m, n, k) = (case.m, case.n, case.k);
+    let a_cols = if matches!(case.op, Herk | Her2k) {
+        k
+    } else {
+        m
+    };
+    let a = data.matrix::<C>(m, a_cols, 0);
+    let av = MatrixRef::new(&a, m, a_cols).unwrap();
+    let c_cols = if matches!(case.op, Hemm | Gerc) { n } else { m };
+    let seed = if case.op == Hemv {
+        data.vec::<C>(m)
+    } else {
+        data.matrix::<C>(m, c_cols, 0)
+    };
+    let (x, y) = if matches!(case.op, Hemv | Gerc) {
+        (data.vec::<C>(m), data.vec::<C>(n))
+    } else {
+        (vec![], vec![])
+    };
+    let b_cols = if case.op == Her2k { k } else { n };
+    let b = matches!(case.op, Hemm | Her2k).then(|| data.matrix::<C>(m, b_cols, 0));
+    let bv = b.as_ref().map(|b| MatrixRef::new(b, m, b_cols).unwrap());
+    let (mi, ni, ki, lda, ldb, ldc) = (
+        m as i32,
+        n as i32,
+        k as i32,
+        a_cols as i32,
+        b_cols as i32,
+        c_cols as i32,
+    );
+    let one = C::one();
+    let alpha = C::new(0.75, 0.125);
+    let zero = C::zero();
     runner.compare(
         case,
-        &y,
-        false,
+        &seed,
+        case.op == Gerc,
         1,
         0.,
-        Complex64::close,
+        C::close,
         |_, mode, out, _| {
             if mode == Backend::OpenBlas {
                 unsafe {
-                    ffi::cblas_zherk(
-                        ROW,
-                        UPPER,
-                        NO_TRANS,
-                        m as i32,
-                        k as i32,
-                        1.,
-                        a.as_ptr(),
-                        k as i32,
-                        0.,
-                        out.as_mut_ptr(),
-                        m as i32,
-                    );
+                    match case.op {
+                        Hemv => cblas_zhemv(
+                            ROW,
+                            UPPER,
+                            mi,
+                            &one,
+                            a.as_ptr(),
+                            lda,
+                            x.as_ptr(),
+                            1,
+                            &zero,
+                            out.as_mut_ptr(),
+                            1,
+                        ),
+                        Gerc => cblas_zgerc(
+                            ROW,
+                            mi,
+                            ni,
+                            &alpha,
+                            x.as_ptr(),
+                            1,
+                            y.as_ptr(),
+                            1,
+                            out.as_mut_ptr(),
+                            ldc,
+                        ),
+                        Hemm => ffi::cblas_zhemm(
+                            ROW,
+                            LEFT,
+                            UPPER,
+                            mi,
+                            ni,
+                            &one,
+                            a.as_ptr(),
+                            lda,
+                            b.as_ref().unwrap().as_ptr(),
+                            ldb,
+                            &zero,
+                            out.as_mut_ptr(),
+                            ldc,
+                        ),
+                        Herk => ffi::cblas_zherk(
+                            ROW,
+                            UPPER,
+                            NO_TRANS,
+                            mi,
+                            ki,
+                            1.,
+                            a.as_ptr(),
+                            lda,
+                            0.,
+                            out.as_mut_ptr(),
+                            ldc,
+                        ),
+                        Her2k => ffi::cblas_zher2k(
+                            ROW,
+                            UPPER,
+                            NO_TRANS,
+                            mi,
+                            ki,
+                            &alpha,
+                            a.as_ptr(),
+                            lda,
+                            b.as_ref().unwrap().as_ptr(),
+                            ldb,
+                            0.,
+                            out.as_mut_ptr(),
+                            ldc,
+                        ),
+                        _ => unreachable!(),
+                    }
                 }
                 Route::OpenBlas
             } else {
-                level3::herk(
-                    1.,
-                    av,
-                    N,
-                    Triangle::Upper,
-                    0.,
-                    MatrixMut::new(out, m, m).unwrap(),
-                )
+                let tri = Triangle::Upper;
+                let output = |out| MatrixMut::new(out, m, c_cols).unwrap();
+                match case.op {
+                    Hemv => level2::hemv(tri, one, av, &x, zero, out),
+                    Gerc => level2::gerc(alpha, &x, &y, output(out)),
+                    Hemm => level3::hemm(one, av, bv.unwrap(), Side::Left, tri, zero, output(out)),
+                    Herk => level3::herk(1., av, N, tri, 0., output(out)),
+                    Her2k => level3::her2k(alpha, av, bv.unwrap(), N, tri, 0., output(out)),
+                    _ => unreachable!(),
+                }
                 .unwrap();
                 Route::Portable
             }
@@ -791,9 +1073,16 @@ pub fn run(runner: &mut Runner, case: &Case) {
         (Op::Gemv, Precision::D) => gemv::<f64>(runner, case, &mut data),
         (Op::Gemv, Precision::C) => gemv::<Complex32>(runner, case, &mut data),
         (Op::Gemv, Precision::Z) => gemv::<Complex64>(runner, case, &mut data),
-        (Op::Herk, Precision::Z) => herk(runner, case, &mut data),
-        (_, Precision::S) => vectors_f32(runner, case, &mut data),
-        (_, Precision::D) if case.level() == 1 => vectors_f64(runner, case, &mut data),
+        (Op::Gbmv, Precision::S) => gbmv::<f32>(runner, case, &mut data),
+        (Op::Gbmv, Precision::D) => gbmv::<f64>(runner, case, &mut data),
+        (Op::Gbmv, Precision::C) => gbmv::<Complex32>(runner, case, &mut data),
+        (Op::Gbmv, Precision::Z) => gbmv::<Complex64>(runner, case, &mut data),
+        (Op::Syrk, Precision::S) => syrk::<f32>(runner, case, &mut data),
+        (Op::Syrk, Precision::D) => syrk::<f64>(runner, case, &mut data),
+        (Op::Syrk, Precision::C) => syrk::<Complex32>(runner, case, &mut data),
+        (Op::Syrk, Precision::Z) => syrk::<Complex64>(runner, case, &mut data),
+        (_, Precision::Z) if case.level() > 1 => structured_complex(runner, case, &mut data),
+        (_, _) if case.level() == 1 => vector_kernels::run(runner, case, &mut data),
         (_, Precision::D) => structured(runner, case, &mut data),
         _ => unreachable!(),
     }

@@ -1,10 +1,10 @@
 # Cache, TLB, and hotspot profiling on Apple M4
 
 The profiling run reuses the benchmark's fixture definitions, seed,
-one-worker limit, and four public backend paths. The 203 Large fixtures
-include all Small and Medium fixtures. CPU Counters records every fixture
-in each backend. A separate Metal System Trace records the FP32 fixtures
-that used the GPU in the original performance run.
+one-worker limit, and four public backend paths. The historical capture
+covered 203 Large BLAS fixtures. CPU Counters replays the exact BLAS case
+IDs from the chosen baseline in each backend. A separate Metal System
+Trace records the FP32 fixtures that used the GPU in that baseline.
 
 The benchmark validates and warms operands before emitting a named
 signpost. Each signposted interval covers only repeated public calls

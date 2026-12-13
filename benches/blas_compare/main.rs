@@ -4,6 +4,8 @@ use std::ffi::CStr;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +13,9 @@ mod cases;
 #[path = "../support/level3_ffi.rs"]
 mod ffi;
 mod kernels;
+mod lapack_cases;
 mod profile;
+mod workflows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -40,6 +44,9 @@ enum Route {
     Portable = 2,
     Sme = 4,
     Gpu = 8,
+    Lapacke = 16,
+    LapackSme = 32,
+    Mixed = 64,
 }
 impl Route {
     fn name(bits: u8) -> &'static str {
@@ -48,6 +55,8 @@ impl Route {
             2 => "portable",
             4 => "sme",
             8 => "gpu",
+            16 => "openblas-lapacke",
+            32 => "portable+sme",
             _ => "mixed",
         }
     }
@@ -70,25 +79,55 @@ struct Options {
     tier: usize,
     time: Duration,
     rounds: usize,
+    explicit_rounds: bool,
     backends: Vec<Backend>,
     filter: Vec<String>,
+    exact_cases: Vec<String>,
     out: Option<PathBuf>,
     seed: u64,
+    order_seed: u64,
+    timing: Timing,
+    scaling: bool,
+    workers: NonZeroUsize,
     list: bool,
     profile_ms: Option<u64>,
+    blas_only: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timing {
+    Routine,
+    IncludeReset,
+}
+
+impl Timing {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Routine => "routine",
+            Self::IncludeReset => "include-reset",
+        }
+    }
+}
+
 impl Options {
     fn parse() -> Option<Self> {
         let mut options = Self {
             tier: 0,
             time: Duration::ZERO,
             rounds: 0,
+            explicit_rounds: false,
             backends: Vec::new(),
             filter: Vec::new(),
+            exact_cases: Vec::new(),
             out: None,
             seed: 20261212,
+            order_seed: 20261212,
+            timing: Timing::Routine,
+            scaling: false,
+            workers: NonZeroUsize::MIN,
             list: false,
             profile_ms: None,
+            blas_only: false,
         };
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -108,7 +147,11 @@ impl Options {
                 "--seconds" => {
                     options.time = Duration::from_secs(value().parse().expect("positive seconds"))
                 }
-                "--rounds" => options.rounds = value().parse().expect("positive rounds"),
+                "--rounds" => {
+                    options.rounds = value().parse().expect("positive rounds");
+                    assert!(options.rounds > 0, "rounds must be positive");
+                    options.explicit_rounds = true;
+                }
                 "--profile-ms" => {
                     let ms = value().parse().expect("positive milliseconds");
                     assert!(ms > 0, "profiling duration must be positive");
@@ -125,31 +168,95 @@ impl Options {
                     }
                 }
                 "--case" => options.filter.push(value()),
+                "--case-id" => options.exact_cases.push(value()),
+                "--case-file" => {
+                    let path = value();
+                    let contents = fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("cannot read case list {path}: {error}"));
+                    let before = options.exact_cases.len();
+                    options.exact_cases.extend(
+                        contents
+                            .lines()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                    );
+                    assert!(
+                        options.exact_cases.len() > before,
+                        "case list {path} is empty"
+                    );
+                }
                 "--out" => options.out = Some(value().into()),
+                "--blas-only" => options.blas_only = true,
                 "--seed" => options.seed = value().parse().expect("integer seed"),
+                "--order-seed" => options.order_seed = value().parse().expect("integer order seed"),
+                "--timing" => {
+                    options.timing = match value().as_str() {
+                        "routine" => Timing::Routine,
+                        "include-reset" => Timing::IncludeReset,
+                        other => panic!("unknown timing mode {other}"),
+                    }
+                }
+                "--scaling" => options.scaling = true,
+                "--threads" => {
+                    options.workers = value().parse().expect("positive CPU worker count")
+                }
                 "--list" => options.list = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_compare [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N] [--rounds N] [--seed N] [--list]\n  [--backend openblas|portable|native|metal ...] [--case SUBSTRING ...]\n  [--profile-ms N with exactly one --backend and the signpost library]");
+                    println!("blas_compare [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N] [--rounds N] [--seed N] [--order-seed N] [--list] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
             }
         }
-        if options.time.is_zero() {
-            options.time = Duration::from_secs([600, 1800, 3600][options.tier]);
-        }
         if options.rounds == 0 {
             options.rounds = [5, 7, 9][options.tier];
         }
         if options.backends.is_empty() {
-            options.backends = Backend::ALL.to_vec();
+            options.backends = Backend::ALL
+                .into_iter()
+                .filter(|&mode| !options.scaling || mode != Backend::Metal)
+                .collect();
         }
+        assert!(
+            options.workers.get() == 1 || options.scaling,
+            "multiple CPU workers require --scaling, which selects GEMM cases"
+        );
+        assert!(
+            !options.scaling || !options.backends.contains(&Backend::Metal),
+            "--scaling compares the three CPU arms"
+        );
+        assert!(
+            options.workers.get() == 1 || cfg!(feature = "threading"),
+            "multiple CPU workers require the threading feature"
+        );
         assert!(
             options.profile_ms.is_none() || options.backends.len() == 1,
             "--profile-ms requires exactly one selected backend"
         );
         Some(options)
+    }
+
+    fn budgets(&self, blas: bool, lapack: bool, workflow: bool) -> [Duration; 3] {
+        let base = Duration::from_secs([600, 1800, 3600][self.tier]);
+        let mut weights = match (lapack, workflow) {
+            (true, true) => [25, 4, 1],
+            (true, false) => [25, 5, 0],
+            (false, true) => [25, 0, 5],
+            (false, false) => [25, 0, 0],
+        };
+        if !blas {
+            weights[0] = 0;
+        }
+        if self.time.is_zero() {
+            return weights.map(|weight| (base / 25) * weight);
+        }
+        let total: u32 = weights.iter().sum();
+        let mut budgets = weights.map(|weight| (self.time / total) * weight);
+        let first = weights.iter().position(|&weight| weight != 0).unwrap();
+        budgets[first] += self.time - budgets.iter().sum::<Duration>();
+        budgets
     }
 }
 
@@ -181,6 +288,8 @@ struct Runner {
     options: Options,
     ctx: Context,
     start: Instant,
+    phase_start: Instant,
+    phase_budget: Duration,
     remaining: usize,
     raw: BufWriter<File>,
     summary: BufWriter<File>,
@@ -188,6 +297,13 @@ struct Runner {
     validation: BufWriter<File>,
     invalid: usize,
     profile: Option<profile::Profile>,
+}
+
+struct Workload<'a> {
+    id: &'a str,
+    level: &'a str,
+    work: f64,
+    unit: &'a str,
 }
 
 impl Runner {
@@ -204,7 +320,6 @@ impl Runner {
         let mut output = seed.to_vec();
         let mut reference = seed.to_vec();
         let modes = &self.options.backends;
-        let mut samples = vec![Vec::with_capacity(self.options.rounds); modes.len()];
         let mut valid = vec![true; modes.len()];
         // Every rotating buffer gets checked with a separate, identical seed.
         for variant in 0..variants {
@@ -252,16 +367,171 @@ impl Runner {
             self.remaining -= 1;
             return;
         }
+        let workload = Workload {
+            id: case.id(),
+            level: ["", "1", "2", "3"][usize::from(case.level())],
+            work: case.work,
+            unit: case.unit,
+        };
+        if copy && self.options.timing == Timing::Routine {
+            // Reset a bounded pool of destinations before timing a batch.
+            // This keeps per-call timer overhead out of small BLAS samples.
+            let row_bytes = std::mem::size_of_val(seed).max(1);
+            let batch_limit = ((8 << 20) / row_bytes).clamp(1, 128);
+            let mut outputs = vec![output; batch_limit];
+            self.measure_batches(
+                workload,
+                &valid,
+                setup_us,
+                &mut outputs,
+                batch_limit,
+                |_, _| {},
+                |ctx, mode, outputs, calls| {
+                    let count = calls.len();
+                    let outputs = &mut outputs[..count];
+                    for output in outputs.iter_mut() {
+                        output.copy_from_slice(black_box(seed));
+                    }
+                    let mut routes = 0;
+                    let start = Instant::now();
+                    for (i, output) in calls.zip(outputs) {
+                        routes |=
+                            call(ctx, mode, black_box(output.as_mut_slice()), i % variants) as u8;
+                        black_box(output);
+                    }
+                    (start.elapsed(), routes)
+                },
+            );
+            return;
+        }
+        self.measure(
+            workload,
+            &valid,
+            setup_us,
+            &mut output,
+            |output, _| {
+                output.copy_from_slice(black_box(seed));
+            },
+            |ctx, mode, output, i| {
+                if copy {
+                    output.copy_from_slice(black_box(seed));
+                }
+                let route = call(ctx, mode, black_box(output.as_mut_slice()), i % variants);
+                black_box(output);
+                route
+            },
+        );
+    }
+
+    fn measure<T>(
+        &mut self,
+        case: Workload<'_>,
+        valid: &[bool],
+        setup_us: f64,
+        state: &mut T,
+        start_sample: impl FnMut(&mut T, Backend),
+        mut call: impl FnMut(&mut Context, Backend, &mut T, usize) -> Route,
+    ) {
+        self.measure_batches(
+            case,
+            valid,
+            setup_us,
+            state,
+            65_536,
+            start_sample,
+            |ctx, mode, state, calls| {
+                let mut routes = 0;
+                let start = Instant::now();
+                for i in calls {
+                    routes |= call(ctx, mode, state, i) as u8;
+                }
+                (start.elapsed(), routes)
+            },
+        );
+    }
+
+    fn measure_with_prepare<T>(
+        &mut self,
+        case: Workload<'_>,
+        valid: &[bool],
+        setup_us: f64,
+        state: &mut T,
+        mut prepare: impl FnMut(&mut T, Backend, usize),
+        mut call: impl FnMut(&mut Context, Backend, &mut T, usize) -> Route,
+    ) {
+        if self.options.timing == Timing::IncludeReset {
+            self.measure(
+                case,
+                valid,
+                setup_us,
+                state,
+                |_, _| {},
+                |ctx, mode, state, i| {
+                    prepare(state, mode, i);
+                    call(ctx, mode, state, i)
+                },
+            );
+        } else {
+            self.measure_batches(
+                case,
+                valid,
+                setup_us,
+                state,
+                65_536,
+                |_, _| {},
+                |ctx, mode, state, calls| {
+                    let mut routes = 0;
+                    let mut elapsed = Duration::ZERO;
+                    for i in calls {
+                        prepare(state, mode, i);
+                        let start = Instant::now();
+                        routes |= call(ctx, mode, state, i) as u8;
+                        elapsed += start.elapsed();
+                    }
+                    (elapsed, routes)
+                },
+            );
+        }
+    }
+
+    fn measure_batches<T>(
+        &mut self,
+        case: Workload<'_>,
+        valid: &[bool],
+        setup_us: f64,
+        state: &mut T,
+        batch_limit: usize,
+        mut start_sample: impl FnMut(&mut T, Backend),
+        mut run_batch: impl FnMut(&mut Context, Backend, &mut T, Range<usize>) -> (Duration, u8),
+    ) {
+        let modes = &self.options.backends;
+        let measurement = if case.level == "workflow" {
+            "end-to-end"
+        } else {
+            self.options.timing.name()
+        };
+        let rounds = if case.level == "workflow" && !self.options.explicit_rounds {
+            self.options.rounds.min(5)
+        } else {
+            self.options.rounds
+        };
+        let mut samples = vec![Vec::with_capacity(rounds); modes.len()];
         let mut mode_order: Vec<_> = (0..modes.len()).filter(|&i| valid[i]).collect();
         let case_budget = self
-            .options
-            .time
-            .saturating_sub(self.start.elapsed())
+            .phase_budget
+            .saturating_sub(self.phase_start.elapsed())
             .as_secs_f64()
             / self.remaining as f64;
-        let seconds = case_budget / (mode_order.len().max(1) * self.options.rounds) as f64;
-        shuffle(&mut mode_order, self.options.seed ^ self.remaining as u64);
-        for round in 0..self.options.rounds {
+        let seconds = case_budget / mode_order.len().max(1) as f64 / rounds as f64;
+        let case_seed = case
+            .id
+            .bytes()
+            .fold(self.options.order_seed, |state, byte| {
+                (state ^ u64::from(byte)).wrapping_mul(1099511628211)
+            });
+        shuffle(&mut mode_order, case_seed);
+        let case_start = Instant::now();
+        for round in 0..rounds {
             // Rotate the starting backend and reverse alternate groups of rotations.
             for offset in 0..mode_order.len() {
                 let n = mode_order.len();
@@ -278,43 +548,48 @@ impl Runner {
                     routes: 0,
                 };
                 let mut batch = 1;
-                output.copy_from_slice(seed);
+                start_sample(state, mode);
                 let wall = Instant::now();
                 loop {
                     let start = Instant::now();
-                    for i in sample.calls..sample.calls + batch {
-                        if copy {
-                            output.copy_from_slice(black_box(seed));
-                        }
-                        let route = call(&mut self.ctx, mode, black_box(&mut output), i % variants);
-                        sample.routes |= route as u8;
-                        black_box(&output);
-                    }
-                    let elapsed = start.elapsed().as_secs_f64();
-                    sample.seconds += elapsed;
+                    let (timed, routes) = run_batch(
+                        &mut self.ctx,
+                        mode,
+                        state,
+                        sample.calls..sample.calls + batch,
+                    );
+                    let batch_wall = start.elapsed().as_secs_f64();
+                    sample.routes |= routes;
+                    sample.seconds += timed.as_secs_f64();
                     sample.calls += batch;
                     let remain = seconds - wall.elapsed().as_secs_f64();
-                    if remain <= 0. {
+                    if remain <= 0. && sample.seconds > 0. {
                         break;
                     }
-                    let desired = 0.005_f64.min(remain);
-                    batch = ((desired / (elapsed / batch as f64).max(1e-10)) as usize)
-                        .clamp(1, (batch * 8).min(65_536));
+                    let desired = remain.clamp(0., 0.005);
+                    batch = ((desired / (batch_wall / batch as f64).max(1e-10)) as usize)
+                        .clamp(1, (batch * 8).min(batch_limit));
                 }
                 samples[index].push(sample);
                 writeln!(
                     self.raw,
-                    "{},{},{},{},{},{},{:.3},{:.3}",
-                    case.id(),
+                    "{},{},{},{},{},{},{:.3},{:.3},{measurement},{},{:.6}",
+                    case.id,
                     round + 1,
                     mode.name(),
                     Route::name(sample.routes),
                     sample.calls,
                     sample.seconds,
                     sample.ns(),
-                    if mode == Backend::Metal { setup_us } else { 0. }
+                    if mode == Backend::Metal { setup_us } else { 0. },
+                    self.options.workers,
+                    wall.elapsed().as_secs_f64(),
                 )
                 .unwrap();
+            }
+            // Stop a time-limited case between complete backend rounds.
+            if !self.options.explicit_rounds && case_start.elapsed().as_secs_f64() >= case_budget {
+                break;
             }
         }
         let baseline = self
@@ -328,11 +603,12 @@ impl Runner {
             if group.is_empty() {
                 writeln!(
                     self.summary,
-                    "{},{},{},invalid,,0,,,,,{},,",
-                    case.id(),
-                    case.level(),
+                    "{},{},{},invalid,,0,,,,,{},,,{measurement},{}",
+                    case.id,
+                    case.level,
                     mode.name(),
-                    case.unit
+                    case.unit,
+                    self.options.workers,
                 )
                 .unwrap();
                 columns[column] = Some((String::new(), "invalid"));
@@ -342,7 +618,7 @@ impl Runner {
             let center = median(times.clone());
             let min = times.iter().copied().fold(f64::INFINITY, f64::min);
             let max = times.iter().copied().fold(0., f64::max);
-            let speedup = baseline.map(|i| {
+            let speedup = baseline.filter(|&i| !samples[i].is_empty()).map(|i| {
                 median(
                     samples[i]
                         .iter()
@@ -354,15 +630,16 @@ impl Runner {
             let rate = if case.work == 0. {
                 String::new()
             } else {
-                format!("{:.4}", case.work / center)
+                let scale = if case.unit == "problems/s" { 1e9 } else { 1. };
+                format!("{:.4}", scale * case.work / center)
             };
             let route = Route::name(group.iter().fold(0, |a, s| a | s.routes));
             columns[column] = Some((format!("{:.6}", center / 1000.), route));
             writeln!(
                 self.summary,
-                "{},{},{},ok,{},{},{:.3},{:.3},{:.3},{},{},{},{}",
-                case.id(),
-                case.level(),
+                "{},{},{},ok,{},{},{:.3},{:.3},{:.3},{},{},{},{},{measurement},{}",
+                case.id,
+                case.level,
                 mode.name(),
                 route,
                 group.len(),
@@ -372,16 +649,17 @@ impl Runner {
                 speedup.map(|v| format!("{v:.5}")).unwrap_or_default(),
                 case.unit,
                 rate,
-                if mode == Backend::Metal { setup_us } else { 0. }
+                if mode == Backend::Metal { setup_us } else { 0. },
+                self.options.workers,
             )
             .unwrap();
         }
-        write!(self.comparison, "{},{}", case.id(), case.level()).unwrap();
+        write!(self.comparison, "{},{}", case.id, case.level).unwrap();
         for column in columns {
             let (us, route) = column.unwrap_or_else(|| (String::new(), ""));
             write!(self.comparison, ",{us},{route}").unwrap();
         }
-        writeln!(self.comparison).unwrap();
+        writeln!(self.comparison, ",{measurement},{}", self.options.workers).unwrap();
         self.raw.flush().unwrap();
         self.summary.flush().unwrap();
         self.comparison.flush().unwrap();
@@ -389,7 +667,7 @@ impl Runner {
         self.remaining -= 1;
         eprintln!(
             "{} completed at {:.1}s ({} cases left)",
-            case.id(),
+            case.id,
             self.start.elapsed().as_secs_f64(),
             self.remaining
         );
@@ -400,21 +678,109 @@ fn main() {
     let Some(options) = Options::parse() else {
         return;
     };
+    let any_filter = !options.filter.is_empty() || !options.exact_cases.is_empty();
+    let selected = |id: &str| {
+        !any_filter
+            || options.filter.iter().any(|f| id.contains(f))
+            || options.exact_cases.iter().any(|f| f == id)
+    };
     let mut fixtures = cases::inventory(options.tier);
-    fixtures
-        .retain(|c| options.filter.is_empty() || options.filter.iter().any(|f| c.id().contains(f)));
-    assert!(!fixtures.is_empty(), "no matching cases");
-    shuffle(&mut fixtures, options.seed);
+    fixtures.retain(|case| {
+        if !selected(case.id()) {
+            return false;
+        }
+        if !options.scaling {
+            return true;
+        }
+        case.op == cases::Op::Gemm
+            && matches!(case.precision, cases::Precision::S | cases::Precision::D)
+            && !case.prepared
+            && case.batch == 0
+            && (any_filter
+                || (case.m == case.n
+                    && case.n == case.k
+                    && matches!(case.n, 512 | 1024 | 2048 | 4096)
+                    && case.ta == blas_rust::Transpose::None
+                    && case.tb == blas_rust::Transpose::None
+                    && case.pad == 0
+                    && case.blocks == 1
+                    && !case.scaled
+                    && !case.accumulate))
+    });
+    let blas_only = options.blas_only || options.profile_ms.is_some() || options.scaling;
+    let mut lapack = if blas_only {
+        Vec::new()
+    } else {
+        lapack_cases::inventory(options.tier)
+    };
+    lapack.retain(|case| selected(&case.id));
+    let mut application = if blas_only {
+        Vec::new()
+    } else {
+        workflows::inventory(options.tier)
+    };
+    application.retain(|case| selected(case.id()));
+    if !options.exact_cases.is_empty() {
+        let ids: std::collections::HashSet<_> = fixtures
+            .iter()
+            .map(cases::Case::id)
+            .chain(lapack.iter().map(|case| case.id.as_str()))
+            .chain(application.iter().map(workflows::Case::id))
+            .collect();
+        for id in &options.exact_cases {
+            assert!(
+                ids.contains(id.as_str()),
+                "case {id} is unavailable in this tier and mode"
+            );
+        }
+    }
+    assert!(
+        !fixtures.is_empty() || !lapack.is_empty() || !application.is_empty(),
+        "no matching cases"
+    );
+    shuffle(&mut fixtures, options.order_seed);
+    shuffle(&mut lapack, options.order_seed);
+    shuffle(&mut application, options.order_seed);
     if options.list {
         for case in fixtures {
             println!("{}", case.id());
         }
+        for case in lapack {
+            println!("{}", case.id);
+        }
+        for case in application {
+            println!("{}", case.id());
+        }
         return;
     }
+    let [blas_budget, lapack_budget, workflow_budget] = options.budgets(
+        !fixtures.is_empty(),
+        !lapack.is_empty(),
+        !application.is_empty(),
+    );
+    let case_count = fixtures.len() + lapack.len() + application.len();
     let start = Instant::now();
+    let (portable, native) = (GemmWorkspace::portable(), GemmWorkspace::prefer_sme());
+    #[cfg(feature = "threading")]
+    let (portable, native) = {
+        let (mut portable, mut native) = (portable, native);
+        if options.workers.get() > 1 {
+            if options.backends.contains(&Backend::Portable) {
+                portable
+                    .set_num_threads(options.workers)
+                    .expect("initialize portable GEMM workers");
+            }
+            if options.backends.contains(&Backend::Native) {
+                native
+                    .set_num_threads(options.workers)
+                    .expect("initialize native GEMM workers");
+            }
+        }
+        (portable, native)
+    };
     let ctx = Context {
-        portable: GemmWorkspace::portable(),
-        native: GemmWorkspace::prefer_sme(),
+        portable,
+        native,
         metal: MetalWorkspace::new(),
         sme: blas_rust::sme::Sme::detect(),
     };
@@ -428,7 +794,9 @@ fn main() {
             "SME unavailable; select portable and/or openblas"
         );
     }
-    if options.backends.contains(&Backend::Metal) {
+    if (!fixtures.is_empty() || !application.is_empty())
+        && options.backends.contains(&Backend::Metal)
+    {
         assert!(
             ctx.metal.is_available(),
             "Metal unavailable; run with GPU access or select CPU backends"
@@ -436,18 +804,21 @@ fn main() {
     }
     let config = std::env::var("OPENBLAS_VERBOSE").unwrap_or_default();
     let (vendor, core, threads) = unsafe {
-        ffi::openblas_set_num_threads(1);
+        ffi::openblas_set_num_threads(
+            i32::try_from(options.workers.get()).expect("OpenBLAS worker count fits i32"),
+        );
         (
             CStr::from_ptr(ffi::openblas_get_config()).to_string_lossy(),
             CStr::from_ptr(kernels::openblas_get_corename()).to_string_lossy(),
             kernels::openblas_get_num_threads(),
         )
     };
-    assert_eq!(threads, 1, "OpenBLAS did not accept the one-worker limit");
+    assert_eq!(threads as usize, options.workers.get(), "OpenBLAS did not accept the requested worker limit. Use a thread-enabled build for --scaling --threads N.");
     assert!(
         !vendor.contains("USE64BITINT"),
         "the benchmark requires the 32-bit CBLAS integer ABI"
     );
+    let lapacke = (!lapack.is_empty() || !application.is_empty()).then(lapack_cases::Lapacke::open);
     let out = options.out.clone().unwrap_or_else(|| {
         PathBuf::from(format!(
             "target/blas-compare-{}",
@@ -461,6 +832,16 @@ fn main() {
         fs::create_dir_all(parent).unwrap();
     }
     fs::create_dir(&out).expect("output directory must be new");
+    let mut manifest = BufWriter::new(File::create(out.join("cases.txt")).unwrap());
+    for id in fixtures
+        .iter()
+        .map(cases::Case::id)
+        .chain(lapack.iter().map(|case| case.id.as_str()))
+        .chain(application.iter().map(workflows::Case::id))
+    {
+        writeln!(manifest, "{id}").unwrap();
+    }
+    manifest.flush().unwrap();
     let command_info = |program: &str, args: &[&str]| {
         std::process::Command::new(program)
             .args(args)
@@ -473,7 +854,7 @@ fn main() {
     let mut metadata = File::create(out.join("run.txt")).unwrap();
     writeln!(metadata, "arguments={:?}\ntier={}\ntarget_seconds={}\nrounds={}\nseed={}\ncase_count={}\nopenblas_config={}\nopenblas_core={}\nopenblas_threads={}\nopenblas_verbose={}\narchitecture={}\nos={}\nrevision={}\nrustc={}",
         env::args().skip(1).collect::<Vec<_>>(), ["small","medium","large"][options.tier],
-        options.time.as_secs(), options.rounds, options.seed, fixtures.len(), vendor, core, threads,
+        (blas_budget + lapack_budget + workflow_budget).as_secs_f64(), options.rounds, options.seed, case_count, vendor, core, threads,
         config, env::consts::ARCH, command_info("uname", &["-sr"]), command_info("git", &["rev-parse","HEAD"]),
         command_info("rustc", &["--version"])).unwrap();
     writeln!(
@@ -485,8 +866,55 @@ fn main() {
         env::var_os("RUSTFLAGS")
     )
     .unwrap();
+    writeln!(metadata, "blas_case_count={}\nlapack_case_count={}\nworkflow_case_count={}\nblas_target_seconds={}\nlapack_target_seconds={}\nworkflow_target_seconds={}",
+        fixtures.len(), lapack.len(), application.len(), blas_budget.as_secs_f64(), lapack_budget.as_secs_f64(), workflow_budget.as_secs_f64()).unwrap();
+    let image = lapack_cases::openblas_image();
+    if let Some(path) = image.to_str() {
+        let hash = command_info("shasum", &["-a", "256", path]);
+        writeln!(
+            metadata,
+            "openblas_image={path}\nopenblas_sha256={}",
+            hash.split_whitespace().next().unwrap_or_default()
+        )
+        .unwrap();
+    }
+    writeln!(
+        metadata,
+        "workflow_rounds={}\norder_seed={}\ntiming={}\ncpu_workers_requested={}\nscaling={}",
+        if options.explicit_rounds {
+            options.rounds
+        } else {
+            options.rounds.min(5)
+        },
+        options.order_seed,
+        if options.profile_ms.is_some() {
+            "profile-include-reset"
+        } else {
+            options.timing.name()
+        },
+        options.workers,
+        options.scaling
+    )
+    .unwrap();
+    if let Ok(flags) = env::var("OPENBLAS_BUILD_FLAGS") {
+        writeln!(metadata, "openblas_build_flags={flags:?}").unwrap();
+    }
+    writeln!(
+        metadata,
+        "load_start={:?}\nthermal_start={:?}",
+        command_info("sysctl", &["-n", "vm.loadavg"]),
+        command_info("pmset", &["-g", "therm"])
+    )
+    .unwrap();
     if let Ok(exe) = env::current_exe() {
         if let Some(exe) = exe.to_str() {
+            let hash = command_info("shasum", &["-a", "256", exe]);
+            writeln!(
+                metadata,
+                "benchmark_sha256={}",
+                hash.split_whitespace().next().unwrap_or_default()
+            )
+            .unwrap();
             for line in command_info("otool", &["-L", exe])
                 .lines()
                 .filter(|s| s.contains("openblas"))
@@ -501,11 +929,11 @@ fn main() {
     let mut validation = BufWriter::new(File::create(out.join("validation.tsv")).unwrap());
     writeln!(
         raw,
-        "case,round,backend,actual,calls,timed_seconds,ns_per_call,prepare_us"
+        "case,round,backend,actual,calls,timed_seconds,ns_per_call,prepare_us,timing,cpu_workers,wall_seconds"
     )
     .unwrap();
-    writeln!(summary,"case,level,backend,status,actual,rounds,median_ns,min_ns,max_ns,paired_speedup_vs_openblas,rate_unit,rate,prepare_us").unwrap();
-    writeln!(comparison,"case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,metal_us,metal_actual").unwrap();
+    writeln!(summary,"case,level,backend,status,actual,rounds,median_ns,min_ns,max_ns,paired_speedup_vs_openblas,rate_unit,rate,prepare_us,timing,cpu_workers").unwrap();
+    writeln!(comparison,"case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,metal_us,metal_actual,timing,cpu_workers").unwrap();
     writeln!(
         validation,
         "case\tbackend\tactual\tinput_variant\toutput_index\tactual_value\topenblas_value"
@@ -516,6 +944,8 @@ fn main() {
         options,
         ctx,
         start,
+        phase_start: start,
+        phase_budget: blas_budget,
         remaining: fixtures.len(),
         raw,
         summary,
@@ -527,16 +957,56 @@ fn main() {
     for case in fixtures {
         kernels::run(&mut runner, &case);
     }
+    let blas_elapsed = if blas_budget.is_zero() {
+        Duration::ZERO
+    } else {
+        start.elapsed()
+    };
+    let mut lapack_elapsed = Duration::ZERO;
+    let mut workflow_elapsed = Duration::ZERO;
+    if let Some(lapacke) = lapacke.as_ref() {
+        if !lapack.is_empty() {
+            runner.phase_start = if blas_budget.is_zero() {
+                start
+            } else {
+                Instant::now()
+            };
+            runner.phase_budget = lapack_budget;
+            runner.remaining = lapack.len();
+            for case in &lapack {
+                lapack_cases::run(&mut runner, case, lapacke);
+            }
+            lapack_elapsed = runner.phase_start.elapsed();
+        }
+        if !application.is_empty() {
+            runner.phase_start = if blas_budget.is_zero() && lapack_budget.is_zero() {
+                start
+            } else {
+                Instant::now()
+            };
+            runner.phase_budget = workflow_budget;
+            runner.remaining = application.len();
+            for case in &application {
+                workflows::run(&mut runner, case, lapacke);
+            }
+            workflow_elapsed = runner.phase_start.elapsed();
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
     writeln!(
         metadata,
-        "elapsed_seconds={:.6}\ninvalid_case_backend_pairs={}\nstatus=complete",
-        start.elapsed().as_secs_f64(),
-        runner.invalid
+        "elapsed_seconds={elapsed:.6}\nblas_elapsed_seconds={:.6}\nlapack_elapsed_seconds={:.6}\nworkflow_elapsed_seconds={:.6}\ninvalid_case_backend_pairs={}\nload_end={:?}\nthermal_end={:?}\nstatus=complete",
+        blas_elapsed.as_secs_f64(),
+        lapack_elapsed.as_secs_f64(),
+        workflow_elapsed.as_secs_f64(),
+        runner.invalid,
+        command_info("sysctl", &["-n", "vm.loadavg"]),
+        command_info("pmset", &["-g", "therm"]),
     )
     .unwrap();
     eprintln!(
         "Completed in {:.1}s with {} validation failures. Results in {}",
-        start.elapsed().as_secs_f64(),
+        elapsed,
         runner.invalid,
         out.display()
     );
