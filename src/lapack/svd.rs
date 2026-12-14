@@ -3,7 +3,7 @@
 use super::{filled_workspace, LapackError, LapackReal, LapackScalar};
 use crate::{
     level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, MatrixMut, MatrixRef,
-    MatrixScalar, Transpose, Vector,
+    MatrixScalar, Side, Transpose, Vector,
 };
 
 /// A real or complex scalar supported by the singular value routines.
@@ -18,11 +18,42 @@ pub trait SvdScalar: LapackScalar<Real: LapackReal> {
     fn svd_scale(self, factor: Self::Real) -> Self;
     #[doc(hidden)]
     fn svd_divide(self, divisor: Self::Real) -> Self;
+
+    #[doc(hidden)]
+    const SVD_TALL_QR: bool = false;
+
+    #[doc(hidden)]
+    fn svd_qr(_a: MatrixMut<'_, Self>, _tau: &mut [Self]) -> Result<(), LapackError> {
+        unreachable!("tall QR is only called for supported scalar types")
+    }
+
+    #[doc(hidden)]
+    fn svd_apply_q(
+        _a: MatrixRef<'_, Self>,
+        _tau: &[Self],
+        _u: MatrixMut<'_, Self>,
+    ) -> Result<(), LapackError> {
+        unreachable!("tall QR is only called for supported scalar types")
+    }
 }
 
 macro_rules! real {
     ($ty:ty) => {
         impl SvdScalar for $ty {
+            const SVD_TALL_QR: bool = true;
+
+            fn svd_qr(a: MatrixMut<'_, Self>, tau: &mut [Self]) -> Result<(), LapackError> {
+                super::geqrf(a, tau)
+            }
+
+            fn svd_apply_q(
+                a: MatrixRef<'_, Self>,
+                tau: &[Self],
+                u: MatrixMut<'_, Self>,
+            ) -> Result<(), LapackError> {
+                super::ormqr(Side::Left, Transpose::None, a, tau, u)
+            }
+
             fn svd_norm(column: &[Self]) -> Self {
                 column.norm()
             }
@@ -81,7 +112,7 @@ pub fn gesvd<T: SvdScalar>(
     u: Option<MatrixMut<'_, T>>,
     vh: Option<MatrixMut<'_, T>>,
 ) -> Result<(), LapackError> {
-    svd_with_magnitudes(a, singular, u, vh, &mut [])
+    svd_with_magnitudes(a, singular, u, vh, &mut [], true)
 }
 
 fn svd_with_magnitudes<T: SvdScalar>(
@@ -90,6 +121,7 @@ fn svd_with_magnitudes<T: SvdScalar>(
     u: Option<MatrixMut<'_, T>>,
     vh: Option<MatrixMut<'_, T>>,
     magnitudes: &mut [ColumnNorm],
+    allow_tall_qr: bool,
 ) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     let k = m.min(n);
@@ -101,6 +133,25 @@ fn svd_with_magnitudes<T: SvdScalar>(
             .is_some_and(|q| q.cols() != n || (q.rows() != k && q.rows() != n))
     {
         return Err(LapackError::ShapeMismatch);
+    }
+
+    if allow_tall_qr && T::SVD_TALL_QR && n >= 32 && m / 2 >= n {
+        // Keep the scale-aware Jacobi path for inputs whose range would
+        // compromise an unscaled QR reduction.
+        let lower = Into::<f64>::into(T::Real::minimum_normal()).sqrt();
+        let upper = lower.recip() / (m as f64);
+        let mut safe_range = true;
+        for i in 0..m {
+            for &value in a.row(i) {
+                let max = value
+                    .svd_component_max()
+                    .ok_or(LapackError::NonFiniteInput)?;
+                safe_range &= max == 0. || (max >= lower && max <= upper);
+            }
+        }
+        if safe_range {
+            return svd_tall_qr(a, singular, u, vh, magnitudes);
+        }
     }
 
     let wide = n > m;
@@ -169,6 +220,63 @@ fn svd_with_magnitudes<T: SvdScalar>(
     Ok(())
 }
 
+fn svd_tall_qr<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    singular: &mut [T::Real],
+    u: Option<MatrixMut<'_, T>>,
+    vh: Option<MatrixMut<'_, T>>,
+    magnitudes: &mut [ColumnNorm],
+) -> Result<(), LapackError> {
+    let (m, n) = a.shape();
+    let mut factors = buffer(m, n, T::zero())?;
+    for (i, row) in factors.chunks_exact_mut(n).enumerate() {
+        row.copy_from_slice(a.row(i));
+    }
+    let mut tau = filled_workspace(n, T::zero())?;
+    T::svd_qr(
+        MatrixMut::new(&mut factors, m, n).expect("allocated QR factors"),
+        &mut tau,
+    )?;
+    let mut r = buffer(n, n, T::zero())?;
+    for i in 0..n {
+        r[i * n + i..(i + 1) * n].copy_from_slice(&factors[i * n + i..(i + 1) * n]);
+    }
+    let mut square_u = if u.is_some() {
+        buffer(n, n, T::zero())?
+    } else {
+        Vec::new()
+    };
+    let reduced_u = u
+        .as_ref()
+        .map(|_| MatrixMut::new(&mut square_u, n, n).expect("square left vectors"));
+    svd_with_magnitudes(
+        MatrixRef::new(&r, n, n).expect("allocated R"),
+        singular,
+        reduced_u,
+        vh,
+        magnitudes,
+        false,
+    )?;
+    if let Some(mut u) = u {
+        let cols = u.cols();
+        for i in 0..m {
+            let row = u.row_mut(i);
+            row.fill(T::zero());
+            if i < n {
+                row[..n].copy_from_slice(&square_u[i * n..(i + 1) * n]);
+            } else if i < cols {
+                row[i] = T::one();
+            }
+        }
+        T::svd_apply_q(
+            MatrixRef::new(&factors, m, n).expect("allocated QR factors"),
+            &tau,
+            u,
+        )?;
+    }
+    Ok(())
+}
+
 /// Computes the minimum-norm least-squares solution using an SVD of A.
 /// B must have `max(m, n)` rows. Its first m rows are the right-hand sides
 /// on entry and its first n rows hold the solution on success.
@@ -212,6 +320,9 @@ pub fn gelss<T: SvdScalar>(
         Some(MatrixMut::new(&mut u, m, k).expect("allocated U")),
         Some(MatrixMut::new(&mut vh, k, n).expect("allocated V adjoint")),
         &mut magnitudes,
+        // A zero cutoff keeps the direct method's handling of exact
+        // dependencies instead of counting roundoff from the QR reduction.
+        rcond != T::Real::zero(),
     )?;
     let cutoff = if rcond < T::Real::zero() {
         T::Real::epsilon()

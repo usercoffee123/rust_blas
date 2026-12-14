@@ -44,9 +44,14 @@ impl MetalWorkspace {
     /// first eligible job or a call to [`Self::is_available`] or
     /// [`Self::prepare_rhs`] with a nonempty operand.
     pub fn new() -> Self {
+        Self::with_cpu_fallback(GemmWorkspace::new())
+    }
+
+    /// Creates a workspace with an explicit CPU fallback policy and scratch.
+    pub fn with_cpu_fallback(cpu: GemmWorkspace) -> Self {
         Self {
             gpu: OnceLock::new(),
-            cpu: GemmWorkspace::new(),
+            cpu,
         }
     }
 
@@ -72,6 +77,21 @@ impl MetalWorkspace {
             })
         };
         MetalRhs { host: b, device }
+    }
+
+    /// Prepares B only when the supplied product is eligible for GPU offload
+    /// with a prepared operand. The output is used only to validate the layout.
+    pub fn prepare_rhs_for<'a, 'out>(
+        &self,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'a, f32>,
+        out: impl Into<MatrixOutput<'out, f32>>,
+        options: GemmOptions<f32>,
+    ) -> Result<Option<MetalRhs<'a>>, OperationError> {
+        let (size, out) = prepare_gemm(a, b, out.into(), &options)?;
+        Ok(self
+            .offload_candidate(size, &a, &b, &out, options, true)
+            .then(|| self.prepare_rhs(b)))
     }
 
     /// Computes `C = A × B` and reports the backend used.
@@ -131,6 +151,28 @@ impl MetalWorkspace {
         self.gpu.get_mut()?.as_mut()
     }
 
+    fn offload_candidate(
+        &self,
+        GemmSize { m, n, k }: GemmSize,
+        a: &MatrixRef<'_, f32>,
+        b: &MatrixRef<'_, f32>,
+        out: &crate::MatrixMut<'_, f32>,
+        options: GemmOptions<f32>,
+        prepared: bool,
+    ) -> bool {
+        #[cfg(feature = "sme")]
+        let has_sme_alternative = self.cpu.can_use_sme_f32(a, b, out, options);
+        #[cfg(not(feature = "sme"))]
+        let has_sme_alternative = {
+            let _ = (a, b, out);
+            false
+        };
+        options.alpha != 0.
+            && options.alpha.is_finite()
+            && options.beta.is_finite()
+            && worth_offloading(m, n, k, has_sme_alternative, prepared)
+    }
+
     fn mul_mat(
         &mut self,
         a: MatrixRef<'_, f32>,
@@ -141,16 +183,7 @@ impl MetalWorkspace {
     ) -> Result<MetalGemmBackend, OperationError> {
         let (size, mut out) = prepare_gemm(a, b, out, &options)?;
         let GemmSize { m, n, k } = size;
-        #[cfg(feature = "sme")]
-        let has_sme_alternative = self.cpu.can_use_sme_f32(&a, &b, &out, options);
-        #[cfg(not(feature = "sme"))]
-        let has_sme_alternative = false;
-
-        if options.alpha != 0.
-            && options.alpha.is_finite()
-            && options.beta.is_finite()
-            && worth_offloading(m, n, k, has_sme_alternative, prepared.is_some())
-        {
+        if self.offload_candidate(size, &a, &b, &out, options, prepared.is_some()) {
             if let Some(gpu) = self.gpu_mut() {
                 let params = Gemm {
                     m,

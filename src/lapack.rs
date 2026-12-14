@@ -28,6 +28,12 @@ fn report_qr_backend(_backend: crate::GemmBackend) {
     benchmark::record(_backend);
 }
 
+fn report_block_backend(blocks: &BlockGemm<'_>) {
+    if blocks.used_sme() {
+        report_qr_backend(crate::GemmBackend::Sme);
+    }
+}
+
 pub use general_eigen::{
     gees, geev, gges, ggev, GeneralEigen, GeneralEigenScalar, GeneralEigenvectors,
     GeneralizedEigen, GeneralizedSchur, Schur,
@@ -43,7 +49,7 @@ pub use symmetric_eigen::{heev, syev, Eigenvectors, HermitianEigenScalar};
 use std::fmt;
 
 use crate::{
-    level3::{gemm, trsm},
+    level3::{trsm, BlockGemm},
     matrix::matrix_dot_adjoint,
     Complex32, Complex64, Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side,
     Transpose, Triangle,
@@ -269,6 +275,8 @@ pub fn getrf<T: LapackScalar>(
         return factor_lu_panel(&mut a, pivots, 0, cols);
     }
     panel.resize(count, T::zero());
+    let mut workspace = qr_workspace();
+    let mut blocks = BlockGemm::new(Some(&mut workspace));
     let mut first_zero = None;
     for (group, swaps) in pivots.chunks_mut(BLOCK).enumerate() {
         let start = group * BLOCK;
@@ -279,9 +287,10 @@ pub fn getrf<T: LapackScalar>(
             first_zero.get_or_insert(error);
         }
         if !last_panel {
-            update_lu_trailing(&mut a, &mut panel, start, end)?;
+            update_lu_trailing(&mut a, &mut panel, start, end, &mut blocks)?;
         }
     }
+    report_block_backend(&blocks);
     first_zero.map_or(Ok(()), Err)
 }
 
@@ -335,6 +344,7 @@ fn update_lu_trailing<T: LapackScalar>(
     panel: &mut [T],
     start: usize,
     end: usize,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let width = end - start;
     let (rows, cols) = a.shape();
@@ -371,16 +381,7 @@ fn update_lu_trailing<T: LapackScalar>(
         stride,
     )
     .expect("LU trailing block within the matrix");
-    gemm(
-        -T::one(),
-        left,
-        Transpose::None,
-        upper,
-        Transpose::None,
-        T::one(),
-        trailing,
-    )
-    .expect("LU trailing product shapes agree");
+    blocks.multiply(-T::one(), left, upper, Transpose::None, T::one(), trailing);
     Ok(())
 }
 

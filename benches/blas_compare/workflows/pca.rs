@@ -1,6 +1,6 @@
 use super::*;
 use crate::ffi;
-use blas_rust::{lapack, level3, Transpose, Triangle};
+use blas_rust::{lapack, Transpose, Triangle};
 use std::ffi::c_char;
 
 const COMPONENTS: usize = 8;
@@ -129,7 +129,7 @@ fn fit_covariance(
         case,
         0.,
         "",
-        |_, mode| {
+        |ctx, mode| {
             let centered = center(input, rows, cols);
             let mut covariance = vec![0.; cols * cols];
             let mut eigenvalues = vec![0.; cols];
@@ -162,15 +162,21 @@ fn fit_covariance(
                 }
                 Route::Lapacke
             } else {
-                level3::syrk(
-                    scale,
-                    mat(&centered, rows, cols),
-                    Transpose::Transpose,
-                    Triangle::Lower,
-                    0.,
-                    mat_mut(&mut covariance, cols, cols),
-                )
-                .map_err(|e| e.to_string())?;
+                let workspace = if mode == Backend::Portable {
+                    &mut ctx.portable
+                } else {
+                    &mut ctx.native
+                };
+                let sme = workspace
+                    .syrk(
+                        scale,
+                        mat(&centered, rows, cols),
+                        Transpose::Transpose,
+                        Triangle::Lower,
+                        0.,
+                        mat_mut(&mut covariance, cols, cols),
+                    )
+                    .map_err(|e| e.to_string())?;
                 lapack::syev(
                     Triangle::Lower,
                     lapack::Eigenvectors::Compute,
@@ -178,7 +184,11 @@ fn fit_covariance(
                     &mut eigenvalues,
                 )
                 .map_err(|e| e.to_string())?;
-                Route::Portable
+                if sme {
+                    Route::LapackSme
+                } else {
+                    Route::Portable
+                }
             };
             let eigenvalues = eigenvalues.into_iter().rev().take(COMPONENTS).collect();
             let components = (0..COMPONENTS * cols)
@@ -262,14 +272,21 @@ fn fit_svd(
                 })?;
                 Route::Lapacke
             } else {
-                lapack::gesvd(
-                    mat(&centered, rows, cols),
-                    &mut singular,
-                    Some(mat_mut(&mut u, rows, cols)),
-                    Some(mat_mut(&mut vt, cols, cols)),
-                )
-                .map_err(|e| e.to_string())?;
-                Route::Portable
+                let (result, sme) =
+                    lapack::benchmark::with_qr_backend(mode == Backend::Portable, || {
+                        lapack::gesvd(
+                            mat(&centered, rows, cols),
+                            &mut singular,
+                            Some(mat_mut(&mut u, rows, cols)),
+                            Some(mat_mut(&mut vt, cols, cols)),
+                        )
+                    });
+                result.map_err(|e| e.to_string())?;
+                if sme {
+                    Route::LapackSme
+                } else {
+                    Route::Portable
+                }
             };
             let eigenvalues = singular
                 .into_iter()

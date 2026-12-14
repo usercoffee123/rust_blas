@@ -75,3 +75,59 @@ __arm_new("za") __arm_locally_streaming int blas_rust_zgemm_split(
     }
   return 1;
 }
+
+// Wide A panels have up to sixteen rows per depth. Share each RHS load
+// between the two halves and keep all eight FP64 accumulator tiles live.
+__arm_new("za") __arm_locally_streaming int blas_rust_zgemm_wide_split(
+    size_t m, size_t n, size_t k, const double *ar, const double *ai,
+    const double *b, double *c) {
+  const size_t lanes = 8;
+  if (svcntsd() != lanes)
+    return 0;
+  for (size_t j = 0; j < n; j += lanes) {
+    const size_t cols = n - j < lanes ? n - j : lanes;
+    const svbool_t columns = svwhilelt_b64_u64(j, n);
+    for (size_t i = 0; i < m; i += 2 * lanes) {
+      const size_t rows = m - i < 2 * lanes ? m - i : 2 * lanes;
+      const svbool_t top = svwhilelt_b64_u64(0, rows);
+      const svbool_t bottom = svwhilelt_b64_u64(lanes, rows);
+      svzero_za();
+      for (size_t p = 0; p < k; ++p) {
+        const double *re = ar + i * k + p * rows;
+        const double *im = ai + i * k + p * rows;
+        const svfloat64x2_t pairs = svld2_f64(columns, b + 2 * (j * k + p * cols));
+        const svfloat64_t br = svget2_f64(pairs, 0);
+        const svfloat64_t bi = svget2_f64(pairs, 1);
+        const svfloat64_t ar0 = svld1_f64(top, re);
+        const svfloat64_t ai0 = svld1_f64(top, im);
+        svmopa_za64_f64_m(0, top, columns, ar0, br);
+        svmopa_za64_f64_m(1, top, columns, ai0, bi);
+        svmopa_za64_f64_m(2, top, columns, ar0, bi);
+        svmopa_za64_f64_m(3, top, columns, ai0, br);
+        if (rows > lanes) {
+          const svfloat64_t ar1 = svld1_f64(bottom, re + lanes);
+          const svfloat64_t ai1 = svld1_f64(bottom, im + lanes);
+          svmopa_za64_f64_m(4, bottom, columns, ar1, br);
+          svmopa_za64_f64_m(5, bottom, columns, ai1, bi);
+          svmopa_za64_f64_m(6, bottom, columns, ar1, bi);
+          svmopa_za64_f64_m(7, bottom, columns, ai1, br);
+        }
+      }
+#define STORE_COMPLEX(RR, II, RI, IR, ROW, LANE) do {                          \
+    const svfloat64_t re = svsub_f64_x(columns,                               \
+        svread_hor_za64_f64_m(svundef_f64(), columns, RR, LANE),                \
+        svread_hor_za64_f64_m(svundef_f64(), columns, II, LANE));               \
+    const svfloat64_t im = svadd_f64_x(columns,                               \
+        svread_hor_za64_f64_m(svundef_f64(), columns, RI, LANE),                \
+        svread_hor_za64_f64_m(svundef_f64(), columns, IR, LANE));               \
+    svst2_f64(columns, c + 2 * ((i + (ROW)) * n + j), svcreate2_f64(re, im));  \
+  } while (0)
+      for (size_t r = 0; r < lanes && r < rows; ++r)
+        STORE_COMPLEX(0, 1, 2, 3, r, r);
+      for (size_t r = lanes; r < rows; ++r)
+        STORE_COMPLEX(4, 5, 6, 7, r, r - lanes);
+#undef STORE_COMPLEX
+    }
+  }
+  return 1;
+}

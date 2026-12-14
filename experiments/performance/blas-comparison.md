@@ -85,6 +85,27 @@ IDs from a newline-delimited list such as the emitted `cases.txt`.
 the selected phases. Repeat presentation cells in fresh processes with
 the same fixture `--seed` and different `--order-seed` values.
 
+For an instruction-set control on Apple Silicon, build the pinned OpenBLAS
+source for the NEON-only NEOVERSEN1 target in a separate directory. Keep
+the tuned VORTEXM4 results as the primary comparison. Set the library path
+before running a BLAS-only comparison with one worker and verify that
+`run.txt` reports `openblas_core=NEOVERSEN1` and the expected library hash.
+
+```sh
+mkdir -p target
+neon_dir=$(mktemp -d "$PWD/target/compare-neon.XXXXXX")
+git -C vendor/openblas archive HEAD | tar -xf - -C "$neon_dir"
+make -C "$neon_dir" -j 4 TARGET=NEOVERSEN1 NO_SME=1 NO_SVE=1 \
+  NO_LAPACK=1 NOFORTRAN=1 USE_THREAD=1 NUM_THREADS=4
+
+RUSTFLAGS="-L native=$neon_dir" DYLD_LIBRARY_PATH="$neon_dir" \
+  OPENBLAS_BUILD_FLAGS="TARGET=NEOVERSEN1 NO_SME=1 NO_SVE=1 NO_LAPACK=1 NOFORTRAN=1 USE_THREAD=1 NUM_THREADS=4" \
+  cargo bench --locked --bench blas_compare \
+    --features openblas-bench,sme2-gemv,sme2-gemm,metal,threading \
+    -- --tier medium --blas-only --backend openblas --backend portable \
+       --out target/compare-neon-medium
+```
+
 For a matched CPU scaling sweep, use the thread-enabled build above and
 run the following with one, two, and four workers. `--scaling` uses a
 common set of large FP32 and FP64 GEMM cases and selects the CPU arms.

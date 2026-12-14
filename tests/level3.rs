@@ -1183,3 +1183,40 @@ fn packed_herk_preserves_the_other_triangle_and_padded_partial_tiles() {
         }
     }
 }
+
+#[test]
+fn workspace_syrk_preserves_the_other_triangle_and_padding() {
+    use blas_rust::GemmWorkspace;
+    let (n, k, stride) = (259, 129, 262);
+    let a = vec![2.0_f64; n * k];
+    let a = MatrixRef::new(&a, n, k).unwrap();
+    let mut workspace = GemmWorkspace::prefer_sme();
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        let mut c = vec![f64::NAN; n * stride];
+        workspace
+            .syrk(
+                0.5,
+                a,
+                Transpose::None,
+                triangle,
+                0.,
+                MatrixMut::with_stride(&mut c, n, n, stride).unwrap(),
+            )
+            .unwrap();
+        for (i, row) in c.chunks_exact(stride).enumerate() {
+            for (j, &value) in row.iter().enumerate() {
+                if j < n
+                    && if triangle == Triangle::Upper {
+                        i <= j
+                    } else {
+                        i >= j
+                    }
+                {
+                    assert_eq!(value, 2. * k as f64);
+                } else {
+                    assert!(value.is_nan());
+                }
+            }
+        }
+    }
+}

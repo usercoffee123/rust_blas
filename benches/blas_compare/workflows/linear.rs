@@ -92,8 +92,11 @@ pub(super) fn repeated_solve(
                     Ok((result, Route::Lapacke))
                 } else {
                     let mut factors = a.clone();
-                    lapack::potrf(Triangle::Lower, mat_mut(&mut factors, order, order))
-                        .map_err(|e| e.to_string())?;
+                    let (result, sme) =
+                        lapack::benchmark::with_qr_backend(mode == Backend::Portable, || {
+                            lapack::potrf(Triangle::Lower, mat_mut(&mut factors, order, order))
+                        });
+                    result.map_err(|e| e.to_string())?;
                     let mut result = right_hand_sides.clone();
                     for x in result.chunks_exact_mut(order * rhs) {
                         lapack::potrs(
@@ -103,7 +106,14 @@ pub(super) fn repeated_solve(
                         )
                         .map_err(|e| e.to_string())?;
                     }
-                    Ok((result, Route::Portable))
+                    Ok((
+                        result,
+                        if sme {
+                            Route::LapackSme
+                        } else {
+                            Route::Portable
+                        },
+                    ))
                 }
             },
             |result| compare_values(result, &expected, 2e-10),
@@ -149,8 +159,11 @@ pub(super) fn repeated_solve(
                 } else {
                     let mut factors = a.clone();
                     let mut pivots = vec![0; order];
-                    lapack::getrf(mat_mut(&mut factors, order, order), &mut pivots)
-                        .map_err(|e| e.to_string())?;
+                    let (result, sme) =
+                        lapack::benchmark::with_qr_backend(mode == Backend::Portable, || {
+                            lapack::getrf(mat_mut(&mut factors, order, order), &mut pivots)
+                        });
+                    result.map_err(|e| e.to_string())?;
                     let mut result = right_hand_sides.clone();
                     for x in result.chunks_exact_mut(order * rhs) {
                         lapack::getrs(
@@ -161,7 +174,14 @@ pub(super) fn repeated_solve(
                         )
                         .map_err(|e| e.to_string())?;
                     }
-                    Ok((result, Route::Portable))
+                    Ok((
+                        result,
+                        if sme {
+                            Route::LapackSme
+                        } else {
+                            Route::Portable
+                        },
+                    ))
                 }
             },
             |result| compare_values(result, &expected, 2e-10),

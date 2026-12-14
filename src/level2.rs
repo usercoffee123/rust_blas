@@ -552,11 +552,11 @@ macro_rules! mirror_mv {
 mirror_mv!(symv, sbmv, spmv, false, "symmetric");
 mirror_mv!(hemv, hbmv, hpmv, true, "Hermitian");
 
-fn triangular_dense<T: MatrixScalar>(
+fn triangular_rows<'a, T: MatrixScalar + 'a>(
     triangle: Triangle,
     trans: Transpose,
     unit: bool,
-    a: MatrixRef<'_, T>,
+    stored_row: impl Fn(usize) -> (&'a [T], usize, usize),
     x: &mut [T],
     solve: bool,
 ) {
@@ -565,8 +565,12 @@ fn triangular_dense<T: MatrixScalar>(
     let forward = upper(triangle) ^ flipped ^ solve;
     for index in 0..n {
         let i = if forward { index } else { n - 1 - index };
-        let row = a.row(i);
-        let range = if upper(triangle) { i + 1..n } else { 0..i };
+        let (row, start, diagonal) = stored_row(i);
+        let (coefficients, range) = if upper(triangle) {
+            (&row[diagonal + 1..], i + 1..start + row.len())
+        } else {
+            (&row[..diagonal], start..i)
+        };
         if flipped {
             // A transposed matrix row contributes to the matching output column range.
             // The loop direction ensures multiplication uses the original xi, while
@@ -575,27 +579,27 @@ fn triangular_dense<T: MatrixScalar>(
             let mut update = xi;
             if solve {
                 if !unit {
-                    update = update / op(row[i], trans);
+                    update = update / op(row[diagonal], trans);
                 }
                 x[i] = update;
                 update = -update;
             } else if !unit {
-                x[i] = op(row[i], trans) * xi;
+                x[i] = op(row[diagonal], trans) * xi;
             }
-            for (xj, &aij) in x[range.clone()].iter_mut().zip(&row[range]) {
+            for (xj, &aij) in x[range].iter_mut().zip(coefficients) {
                 *xj = *xj + op(aij, trans) * update;
             }
         } else {
-            let sum = crate::matrix::matrix_dot(&row[range.clone()], &x[range]);
+            let sum = crate::matrix::matrix_dot(coefficients, &x[range]);
             x[i] = if solve {
                 let residual = x[i] - sum;
                 if unit {
                     residual
                 } else {
-                    residual / row[i]
+                    residual / row[diagonal]
                 }
             } else {
-                let diag = if unit { x[i] } else { row[i] * x[i] };
+                let diag = if unit { x[i] } else { row[diagonal] * x[i] };
                 diag + sum
             };
         }
@@ -622,9 +626,31 @@ fn triangular<T: MatrixScalar>(
             }
         }
     }
-    if let Stored::Dense(dense) = a {
-        triangular_dense(triangle, trans, unit, dense, x, solve);
-        return Ok(());
+    match a {
+        Stored::Dense(data) => {
+            triangular_rows(triangle, trans, unit, |i| (data.row(i), 0, i), x, solve);
+            return Ok(());
+        }
+        Stored::Banded { data, bandwidth } => {
+            triangular_rows(
+                triangle,
+                trans,
+                unit,
+                |i| {
+                    let row = data.row(i);
+                    if upper(triangle) {
+                        (&row[..(n - i).min(bandwidth + 1)], i, 0)
+                    } else {
+                        let count = i.min(bandwidth);
+                        (&row[bandwidth - count..=bandwidth], i - count, count)
+                    }
+                },
+                x,
+                solve,
+            );
+            return Ok(());
+        }
+        Stored::Packed { .. } => {}
     }
     let flipped = transposed(trans);
     let op_upper = upper(triangle) ^ flipped;

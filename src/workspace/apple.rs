@@ -7,7 +7,6 @@ mod complex;
 use super::RowPlan;
 use super::{GemmSize, MatrixMut, MatrixRef};
 use crate::sme::Sme;
-#[cfg(feature = "sme2-gemm")]
 use crate::{GemmOptions, Transpose};
 
 #[cfg(feature = "sme2-gemm")]
@@ -17,6 +16,9 @@ pub(super) struct AppleGemm {
     sme: Sme,
     a_f32: Vec<f32>,
     b_f32: Vec<f32>,
+    input_a_f32: Vec<f32>,
+    input_b_f32: Vec<f32>,
+    product_f32: Vec<f32>,
     #[cfg(feature = "sme2-gemm")]
     a_f64: Vec<f64>,
     #[cfg(feature = "sme2-gemm")]
@@ -39,6 +41,9 @@ impl AppleGemm {
             sme,
             a_f32: Vec::new(),
             b_f32: Vec::new(),
+            input_a_f32: Vec::new(),
+            input_b_f32: Vec::new(),
+            product_f32: Vec::new(),
             #[cfg(feature = "sme2-gemm")]
             a_f64: Vec::new(),
             #[cfg(feature = "sme2-gemm")]
@@ -183,6 +188,78 @@ impl AppleGemm {
                     &mut self.a_f32[..b.len()],
                 )
                 .is_ok()
+    }
+
+    pub(super) fn supports_f32_staging(size: GemmSize, options: GemmOptions<f32>) -> bool {
+        const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        let GemmSize { m, n, k } = size;
+        min_dim(size) >= 128
+            && m.saturating_mul(k)
+                .max(n.saturating_mul(k))
+                .max(m.saturating_mul(n))
+                <= MAX_ELEMENTS
+            && options.alpha != 0.
+            && options.alpha.is_finite()
+            && options.beta.is_finite()
+    }
+
+    pub(super) fn try_f32_staged(
+        &mut self,
+        size: GemmSize,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        out: &mut MatrixMut<'_, f32>,
+        options: GemmOptions<f32>,
+    ) -> bool {
+        if !Self::supports_f32_staging(size, options) {
+            return false;
+        }
+        let GemmSize { m, n, k } = size;
+        let Some(a) = stage_f32(a, options.op_a, &mut self.input_a_f32) else {
+            return false;
+        };
+        let Some(b) = stage_f32(b, options.op_b, &mut self.input_b_f32) else {
+            return false;
+        };
+        let b_len = self.sme.recommended_b_scratch_len(m, n, k);
+        if !grow(&mut self.a_f32, m * k) || !grow(&mut self.b_f32, b_len) {
+            return false;
+        }
+        let mut multiply = |c| {
+            self.sme
+                .mul_into_with_b_scratch(
+                    m,
+                    n,
+                    k,
+                    a,
+                    b,
+                    c,
+                    &mut self.a_f32[..m * k],
+                    &mut self.b_f32[..b_len],
+                )
+                .is_ok()
+        };
+        if options.alpha == 1. && options.beta == 0. {
+            if let Some(c) = out.contiguous_data_mut() {
+                return multiply(c);
+            }
+        }
+        if !grow(&mut self.product_f32, m * n) || !multiply(&mut self.product_f32[..m * n]) {
+            return false;
+        }
+        for (i, products) in self.product_f32[..m * n].chunks_exact(n).enumerate() {
+            let row = out.row_mut(i);
+            if options.beta == 0. {
+                for (out, &product) in row.iter_mut().zip(products) {
+                    *out = options.alpha * product;
+                }
+            } else {
+                for (out, &product) in row.iter_mut().zip(products) {
+                    *out = options.alpha * product + options.beta * *out;
+                }
+            }
+        }
+        true
     }
 
     #[cfg(feature = "sme2-gemm")]
@@ -346,6 +423,43 @@ fn sme_workers(size: GemmSize, limit: usize) -> RowPlan {
         limit
     };
     RowPlan::for_work(size, limit, 64, 64 * 1024 * 1024, 32)
+}
+
+fn stage_f32<'a>(
+    matrix: MatrixRef<'a, f32>,
+    op: Transpose,
+    buffer: &'a mut Vec<f32>,
+) -> Option<&'a [f32]> {
+    let (m, n) = matrix.shape();
+    if op == Transpose::None {
+        if let Some(data) = matrix.contiguous_data() {
+            return Some(data);
+        }
+        if !grow(buffer, m * n) {
+            return None;
+        }
+        for (i, row) in buffer[..m * n].chunks_exact_mut(n).enumerate() {
+            row.copy_from_slice(matrix.row(i));
+        }
+    } else {
+        if !grow(buffer, m * n) {
+            return None;
+        }
+        const TILE: usize = 32;
+        for first_col in (0..n).step_by(TILE) {
+            let cols = (n - first_col).min(TILE);
+            for first_row in (0..m).step_by(TILE) {
+                let rows = (m - first_row).min(TILE);
+                for i in first_row..first_row + rows {
+                    let source = &matrix.row(i)[first_col..first_col + cols];
+                    for (j, &value) in source.iter().enumerate() {
+                        buffer[(first_col + j) * m + i] = value;
+                    }
+                }
+            }
+        }
+    }
+    Some(&buffer[..m * n])
 }
 
 fn grow<T: Default + Copy>(buffer: &mut Vec<T>, len: usize) -> bool {

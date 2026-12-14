@@ -234,6 +234,17 @@ impl GemmWorkspace {
         Self::new()
     }
 
+    pub(crate) fn has_sme(&self) -> bool {
+        #[cfg(feature = "sme")]
+        {
+            self.apple.is_some()
+        }
+        #[cfg(not(feature = "sme"))]
+        {
+            false
+        }
+    }
+
     #[cfg(all(feature = "metal", feature = "sme"))]
     pub(crate) fn can_use_sme_f32(
         &self,
@@ -245,15 +256,14 @@ impl GemmWorkspace {
         if self.apple.is_none() {
             return false;
         }
-        if options == GemmOptions::default() {
-            return apple::AppleGemm::supports_f32_layout(a, b, out);
-        }
         let (size, _) = GemmSize::from_inputs(*a, *b, options.op_a, options.op_b);
-        options.alpha == 1.
-            && options.beta == 0.
-            && options.op_a != crate::Transpose::None
-            && options.op_b != crate::Transpose::None
-            && apple::AppleGemm::supports_f32_transposed(size, a, b)
+        (options == GemmOptions::default() && apple::AppleGemm::supports_f32_layout(a, b, out))
+            || (options.alpha == 1.
+                && options.beta == 0.
+                && options.op_a != crate::Transpose::None
+                && options.op_b != crate::Transpose::None
+                && apple::AppleGemm::supports_f32_transposed(size, a, b))
+            || apple::AppleGemm::supports_f32_staging(size, options)
     }
 
     /// Sets the maximum number of GEMM workers in this workspace.
@@ -351,7 +361,8 @@ impl GemmWorkspace {
                     &mut out,
                     #[cfg(feature = "threading")]
                     self.parallel.as_ref().map(|p| &p.pool),
-                ) {
+                ) || apple.try_f32_staged(size, a, b, &mut out, options)
+                {
                     return GemmBackend::Sme;
                 }
             }
@@ -362,7 +373,7 @@ impl GemmWorkspace {
     }
 
     #[cfg(feature = "sme")]
-    pub(crate) fn overwrite_f32_transposed_checked(
+    pub(crate) fn multiply_f32_checked(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
@@ -370,11 +381,14 @@ impl GemmWorkspace {
         mut out: MatrixMut<'_, f32>,
         options: GemmOptions<f32>,
     ) -> GemmBackend {
-        if self
-            .apple
-            .as_mut()
-            .is_some_and(|apple| apple.try_f32_transposed(size, a, b, &mut out))
-        {
+        if self.apple.as_mut().is_some_and(|apple| {
+            (options.alpha == 1.
+                && options.beta == 0.
+                && options.op_a != crate::Transpose::None
+                && options.op_b != crate::Transpose::None
+                && apple.try_f32_transposed(size, a, b, &mut out))
+                || apple.try_f32_staged(size, a, b, &mut out, options)
+        }) {
             return GemmBackend::Sme;
         }
         gemm_checked(size, a, b, out, options);

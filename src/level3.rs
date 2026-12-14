@@ -10,9 +10,63 @@ pub use triangular::{trmm, trsm};
 use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm, try_packed_symm};
 use crate::ops::GemmSize;
 use crate::{
-    GemmOptions, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
-    Triangle,
+    GemmBackend, GemmOptions, GemmWorkspace, MatrixError, MatrixMut, MatrixOutput, MatrixRef,
+    MatrixScalar, Side, Transpose, Triangle,
 };
+
+// Blocked BLAS and LAPACK operations can share one backend and its packing space.
+pub(crate) struct BlockGemm<'a> {
+    workspace: Option<&'a mut GemmWorkspace>,
+    used_sme: bool,
+}
+
+impl<'a> BlockGemm<'a> {
+    pub(crate) fn new(workspace: Option<&'a mut GemmWorkspace>) -> Self {
+        Self {
+            workspace,
+            used_sme: false,
+        }
+    }
+
+    pub(crate) fn used_sme(&self) -> bool {
+        self.used_sme
+    }
+
+    fn native(&self) -> bool {
+        self.workspace
+            .as_deref()
+            .is_some_and(GemmWorkspace::has_sme)
+    }
+
+    pub(crate) fn multiply<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        op_b: Transpose,
+        beta: T,
+        out: MatrixMut<'_, T>,
+    ) {
+        let size = GemmSize {
+            m: a.rows(),
+            n: out.cols(),
+            k: a.cols(),
+        };
+        let options = GemmOptions {
+            alpha,
+            beta,
+            op_a: Transpose::None,
+            op_b,
+        };
+        if let Some(workspace) = &mut self.workspace {
+            if workspace.mul_mat_checked(size, a, b, out, options) == GemmBackend::Sme {
+                self.used_sme = true;
+            }
+        } else {
+            gemm_checked(size, a, b, out, options);
+        }
+    }
+}
 
 impl<T: MatrixScalar> MatrixRef<'_, T> {
     /// Computes `self * rhs` into a new row-major vector.
@@ -147,6 +201,43 @@ pub(crate) fn gemm_checked<T: MatrixScalar>(
     if alpha == T::zero() || k == 0 {
         scale(&mut c, beta);
         return;
+    }
+
+    if n == 1 && op_a == Transpose::None {
+        let x = match op_b {
+            Transpose::None => b.contiguous_data(),
+            Transpose::Transpose => Some(b.row(0)),
+            Transpose::ConjugateTranspose => None,
+        };
+        if let Some(x) = x {
+            if let Some(y) = c.contiguous_data_mut() {
+                crate::level2::gemv_checked(op_a, alpha, a, x, beta, y);
+            } else {
+                for i in 0..m {
+                    combine(alpha * matrix_dot(a.row(i), x), &mut c[(i, 0)], beta);
+                }
+            }
+            return;
+        }
+    }
+    if m == 1
+        && (op_b == Transpose::Transpose
+            || (op_b == Transpose::None && alpha == T::one() && beta == T::zero()))
+    {
+        let x = match op_a {
+            Transpose::None => Some(a.row(0)),
+            Transpose::Transpose => a.contiguous_data(),
+            Transpose::ConjugateTranspose => None,
+        };
+        if let Some(x) = x {
+            let trans = if op_b == Transpose::None {
+                Transpose::Transpose
+            } else {
+                Transpose::None
+            };
+            crate::level2::gemv_checked(trans, alpha, b, x, beta, c.row_mut(0));
+            return;
+        }
     }
 
     if try_packed_gemm(alpha, a, op_a, b, op_b, beta, &mut c) {
@@ -302,6 +393,7 @@ fn materialized_product<T: MatrixScalar>(
     c: MatrixMut<'_, T>,
     hermitian: bool,
     storage: &mut [T],
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let dim = a.rows();
     for i in 0..dim {
@@ -325,15 +417,8 @@ fn materialized_product<T: MatrixScalar>(
         Side::Left => (dense, b),
         Side::Right => (b, dense),
     };
-    gemm(
-        alpha,
-        left,
-        Transpose::None,
-        right,
-        Transpose::None,
-        beta,
-        c,
-    )
+    blocks.multiply(alpha, left, right, Transpose::None, beta, c);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,6 +431,7 @@ fn structured_product<T: MatrixScalar>(
     beta: T,
     mut c: MatrixMut<'_, T>,
     hermitian: bool,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let (m, n) = (b.rows(), b.cols());
     let dim = match side {
@@ -362,7 +448,8 @@ fn structured_product<T: MatrixScalar>(
         scale(&mut c, beta);
         return Ok(());
     }
-    if !hermitian && try_packed_symm(alpha, a, b, side, triangle, beta, &mut c) {
+    if !hermitian && !blocks.native() && try_packed_symm(alpha, a, b, side, triangle, beta, &mut c)
+    {
         return Ok(());
     }
     // Materializing a whole triangle can cost more than it saves when only
@@ -383,6 +470,7 @@ fn structured_product<T: MatrixScalar>(
                     c,
                     hermitian,
                     &mut storage[..elements],
+                    blocks,
                 );
             }
             if elements <= MAX_BYTES / std::mem::size_of::<T>().max(1) {
@@ -399,9 +487,52 @@ fn structured_product<T: MatrixScalar>(
                         c,
                         hermitian,
                         &mut storage,
+                        blocks,
                     );
                 }
             }
+        }
+    }
+    if dim >= 64 && m.min(n) >= 16 {
+        let panel = 64.min(dim);
+        let elements = panel * dim;
+        let mut storage = Vec::new();
+        if storage.try_reserve_exact(elements).is_ok() {
+            storage.resize(elements, T::zero());
+            for start in (0..dim).step_by(panel) {
+                let end = (start + panel).min(dim);
+                let width = end - start;
+                match side {
+                    Side::Left => {
+                        for (i, row) in storage[..width * dim].chunks_exact_mut(dim).enumerate() {
+                            for (j, value) in row.iter_mut().enumerate() {
+                                *value = reflected(&a, triangle, hermitian, start + i, j);
+                            }
+                        }
+                        let packed = MatrixRef::new(&storage[..width * dim], width, dim)?;
+                        let (_, mut tail) = c.split_rows(start);
+                        let (out, _) = tail.split_rows(width);
+                        blocks.multiply(alpha, packed, b, Transpose::None, beta, out);
+                    }
+                    Side::Right => {
+                        for (i, row) in storage[..dim * width].chunks_exact_mut(width).enumerate() {
+                            for (j, value) in row.iter_mut().enumerate() {
+                                *value = reflected(&a, triangle, hermitian, i, start + j);
+                            }
+                        }
+                        let packed = MatrixRef::new(&storage[..dim * width], dim, width)?;
+                        let stride = c.row_stride();
+                        let out = MatrixMut::with_stride(
+                            &mut c.backing_slice_mut()[start..],
+                            m,
+                            width,
+                            stride,
+                        )?;
+                        blocks.multiply(alpha, b, packed, Transpose::None, beta, out);
+                    }
+                }
+            }
+            return Ok(());
         }
     }
     for i in 0..m {
@@ -434,7 +565,17 @@ pub fn symm<T: MatrixScalar>(
     beta: T,
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    structured_product(alpha, a, b, side, triangle, beta, c, false)
+    structured_product(
+        alpha,
+        a,
+        b,
+        side,
+        triangle,
+        beta,
+        c,
+        false,
+        &mut BlockGemm::new(None),
+    )
 }
 
 /// Like [`symm`] with a Hermitian matrix: the other triangle is obtained
@@ -448,11 +589,43 @@ pub fn hemm<T: MatrixScalar>(
     beta: T,
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    structured_product(alpha, a, b, side, triangle, beta, c, true)
+    structured_product(
+        alpha,
+        a,
+        b,
+        side,
+        triangle,
+        beta,
+        c,
+        true,
+        &mut BlockGemm::new(None),
+    )
+}
+
+fn rank_rows<T: MatrixScalar>(a: MatrixRef<'_, T>, op: Transpose) -> Option<Vec<T>> {
+    let (n, k) = a.op_shape(op);
+    let count = n.checked_mul(k)?;
+    if count > 32 * 1024 * 1024 / std::mem::size_of::<T>().max(1) {
+        return None;
+    }
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(count).ok()?;
+    storage.resize(count, T::zero());
+    const TILE: usize = 32;
+    for first in (0..n).step_by(TILE) {
+        for p in (0..k).step_by(TILE) {
+            for i in first..(first + TILE).min(n) {
+                for j in p..(p + TILE).min(k) {
+                    storage[i * k + j] = read(&a, op, i, j);
+                }
+            }
+        }
+    }
+    Some(storage)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rank_update<T: MatrixScalar>(
+pub(crate) fn rank_update<T: MatrixScalar>(
     alpha: T,
     a: MatrixRef<'_, T>,
     b: Option<MatrixRef<'_, T>>,
@@ -461,6 +634,7 @@ fn rank_update<T: MatrixScalar>(
     beta: T,
     mut c: MatrixMut<'_, T>,
     hermitian: bool,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let (n, k) = a.op_shape(op);
     if (n, n) != c.shape() || b.is_some_and(|b| b.op_shape(op) != (n, k)) {
@@ -475,44 +649,124 @@ fn rank_update<T: MatrixScalar>(
     } else {
         matrix_dot::<T>
     };
+    let staged_a = (op != Transpose::None && alpha != T::zero() && n >= 64 && k >= 64)
+        .then(|| rank_rows(a, op))
+        .flatten();
+    let staged_b = if staged_a.is_some() {
+        b.and_then(|b| rank_rows(b, op))
+    } else {
+        None
+    };
+    let (a, b, op) = if let Some(data) = staged_a
+        .as_ref()
+        .filter(|_| b.is_none() || staged_b.is_some())
+    {
+        (
+            MatrixRef::new(data, n, k)?,
+            staged_b
+                .as_ref()
+                .map(|data| MatrixRef::new(data, n, k).expect("packed rank input")),
+            Transpose::None,
+        )
+    } else {
+        (a, b, op)
+    };
     let contiguous = op == Transpose::None;
-    const RANK_TILE: usize = 64;
-    let tiled = b.is_none() && contiguous && n >= 2 * RANK_TILE && k >= 64 && alpha != T::zero();
+    let tile = if blocks.native() && n >= 256 && k >= 128 {
+        128
+    } else {
+        64
+    };
+    let tiled = contiguous && n >= 2 * tile && k >= 64 && alpha != T::zero();
+    let mut diagonal = Vec::new();
+    let tile_diagonal =
+        tiled && blocks.native() && k >= 128 && diagonal.try_reserve_exact(tile * tile).is_ok();
     if tiled {
         let right = if hermitian {
             Transpose::ConjugateTranspose
         } else {
             Transpose::Transpose
         };
+        diagonal.resize(if tile_diagonal { tile * tile } else { 0 }, T::zero());
         let stride = c.row_stride();
-        for row in (0..n).step_by(RANK_TILE) {
-            let row_end = (row + RANK_TILE).min(n);
+        for row in (0..n).step_by(tile) {
+            let row_end = (row + tile).min(n);
             let left = a.submatrix(row..row_end, 0..k);
             let columns = match triangle {
                 Triangle::Upper => row_end..n,
                 Triangle::Lower => 0..row,
             };
-            for col in columns.step_by(RANK_TILE) {
-                let col_end = (col + RANK_TILE).min(n);
-                let rhs = a.submatrix(col..col_end, 0..k);
+            let column_end = columns.end;
+            let width = if blocks.native() {
+                columns.len().max(tile)
+            } else {
+                tile
+            };
+            for col in columns.step_by(width) {
+                let col_end = (col + width).min(column_end);
                 let begin = row * stride + col;
                 let end = (row_end - 1) * stride + col_end;
-                let out = MatrixMut::with_stride(
+                let mut out = MatrixMut::with_stride(
                     &mut c.backing_slice_mut()[begin..end],
                     row_end - row,
                     col_end - col,
                     stride,
                 )?;
-                gemm(alpha, left, Transpose::None, rhs, right, beta, out)?;
+                if let Some(b) = b {
+                    blocks.multiply(
+                        alpha,
+                        left,
+                        b.submatrix(col..col_end, 0..k),
+                        right,
+                        beta,
+                        out.reborrow(),
+                    );
+                    blocks.multiply(
+                        adjoint(alpha),
+                        b.submatrix(row..row_end, 0..k),
+                        a.submatrix(col..col_end, 0..k),
+                        right,
+                        T::one(),
+                        out,
+                    );
+                } else {
+                    blocks.multiply(
+                        alpha,
+                        left,
+                        a.submatrix(col..col_end, 0..k),
+                        right,
+                        beta,
+                        out,
+                    );
+                }
+            }
+            if tile_diagonal && row_end - row == tile {
+                let mut out = MatrixMut::new(&mut diagonal, tile, tile)?;
+                if let Some(b) = b {
+                    let partner = b.submatrix(row..row_end, 0..k);
+                    blocks.multiply(alpha, left, partner, right, T::zero(), out.reborrow());
+                    blocks.multiply(adjoint(alpha), partner, left, right, T::one(), out);
+                } else {
+                    blocks.multiply(alpha, left, left, right, T::zero(), out);
+                }
+                for i in 0..tile {
+                    for j in triangle_columns(triangle, i, tile) {
+                        let dst = &mut c[(row + i, row + j)];
+                        combine_rank(diagonal[i * tile + j], dst, beta, hermitian && i == j);
+                    }
+                }
             }
         }
     }
     for i in 0..n {
         let mut columns = triangle_columns(triangle, i, n);
         if tiled {
-            let first = i / RANK_TILE * RANK_TILE;
+            let first = i / tile * tile;
+            if tile_diagonal && first + tile <= n {
+                continue;
+            }
             columns.start = columns.start.max(first);
-            columns.end = columns.end.min(first + RANK_TILE);
+            columns.end = columns.end.min(first + tile);
         }
         for j in columns {
             let mut value = T::zero();
@@ -540,20 +794,23 @@ fn rank_update<T: MatrixScalar>(
                 }
             }
             let out = &mut c[(i, j)];
-            if hermitian && i == j {
-                let value = value.real();
-                let beta = beta.real();
-                *out = T::from_real(if beta == T::Real::zero() {
-                    value
-                } else {
-                    value + beta * out.real()
-                });
-            } else {
-                combine(value, out, beta);
-            }
+            combine_rank(value, out, beta, hermitian && i == j);
         }
     }
     Ok(())
+}
+
+fn combine_rank<T: MatrixScalar>(value: T, out: &mut T, beta: T, real_diagonal: bool) {
+    if real_diagonal {
+        let beta = beta.real();
+        *out = T::from_real(if beta == T::Real::zero() {
+            value.real()
+        } else {
+            value.real() + beta * out.real()
+        });
+    } else {
+        combine(value, out, beta);
+    }
 }
 
 /// Symmetric rank-k update, `C = alpha * op(A) * op(A)^T + beta * C`.
@@ -565,7 +822,17 @@ pub fn syrk<T: MatrixScalar>(
     beta: T,
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    rank_update(alpha, a, None, op, triangle, beta, c, false)
+    rank_update(
+        alpha,
+        a,
+        None,
+        op,
+        triangle,
+        beta,
+        c,
+        false,
+        &mut BlockGemm::new(None),
+    )
 }
 
 /// Symmetric rank-2k update,
@@ -579,7 +846,17 @@ pub fn syr2k<T: MatrixScalar>(
     beta: T,
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    rank_update(alpha, a, Some(b), op, triangle, beta, c, false)
+    rank_update(
+        alpha,
+        a,
+        Some(b),
+        op,
+        triangle,
+        beta,
+        c,
+        false,
+        &mut BlockGemm::new(None),
+    )
 }
 
 /// Hermitian rank-k update, `C = alpha * op(A) * op(A)^H + beta * C`.
@@ -604,6 +881,7 @@ pub fn herk<T: MatrixScalar>(
         T::from_real(beta),
         c,
         true,
+        &mut BlockGemm::new(None),
     )
 }
 
@@ -618,5 +896,137 @@ pub fn her2k<T: MatrixScalar>(
     beta: T::Real,
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    rank_update(alpha, a, Some(b), op, triangle, T::from_real(beta), c, true)
+    rank_update(
+        alpha,
+        a,
+        Some(b),
+        op,
+        triangle,
+        T::from_real(beta),
+        c,
+        true,
+        &mut BlockGemm::new(None),
+    )
+}
+
+impl GemmWorkspace {
+    /// Computes a symmetric matrix product with the workspace's GEMM backend.
+    /// Returns true if an accelerated tile ran.
+    pub fn symm<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        side: Side,
+        triangle: Triangle,
+        beta: T,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        structured_product(alpha, a, b, side, triangle, beta, c, false, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Computes a Hermitian matrix product with the workspace's GEMM backend.
+    /// Returns true if an accelerated tile ran.
+    pub fn hemm<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        side: Side,
+        triangle: Triangle,
+        beta: T,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        structured_product(alpha, a, b, side, triangle, beta, c, true, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Performs a symmetric rank-k update using this workspace for rectangular tiles.
+    /// The returned backend indicates whether an accelerated tile ran.
+    pub fn syrk<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        op: Transpose,
+        triangle: Triangle,
+        beta: T,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        rank_update(alpha, a, None, op, triangle, beta, c, false, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Performs a Hermitian rank-k update using this workspace for rectangular tiles.
+    /// The returned backend indicates whether an accelerated tile ran.
+    pub fn herk<T: MatrixScalar>(
+        &mut self,
+        alpha: T::Real,
+        a: MatrixRef<'_, T>,
+        op: Transpose,
+        triangle: Triangle,
+        beta: T::Real,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        rank_update(
+            T::from_real(alpha),
+            a,
+            None,
+            op,
+            triangle,
+            T::from_real(beta),
+            c,
+            true,
+            &mut blocks,
+        )?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Performs a symmetric rank-2k update using this workspace for rectangular tiles.
+    /// Returns true if an accelerated tile ran.
+    pub fn syr2k<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        op: Transpose,
+        triangle: Triangle,
+        beta: T,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        rank_update(alpha, a, Some(b), op, triangle, beta, c, false, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Performs a Hermitian rank-2k update using this workspace for rectangular tiles.
+    /// Returns true if an accelerated tile ran.
+    pub fn her2k<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        op: Transpose,
+        triangle: Triangle,
+        beta: T::Real,
+        c: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        rank_update(
+            alpha,
+            a,
+            Some(b),
+            op,
+            triangle,
+            T::from_real(beta),
+            c,
+            true,
+            &mut blocks,
+        )?;
+        Ok(blocks.used_sme())
+    }
 }

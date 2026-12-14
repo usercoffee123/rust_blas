@@ -291,14 +291,12 @@ impl<'a, T> MatrixRef<'a, T> {
     }
 }
 
-#[cfg(any(feature = "sme", feature = "metal"))]
 impl<'a, T> MatrixRef<'a, T> {
     #[cfg(any(feature = "sme2-gemv", feature = "sme2-gemm", feature = "metal"))]
     pub(crate) fn backing_slice(&self) -> &'a [T] {
         self.data
     }
 
-    #[cfg(feature = "sme")]
     pub(crate) fn contiguous_data(&self) -> Option<&'a [T]> {
         if self.layout.stride == self.layout.cols {
             self.data.get(..self.rows().checked_mul(self.cols())?)
@@ -318,7 +316,6 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
-    #[cfg(feature = "sme")]
     pub(crate) fn contiguous_data_mut(&mut self) -> Option<&mut [T]> {
         if self.layout.stride == self.layout.cols {
             let len = self.rows().checked_mul(self.cols())?;
@@ -543,15 +540,12 @@ mod private {
                 workspace.overwrite_f32_checked(size, a, b, out)
             } else {
                 #[cfg(feature = "sme")]
-                if options.alpha == 1.
-                    && options.beta == 0.
-                    && options.op_a != Transpose::None
-                    && options.op_b != Transpose::None
+                return workspace.multiply_f32_checked(size, a, b, out, options);
+                #[cfg(not(feature = "sme"))]
                 {
-                    return workspace.overwrite_f32_transposed_checked(size, a, b, out, options);
+                    gemm_checked(size, a, b, out, options);
+                    GemmBackend::Portable
                 }
-                gemm_checked(size, a, b, out, options);
-                GemmBackend::Portable
             }
         }
 

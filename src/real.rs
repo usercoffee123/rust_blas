@@ -233,6 +233,9 @@ macro_rules! real_level1 {
                         $scal(alpha, x);
                         return;
                     }
+                    if self.update_stride_two_or_four(|xi| *xi *= alpha) {
+                        return;
+                    }
                     for xi in self.iter_mut() {
                         *xi *= alpha;
                     }

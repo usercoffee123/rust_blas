@@ -123,6 +123,15 @@ extern "C" {
         b: *const f64,
         c: *mut f64,
     ) -> std::ffi::c_int;
+    fn blas_rust_zgemm_wide_split(
+        m: usize,
+        n: usize,
+        k: usize,
+        ar: *const f64,
+        ai: *const f64,
+        b: *const f64,
+        c: *mut f64,
+    ) -> std::ffi::c_int;
     fn blas_sme2_dgemm_strided(
         m: usize,
         n: usize,
@@ -223,6 +232,8 @@ impl Sme {
     split_complex_gemm!(try_cgemm_split, f32, blas_rust_cgemm_split, f32_sme2);
     #[cfg(feature = "sme2-gemm")]
     split_complex_gemm!(try_zgemm_split, f64, blas_rust_zgemm_split, dgemm);
+    #[cfg(feature = "sme2-gemm")]
+    split_complex_gemm!(try_zgemm_wide_split, f64, blas_rust_zgemm_wide_split, dgemm);
 
     #[cfg(feature = "sme2-gemm")]
     pub fn supports_cgemm(&self) -> bool {

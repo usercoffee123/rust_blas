@@ -1,7 +1,10 @@
 //! Triangular matrix products and solves.
 
-use super::{gemm, read, scale};
-use crate::{Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
+use super::{read, scale, BlockGemm};
+use crate::{
+    Diagonal, GemmWorkspace, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose,
+    Triangle,
+};
 
 #[inline]
 fn logical_triangle(triangle: Triangle, op: Transpose) -> Triangle {
@@ -188,7 +191,8 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
     upper: bool,
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
-) -> Result<(), MatrixError> {
+    blocks: &mut BlockGemm<'_>,
+) {
     const BLOCK: usize = 64;
     let dim = a.rows();
     let forward = if SOLVE { !upper } else { upper };
@@ -213,32 +217,29 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
         if SOLVE {
             let coefficients = a.submatrix(range, first..end);
             let (_, update) = peers.split_rows(0);
-            gemm(
+            blocks.multiply(
                 -T::one(),
                 coefficients,
-                Transpose::None,
                 block.as_ref(),
                 Transpose::None,
                 T::one(),
                 update,
-            )?;
+            );
         } else {
             let coefficients = a.submatrix(first..end, range);
-            gemm(
+            blocks.multiply(
                 T::one(),
                 coefficients,
-                Transpose::None,
                 peers.as_ref(),
                 Transpose::None,
                 T::one(),
                 block,
-            )?;
+            );
         }
     }
     if !SOLVE && alpha != T::one() {
         scale(b, alpha);
     }
-    Ok(())
 }
 
 fn triangular_right_via_transpose<T: MatrixScalar, const SOLVE: bool>(
@@ -308,7 +309,16 @@ pub fn trmm<T: MatrixScalar>(
     diagonal: Diagonal,
     b: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    triangular::<T, false>(alpha, a, op, side, triangle, diagonal, b)
+    triangular::<T, false>(
+        alpha,
+        a,
+        op,
+        side,
+        triangle,
+        diagonal,
+        b,
+        &mut BlockGemm::new(None),
+    )
 }
 
 /// Solves `op(A) * X = alpha * B` (left side) or
@@ -325,7 +335,16 @@ pub fn trsm<T: MatrixScalar>(
     diagonal: Diagonal,
     b: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
-    triangular::<T, true>(alpha, a, op, side, triangle, diagonal, b)
+    triangular::<T, true>(
+        alpha,
+        a,
+        op,
+        side,
+        triangle,
+        diagonal,
+        b,
+        &mut BlockGemm::new(None),
+    )
 }
 
 fn triangular<T: MatrixScalar, const SOLVE: bool>(
@@ -336,6 +355,7 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     triangle: Triangle,
     diagonal: Diagonal,
     mut b: MatrixMut<'_, T>,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let dim = square_size(&a, &b, side)?;
     if b.rows() == 0 || b.cols() == 0 {
@@ -357,7 +377,7 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     let tiled = crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None;
     match side {
         Side::Left if tiled && dim >= 128 && b.cols() >= 64 => {
-            return triangular_left_blocked::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b);
+            triangular_left_blocked::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b, blocks);
         }
         Side::Left => triangular_left::<T, SOLVE>(alpha, &a, op, upper, diagonal, &mut b),
         Side::Right if tiled && (32..=256).contains(&dim) && b.rows() >= 16 => {
@@ -388,4 +408,40 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
         }
     }
     Ok(())
+}
+
+impl GemmWorkspace {
+    /// Multiplies by a triangular matrix using this workspace for rectangular updates.
+    /// Returns true if an SME update ran.
+    pub fn trmm<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        op: Transpose,
+        side: Side,
+        triangle: Triangle,
+        diagonal: Diagonal,
+        b: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        triangular::<T, false>(alpha, a, op, side, triangle, diagonal, b, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
+
+    /// Solves a triangular system using this workspace for rectangular updates.
+    /// Returns true if an SME update ran.
+    pub fn trsm<T: MatrixScalar>(
+        &mut self,
+        alpha: T,
+        a: MatrixRef<'_, T>,
+        op: Transpose,
+        side: Side,
+        triangle: Triangle,
+        diagonal: Diagonal,
+        b: MatrixMut<'_, T>,
+    ) -> Result<bool, MatrixError> {
+        let mut blocks = BlockGemm::new(Some(self));
+        triangular::<T, true>(alpha, a, op, side, triangle, diagonal, b, &mut blocks)?;
+        Ok(blocks.used_sme())
+    }
 }

@@ -41,7 +41,18 @@ pub(super) fn run(
         "GFLOP/s",
         |ctx, mode| {
             let mut output = vec![0.; reuse * plane];
-            let prepared = (mode == Backend::Metal && reuse > 1).then(|| ctx.metal.prepare_rhs(b));
+            let prepared = if mode == Backend::Metal && reuse > 1 {
+                ctx.metal
+                    .prepare_rhs_for(
+                        mat(&inputs[..plane], rows, width),
+                        b,
+                        &mut output[..plane],
+                        Default::default(),
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
             let mut observed_route = None;
             for (a, c) in inputs
                 .chunks_exact(plane)

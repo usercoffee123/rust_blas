@@ -197,3 +197,67 @@ fn narrow_sme_gemm_preserves_depth_order_and_output_bounds() {
         assert_eq!((output[0], output[m * n + 1]), (123., 456.));
     }
 }
+
+#[test]
+fn f32_workspace_handles_mixed_transposes_and_scaled_padded_output() {
+    use blas_rust::{GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Transpose};
+    if Sme::detect().is_none() {
+        return;
+    }
+    let (m, n, k) = (129, 131, 133);
+    let mut workspace = GemmWorkspace::prefer_sme();
+    for (op_a, op_b) in [
+        (Transpose::Transpose, Transpose::None),
+        (Transpose::None, Transpose::Transpose),
+    ] {
+        let (ar, ac) = if op_a == Transpose::None {
+            (m, k)
+        } else {
+            (k, m)
+        };
+        let (br, bc) = if op_b == Transpose::None {
+            (k, n)
+        } else {
+            (n, k)
+        };
+        let (lda, ldb, ldc) = (ac + 1, bc + 3, n + 2);
+        let mut a = vec![f32::NAN; (ar - 1) * lda + ac];
+        let mut b = vec![f32::NAN; (br - 1) * ldb + bc];
+        for i in 0..ar {
+            a[i * lda..i * lda + ac].fill(2.);
+        }
+        for i in 0..br {
+            b[i * ldb..i * ldb + bc].fill(3.);
+        }
+        let a = MatrixRef::with_stride(&a, ar, ac, lda).unwrap();
+        let b = MatrixRef::with_stride(&b, br, bc, ldb).unwrap();
+        for beta in [0., -0.5] {
+            let mut c = vec![f32::NAN; m * ldc];
+            if beta != 0. {
+                for row in c.chunks_exact_mut(ldc) {
+                    row[..n].fill(4.);
+                }
+            }
+            let out = MatrixMut::with_stride(&mut c, m, n, ldc).unwrap();
+            let route = workspace
+                .mul_mat_into_with(
+                    a,
+                    b,
+                    out,
+                    GemmOptions {
+                        alpha: 0.25,
+                        beta,
+                        op_a,
+                        op_b,
+                    },
+                )
+                .unwrap();
+            assert_eq!(route, GemmBackend::Sme);
+            let expected = 1.5 * k as f32 + 4. * beta;
+            for row in c.chunks_exact(ldc) {
+                assert!(row[..n].iter().all(|&value| value == expected));
+                assert!(row[n..].iter().all(|value| value.is_nan()));
+            }
+        }
+    }
+}

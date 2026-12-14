@@ -96,11 +96,12 @@ fn prepared_deep_wide_gemm_keeps_b_and_reads_each_new_a() {
 
 #[test]
 fn gpu_respects_transpose_alpha_beta_and_padded_rows() {
-    let Some(mut workspace) = test_workspace() else {
+    if test_workspace().is_none() {
         return;
-    };
+    }
+    let mut workspace = MetalWorkspace::with_cpu_fallback(blas_rust::GemmWorkspace::portable());
 
-    // This layout has only a portable CPU fallback and crosses at 256.
+    // Use a portable fallback to exercise GPU accumulation and layout handling.
     let (m, n, k) = (256, 263, 261);
     let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
     let mut a = vec![f32::NAN; k * lda];

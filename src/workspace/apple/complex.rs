@@ -4,7 +4,7 @@ use super::{grow, AppleGemm};
 use crate::{Complex32, Complex64, GemmOptions, MatrixMut, MatrixRef, Transpose};
 
 macro_rules! complex_product {
-    ($method:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $lanes:literal) => {
+    ($method:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $rows:literal, $cols:literal) => {
         pub(in crate::workspace) fn $method(
             &mut self,
             a: MatrixRef<'_, $type>,
@@ -20,8 +20,9 @@ macro_rules! complex_product {
             } = options;
             let (m, n, k) = (out.rows(), out.cols(), a.op_shape(op_a).1);
             let zero = <$type>::new(0., 0.);
+            let narrow_panel = m >= 64 && n >= 32 && k >= 512;
             if !self.sme.$available()
-                || m.min(n).min(k) < 128
+                || (m.min(n).min(k) < 128 && !narrow_panel)
                 || alpha == zero
                 || !alpha.re.is_finite()
                 || !alpha.im.is_finite()
@@ -50,7 +51,8 @@ macro_rules! complex_product {
             let mut max_a: $real = 0.;
             let mut max_b: $real = 0.;
             const TILE: usize = 32;
-            const LANES: usize = $lanes;
+            const ROWS: usize = $rows;
+            const COLS: usize = $cols;
             let mut pack_a = |index, z: $type| {
                 if !z.re.is_finite() || !z.im.is_finite() {
                     return false;
@@ -64,8 +66,8 @@ macro_rules! complex_product {
                 };
                 true
             };
-            for row in (0..m).step_by(LANES) {
-                let rows = (m - row).min(LANES);
+            for row in (0..m).step_by(ROWS) {
+                let rows = (m - row).min(ROWS);
                 let offset = row * k;
                 if op_a == Transpose::None {
                     for depth in (0..k).step_by(TILE) {
@@ -101,8 +103,8 @@ macro_rules! complex_product {
                 };
                 true
             };
-            for col in (0..n).step_by(LANES) {
-                let cols = (n - col).min(LANES);
+            for col in (0..n).step_by(COLS) {
+                let cols = (n - col).min(COLS);
                 let offset = 2 * col * k;
                 if op_b == Transpose::None {
                     for p in 0..k {
@@ -169,6 +171,7 @@ impl AppleGemm {
         c32,
         supports_cgemm,
         try_cgemm_split,
+        16,
         16
     );
     complex_product!(
@@ -177,7 +180,8 @@ impl AppleGemm {
         f64,
         c64,
         supports_f64_gemm,
-        try_zgemm_split,
+        try_zgemm_wide_split,
+        16,
         8
     );
 }

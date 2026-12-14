@@ -53,26 +53,23 @@ macro_rules! packed_gemm {
             }
         }
 
-        // Four adjacent vectors per row share each A broadcast, reusing
-        // the four loaded B vectors across all rows of the microtile.
+        // Reuse each set of four RHS vectors across the whole register tile.
         #[inline(always)]
-        fn $kernel(a: &[[$scalar; 4]], b: &[[$vec; 4]], acc: &mut [[$vec; 4]; 4]) {
-            let [mut r0, mut r1, mut r2, mut r3] = *acc;
-            for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a.iter().zip(b) {
-                let update = |a, [c0, c1, c2, c3]: [$vec; 4]| {
-                    [
-                        $madd(a, b0, c0),
-                        $madd(a, b1, c1),
-                        $madd(a, b2, c2),
-                        $madd(a, b3, c3),
-                    ]
-                };
-                r0 = update(a0, r0);
-                r1 = update(a1, r1);
-                r2 = update(a2, r2);
-                r3 = update(a3, r3);
+        fn $kernel<const MR: usize>(
+            a: &[[$scalar; MR]],
+            b: &[[$vec; 4]],
+            acc: &mut [[$vec; 4]; MR],
+        ) {
+            let mut sums = *acc;
+            for (values, &[b0, b1, b2, b3]) in a.iter().zip(b) {
+                for (&a, [c0, c1, c2, c3]) in values.iter().zip(&mut sums) {
+                    *c0 = $madd(a, b0, *c0);
+                    *c1 = $madd(a, b1, *c1);
+                    *c2 = $madd(a, b2, *c2);
+                    *c3 = $madd(a, b3, *c3);
+                }
             }
-            *acc = [r0, r1, r2, r3];
+            *acc = sums;
         }
 
         pub(crate) fn $gemm(
@@ -98,9 +95,14 @@ macro_rules! packed_gemm {
             c: &mut MatrixMut<'_, $scalar>,
             triangle: Triangle,
         ) -> bool {
-            const MR: usize = 4;
+            // AArch64 has enough vector registers for a six-row tile.
+            const MR: usize = if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+                6
+            } else {
+                4
+            };
             const NR: usize = 4 * $lanes;
-            const M_TILES: usize = 8;
+            const M_TILES: usize = 32_usize.div_ceil(MR);
             const N_TILES: usize = 64 / NR;
             const KC: usize = 256;
             let (m, n) = (c.rows(), c.cols());
@@ -120,6 +122,39 @@ macro_rules! packed_gemm {
                 return false;
             }
 
+            let pack_a = |row: usize, p: usize, panel: &mut [[$scalar; MR]]| {
+                let active = (m - row).min(MR);
+                panel.fill([0.0; MR]);
+                if MIRROR_A {
+                    for (q, values) in panel.iter_mut().enumerate() {
+                        pack_symmetric_row(a, p + q, row, triangle, &mut values[..active]);
+                    }
+                } else if ta {
+                    for (q, values) in panel.iter_mut().enumerate() {
+                        values[..active].copy_from_slice(&a.row(p + q)[row..row + active]);
+                    }
+                } else {
+                    let depth = panel.len();
+                    for r in 0..active {
+                        for (values, &value) in panel.iter_mut().zip(&a.row(row + r)[p..p + depth])
+                        {
+                            values[r] = value;
+                        }
+                    }
+                }
+            };
+            let mut cached_a = Vec::new();
+            let a_elements = m.div_ceil(MR).saturating_mul(k);
+            if n >= 128
+                && m >= 64
+                && a_elements <= 8 * 1024 * 1024 / size_of::<[$scalar; MR]>()
+                && cached_a.try_reserve_exact(a_elements).is_ok()
+            {
+                cached_a.resize(a_elements, [0.0; MR]);
+                for (u, panel) in cached_a.chunks_exact_mut(k).enumerate() {
+                    pack_a(u * MR, 0, panel);
+                }
+            }
             let mut packed_a = [[[0.0; MR]; KC]; M_TILES];
             let mut packed_b = [[[<$vec>::ZERO; 4]; KC]; N_TILES];
             // Cache a 64-column RHS strip when it will serve multiple row
@@ -149,28 +184,9 @@ macro_rules! packed_gemm {
                             &mut packed_b
                         };
                         let pb = &mut panel[..cols.div_ceil(NR)];
-                        for (u, panel) in pa.iter_mut().enumerate() {
-                            let row = i + u * MR;
-                            let active = (m - row).min(MR);
-                            for (q, values) in panel[..depth].iter_mut().enumerate() {
-                                *values = [0.0; MR];
-                                if MIRROR_A {
-                                    // A column equals its logical row for a real symmetric matrix.
-                                    pack_symmetric_row(
-                                        a,
-                                        p + q,
-                                        row,
-                                        triangle,
-                                        &mut values[..active],
-                                    );
-                                } else if ta {
-                                    values[..active]
-                                        .copy_from_slice(&a.row(p + q)[row..row + active]);
-                                } else {
-                                    for (r, v) in values[..active].iter_mut().enumerate() {
-                                        *v = a.row(row + r)[p + q];
-                                    }
-                                }
+                        if cached_a.is_empty() {
+                            for (u, panel) in pa.iter_mut().enumerate() {
+                                pack_a(i + u * MR, p, &mut panel[..depth]);
                             }
                         }
                         // A single panel or the cache survives across row
@@ -207,9 +223,15 @@ macro_rules! packed_gemm {
                                 }
                             }
                         }
-                        for (a, acc_row) in pa.iter().zip(&mut tile) {
+                        for (u, acc_row) in tile[..pa.len()].iter_mut().enumerate() {
+                            let a = if cached_a.is_empty() {
+                                &pa[u][..depth]
+                            } else {
+                                let offset = (i / MR + u) * k + p;
+                                &cached_a[offset..offset + depth]
+                            };
                             for (b, acc) in pb.iter().zip(acc_row) {
-                                $kernel(&a[..depth], &b[..depth], acc);
+                                $kernel(a, &b[..depth], acc);
                             }
                         }
                     }

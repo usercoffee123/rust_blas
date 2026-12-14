@@ -555,7 +555,21 @@ fn measure<T>(
             (call(mode, state), Route::Lapacke)
         } else if matches!(
             case.routine,
-            Routine::Gels | Routine::Cgels | Routine::Zgels | Routine::Gges | Routine::Geqrf
+            Routine::Gels
+                | Routine::Cgels
+                | Routine::Zgels
+                | Routine::Gges
+                | Routine::Geqrf
+                | Routine::Getrf
+                | Routine::Gesv
+                | Routine::Sgesv
+                | Routine::Potrf
+                | Routine::Posv
+                | Routine::Dposv
+                | Routine::Zposv
+                | Routine::Gesvd
+                | Routine::Gesdd
+                | Routine::Gelss
         ) {
             let (result, sme) =
                 lapack::benchmark::with_qr_backend(mode == Backend::Portable, || call(mode, state));

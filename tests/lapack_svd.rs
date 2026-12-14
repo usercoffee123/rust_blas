@@ -314,3 +314,36 @@ fn singular_values_and_minimum_norm_solutions_match_the_reference() {
     compare(|re, im| Complex32::new(re as f32, im as f32));
     compare(Complex64::new);
 }
+
+#[test]
+fn tall_real_svd_reconstructs_after_qr_reduction() {
+    let (m, n) = (128, 32);
+    let a: Vec<f64> = (0..m * n)
+        .map(|p| {
+            let (i, j) = (p / n, p % n);
+            ((i * 37 + j * 17 + i * j * 13) % 97) as f64 / 97. + if i == j { 3. } else { 0. }
+        })
+        .collect();
+    let mut values = vec![0.; n];
+    let mut u = vec![0.; m * n];
+    let mut vh = vec![0.; n * n];
+    gesvd(
+        MatrixRef::new(&a, m, n).unwrap(),
+        &mut values,
+        Some(MatrixMut::new(&mut u, m, n).unwrap()),
+        Some(MatrixMut::new(&mut vh, n, n).unwrap()),
+    )
+    .unwrap();
+    assert!(values.windows(2).all(|pair| pair[0] >= pair[1]));
+    for i in 0..m {
+        for j in 0..n {
+            let reconstructed: f64 = (0..n)
+                .map(|p| u[i * n + p] * values[p] * vh[p * n + j])
+                .sum();
+            assert!(
+                (reconstructed - a[i * n + j]).abs() < 1e-10,
+                "entry ({i}, {j})"
+            );
+        }
+    }
+}

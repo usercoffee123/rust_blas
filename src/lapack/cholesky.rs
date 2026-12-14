@@ -3,11 +3,12 @@
 use std::mem::size_of;
 
 use crate::{
-    level3::herk, matrix::matrix_dot_adjoint, MatrixMut, MatrixRef, MatrixScalar, Transpose,
-    Triangle,
+    level3::{rank_update, BlockGemm},
+    matrix::matrix_dot_adjoint,
+    MatrixMut, MatrixRef, Transpose, Triangle,
 };
 
-use super::{potrf_unblocked, LapackError, LapackScalar};
+use super::{potrf_unblocked, qr_workspace, report_block_backend, LapackError, LapackScalar};
 
 const BLOCK: usize = 64;
 
@@ -28,13 +29,18 @@ pub(super) fn try_potrf<T: LapackScalar>(
     panel.try_reserve_exact(len).ok()?;
     panel.resize(len, T::zero());
 
-    Some(factor(triangle, a, &mut panel))
+    let mut workspace = qr_workspace();
+    let mut blocks = BlockGemm::new(Some(&mut workspace));
+    let result = factor(triangle, a, &mut panel, &mut blocks);
+    report_block_backend(&blocks);
+    Some(result)
 }
 
 fn factor<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let (n, stride) = (a.rows(), a.row_stride());
     for first in (0..n).step_by(BLOCK) {
@@ -97,13 +103,16 @@ fn factor<T: LapackScalar>(
             stride,
         )
         .expect("trailing matrix is in bounds");
-        herk(
-            -T::Real::one(),
+        rank_update(
+            -T::one(),
             panel,
+            None,
             Transpose::None,
             triangle,
-            T::Real::one(),
+            T::one(),
             output,
+            true,
+            blocks,
         )
         .expect("factor panel and trailing matrix have matching row counts");
     }

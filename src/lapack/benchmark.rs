@@ -1,4 +1,4 @@
-//! Scoped QR dispatch controls for the comparison benchmark.
+//! Scoped LAPACK dispatch controls for the comparison benchmark.
 
 use crate::GemmBackend;
 use std::cell::Cell;
@@ -21,7 +21,7 @@ impl Drop for Restore {
     }
 }
 
-/// Runs a public LAPACK call with optional portable QR and reports SME use.
+/// Runs a public LAPACK call with optional portable kernels and reports SME use.
 pub fn with_qr_backend<T>(portable: bool, run: impl FnOnce() -> T) -> (T, bool) {
     let _restore = Restore(STATE.replace(State {
         portable,

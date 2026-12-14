@@ -2,9 +2,8 @@ use super::cases::{Case, Op, Precision};
 use super::fixture_data::Data;
 use super::{ffi, Backend, Context, Route, Runner};
 use blas_rust::{
-    level2, level3, Complex32, Complex64, Diagonal, GemmOptions, GemvBackend, GemvOptions,
-    MatrixMut, MatrixRef, MatrixScalar, MetalGemmBackend, MetalRhs, MetalWorkspace, Side,
-    Transpose, Triangle,
+    level2, Complex32, Complex64, Diagonal, GemmOptions, GemvBackend, GemvOptions, MatrixMut,
+    MatrixRef, MatrixScalar, MetalGemmBackend, MetalRhs, MetalWorkspace, Side, Transpose, Triangle,
 };
 use std::fmt::Debug;
 use std::hint::black_box;
@@ -699,19 +698,38 @@ fn gbmv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     });
 }
 
+fn block_workspace(ctx: &mut Context, mode: Backend) -> &mut blas_rust::GemmWorkspace {
+    if mode == Backend::Portable {
+        &mut ctx.portable
+    } else {
+        &mut ctx.native
+    }
+}
+
+fn block_route(sme: bool) -> Route {
+    if sme {
+        Route::LapackSme
+    } else {
+        Route::Portable
+    }
+}
+
 fn syrk<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     let (n, k, pad) = (case.m, case.k, case.pad);
     let a = data.matrix::<V>(n, k, pad);
     let av = MatrixRef::with_stride(&a, n, k, k + pad).unwrap();
     let c = data.matrix::<V>(n, n, pad);
-    runner.compare(case, &c, false, 1, 0., V::close, |_, mode, out, _| {
+    runner.compare(case, &c, false, 1, 0., V::close, |ctx, mode, out, _| {
         if mode == Backend::OpenBlas {
             V::open_syrk(case, &a, out);
             Route::OpenBlas
         } else {
             let cv = MatrixMut::with_stride(out, n, n, n + pad).unwrap();
-            level3::syrk(V::one(), av, N, Triangle::Upper, V::zero(), cv).unwrap();
-            Route::Portable
+            block_route(
+                block_workspace(ctx, mode)
+                    .syrk(V::one(), av, N, Triangle::Upper, V::zero(), cv)
+                    .unwrap(),
+            )
         }
     });
 }
@@ -768,7 +786,7 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
         op,
         Op::Ger | Op::Trmv | Op::Trsv | Op::Tbsv | Op::Trmm | Op::Trsm
     );
-    runner.compare(case, &out, reset, 1, 0., f64::close, |_, mode, out, _| {
+    runner.compare(case, &out, reset, 1, 0., f64::close, |ctx, mode, out, _| {
         if mode == Backend::OpenBlas {
             unsafe {
                 match op {
@@ -904,10 +922,34 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                 Op::Trmv => level2::trmv(tri, case.ta, diag, av, out),
                 Op::Tbsv => level2::tbsv(tri, case.ta, diag, av, k as usize, out),
                 Op::Ger => level2::ger(1., &x, y.as_ref().unwrap(), output(out)),
-                Op::Syr2k => level3::syr2k(1., av, bv.unwrap(), N, tri, 0., output(out)),
-                Op::Symm => level3::symm(1., av, bv.unwrap(), Side::Left, tri, 0., output(out)),
-                Op::Trmm => level3::trmm(1., av, N, Side::Left, tri, diag, output(out)),
-                Op::Trsm => level3::trsm(1., av, N, Side::Left, tri, diag, output(out)),
+                Op::Syr2k => {
+                    return block_route(
+                        block_workspace(ctx, mode)
+                            .syr2k(1., av, bv.unwrap(), N, tri, 0., output(out))
+                            .unwrap(),
+                    )
+                }
+                Op::Symm => {
+                    return block_route(
+                        block_workspace(ctx, mode)
+                            .symm(1., av, bv.unwrap(), Side::Left, tri, 0., output(out))
+                            .unwrap(),
+                    )
+                }
+                Op::Trmm => {
+                    return block_route(
+                        block_workspace(ctx, mode)
+                            .trmm(1., av, N, Side::Left, tri, diag, output(out))
+                            .unwrap(),
+                    )
+                }
+                Op::Trsm => {
+                    return block_route(
+                        block_workspace(ctx, mode)
+                            .trsm(1., av, N, Side::Left, tri, diag, output(out))
+                            .unwrap(),
+                    )
+                }
                 _ => unreachable!(),
             }
             .unwrap();
@@ -959,7 +1001,7 @@ fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
         1,
         0.,
         C::close,
-        |_, mode, out, _| {
+        |ctx, mode, out, _| {
             if mode == Backend::OpenBlas {
                 unsafe {
                     match case.op {
@@ -1041,9 +1083,27 @@ fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
                 match case.op {
                     Hemv => level2::hemv(tri, one, av, &x, zero, out),
                     Gerc => level2::gerc(alpha, &x, &y, output(out)),
-                    Hemm => level3::hemm(one, av, bv.unwrap(), Side::Left, tri, zero, output(out)),
-                    Herk => level3::herk(1., av, N, tri, 0., output(out)),
-                    Her2k => level3::her2k(alpha, av, bv.unwrap(), N, tri, 0., output(out)),
+                    Hemm => {
+                        return block_route(
+                            block_workspace(ctx, mode)
+                                .hemm(one, av, bv.unwrap(), Side::Left, tri, zero, output(out))
+                                .unwrap(),
+                        )
+                    }
+                    Herk => {
+                        return block_route(
+                            block_workspace(ctx, mode)
+                                .herk(1., av, N, tri, 0., output(out))
+                                .unwrap(),
+                        )
+                    }
+                    Her2k => {
+                        return block_route(
+                            block_workspace(ctx, mode)
+                                .her2k(alpha, av, bv.unwrap(), N, tri, 0., output(out))
+                                .unwrap(),
+                        )
+                    }
                     _ => unreachable!(),
                 }
                 .unwrap();

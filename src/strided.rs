@@ -252,6 +252,36 @@ impl<'a, T> StridedMut<'a, T> {
         Some((self.unit_stride_data_mut()?, other.data))
     }
 
+    #[inline]
+    pub(crate) fn update_stride_two_or_four(&mut self, update: impl FnMut(&mut T)) -> bool {
+        match self.stride.unsigned_abs() {
+            2 => self.update_strided_chunks::<2, 8>(update),
+            4 => self.update_strided_chunks::<4, 16>(update),
+            _ => return false,
+        }
+        true
+    }
+
+    #[inline]
+    fn update_strided_chunks<const STRIDE: usize, const CHUNK: usize>(
+        &mut self,
+        mut update: impl FnMut(&mut T),
+    ) {
+        // Physical order is equivalent for independent unary updates, even
+        // for a reversed view. The last group may omit trailing padding.
+        let end = self.len.saturating_sub(1) / 4 * CHUNK;
+        let (blocks, tail) = self.data.split_at_mut(end);
+        for block in blocks.as_chunks_mut::<CHUNK>().0 {
+            update(&mut block[0]);
+            update(&mut block[STRIDE]);
+            update(&mut block[2 * STRIDE]);
+            update(&mut block[3 * STRIDE]);
+        }
+        for item in tail.iter_mut().step_by(STRIDE) {
+            update(item);
+        }
+    }
+
     /// Applies an elementwise update to matching stride-two views.
     /// The caller has already checked that the lengths match.
     #[inline]
