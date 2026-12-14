@@ -44,7 +44,12 @@ pub(crate) fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
         store_f32(y2 + alpha * x2, &mut y[8..12]);
         store_f32(y3 + alpha * x3, &mut y[12..16]);
     }
-    for (xi, yi) in x_tail.iter().zip(y_chunks.into_remainder()) {
+    let (x_blocks, x_tail) = x_tail.as_chunks::<4>();
+    let (y_blocks, y_tail) = y_chunks.into_remainder().as_chunks_mut::<4>();
+    for (x, y) in x_blocks.iter().zip(y_blocks) {
+        store_f32(load_f32(y) + alpha * load_f32(x), y);
+    }
+    for (xi, yi) in x_tail.iter().zip(y_tail) {
         *yi += alpha_value * *xi;
     }
 }
@@ -74,6 +79,56 @@ pub(crate) fn axpy_f64(alpha: f64, x: &[f64], y: &mut [f64]) {
         *yi += alpha_value * *xi;
     }
 }
+
+macro_rules! complex_axpy {
+    ($name:ident, $scalar:ty, $vector:ident, $width:literal) => {
+        #[inline]
+        pub(crate) fn $name(alpha: $scalar, x: &[$scalar], y: &mut [$scalar]) {
+            let (x_blocks, x_tail) = x.as_chunks::<8>();
+            let (y_blocks, y_tail) = y.as_chunks_mut::<8>();
+            let real = $vector::splat(alpha.re);
+            // The adjacent lane supplies the cross term. Real lanes subtract
+            // it and imaginary lanes add it.
+            let cross = $vector::new(std::array::from_fn(|lane| {
+                if lane % 2 == 0 {
+                    -alpha.im
+                } else {
+                    alpha.im
+                }
+            }));
+            for (x, y) in x_blocks.iter().zip(y_blocks) {
+                let (xs, _) = x.as_chunks::<$width>();
+                let (ys, _) = y.as_chunks_mut::<$width>();
+                for (x, y) in xs.iter().zip(ys) {
+                    let pack = |values: &[$scalar; $width]| {
+                        std::array::from_fn(|lane| {
+                            let value = values[lane / 2];
+                            if lane % 2 == 0 {
+                                value.re
+                            } else {
+                                value.im
+                            }
+                        })
+                    };
+                    let source = pack(x);
+                    let swapped = std::array::from_fn(|lane| source[lane ^ 1]);
+                    let product = real * $vector::new(source) + cross * $vector::new(swapped);
+                    let result = ($vector::new(pack(y)) + product).to_array();
+                    for (output, pair) in y.iter_mut().zip(result.as_chunks::<2>().0) {
+                        *output = <$scalar>::new(pair[0], pair[1]);
+                    }
+                }
+            }
+            for (x, y) in x_tail.iter().zip(y_tail) {
+                y.re += alpha.re * x.re - alpha.im * x.im;
+                y.im += alpha.re * x.im + alpha.im * x.re;
+            }
+        }
+    };
+}
+
+complex_axpy!(complex_axpy_f32, Complex32, f32x4, 2);
+complex_axpy!(complex_axpy_f64, Complex64, f64x2, 1);
 
 // Transposed, row-major GEMV is a series of scaled row updates. Keep
 // each output tile in registers for four updates before writing it back.
@@ -349,38 +404,50 @@ fn max_numbers_f64(v: f64x2) -> f64x2 {
 }
 
 macro_rules! iamax_blocks {
-    ($name:ident, $elem:ty, $real:ty, $width:literal, $load:ident, $clean:ident, $magnitude:expr) => {
+    ($name:ident, $strided:ident, $elem:ty, $real:ty, $width:literal, $load:ident, $clean:ident, $magnitude:expr) => {
         #[inline]
-        pub(crate) fn $name(x: &[$elem]) -> Option<usize> {
+        pub(crate) fn $name<const STEP: usize>(x: &[$elem]) -> Option<usize> {
             let magnitude = $magnitude;
             let mut best = magnitude(x.first()?);
             if best.is_nan() {
                 return Some(0);
             }
-            const HALF: usize = $width * 8;
-            const BLOCK: usize = HALF * 2;
-            let chunks = x.chunks_exact(BLOCK);
-            let tail = chunks.remainder();
+            const LANES: usize = $width;
+            let group = LANES * STEP * 8;
+            let span = if STEP == 1 { 2 * group } else { group };
+            let block_len = span / STEP;
+            let chunks = x.chunks_exact(span);
+            let mut tail = chunks.remainder();
+            let mut tail_start = (x.len() - tail.len()) / STEP;
             let mut winner = None;
-            for (block, chunk) in chunks.enumerate() {
+            let mut consider = |start, chunk: &[$elem]| {
                 let reduce = |x: &[$elem]| {
-                    let a = $clean($load(&x[..$width]));
-                    let b = $clean($load(&x[$width..2 * $width]));
-                    let c = $clean($load(&x[2 * $width..3 * $width]));
-                    let d = $clean($load(&x[3 * $width..4 * $width]));
-                    let e = $clean($load(&x[4 * $width..5 * $width]));
-                    let f = $clean($load(&x[5 * $width..6 * $width]));
-                    let g = $clean($load(&x[6 * $width..7 * $width]));
-                    let h = $clean($load(&x[7 * $width..8 * $width]));
+                    let a = $clean($load::<STEP>(x));
+                    let b = $clean($load::<STEP>(&x[LANES * STEP..]));
+                    let c = $clean($load::<STEP>(&x[2 * LANES * STEP..]));
+                    let d = $clean($load::<STEP>(&x[3 * LANES * STEP..]));
+                    let e = $clean($load::<STEP>(&x[4 * LANES * STEP..]));
+                    let f = $clean($load::<STEP>(&x[5 * LANES * STEP..]));
+                    let g = $clean($load::<STEP>(&x[6 * LANES * STEP..]));
+                    let h = $clean($load::<STEP>(&x[7 * LANES * STEP..]));
                     a.fast_max(b)
                         .fast_max(c.fast_max(d))
                         .fast_max(e.fast_max(f).fast_max(g.fast_max(h)))
                 };
-                let lanes = reduce(&chunk[..HALF]).fast_max(reduce(&chunk[HALF..]));
+                let first = reduce(chunk);
+                let lanes = if STEP == 1 {
+                    first.fast_max(reduce(&chunk[group..]))
+                } else {
+                    first
+                };
                 let top = if cfg!(all(target_arch = "aarch64", target_feature = "neon"))
                     && lanes.is_nan().any()
                 {
-                    chunk.iter().map(magnitude).fold(0.0 as $real, <$real>::max)
+                    chunk
+                        .iter()
+                        .step_by(STEP)
+                        .map(magnitude)
+                        .fold(0.0 as $real, <$real>::max)
                 } else {
                     lanes
                         .to_array()
@@ -389,11 +456,20 @@ macro_rules! iamax_blocks {
                 };
                 if top > best {
                     best = top;
-                    winner = Some(block * BLOCK);
+                    winner = Some(start);
                 }
+            };
+            for (block, chunk) in chunks.enumerate() {
+                consider(block * block_len, chunk);
             }
-            let tail_start = x.len() - tail.len();
-            for (i, v) in tail.iter().enumerate() {
+            // The last selected element may sit at the end of the slice,
+            // with no space left for the padding of its final lane.
+            if STEP > 1 && tail.len().div_ceil(STEP) == block_len {
+                consider(tail_start, tail);
+                tail_start += block_len;
+                tail = &[];
+            }
+            for (i, v) in tail.iter().step_by(STEP).enumerate() {
                 let value = magnitude(v);
                 if value > best {
                     best = value;
@@ -401,24 +477,54 @@ macro_rules! iamax_blocks {
                 }
             }
             match winner {
-                Some(start) if start < tail_start => x[start..start + BLOCK]
+                Some(start) if STEP == 1 && start < tail_start => x[start..start + block_len]
                     .iter()
+                    .position(|v| magnitude(v) == best)
+                    .map(|i| start + i),
+                Some(start) if start < tail_start => x[start * STEP..]
+                    .iter()
+                    .step_by(STEP)
+                    .take(block_len)
                     .position(|v| magnitude(v) == best)
                     .map(|i| start + i),
                 Some(index) => Some(index),
                 None => Some(0),
             }
         }
+
+        #[inline]
+        pub(crate) fn $strided(x: &crate::Strided<'_, $elem>) -> Option<usize> {
+            let (data, step) = x.storage();
+            match step {
+                1 => $name::<1>(data),
+                2 => $name::<2>(data),
+                4 => $name::<4>(data),
+                _ => {
+                    let magnitude = $magnitude;
+                    let mut iter = x.iter().enumerate();
+                    let (mut best_index, first) = iter.next()?;
+                    let mut best = magnitude(first);
+                    for (index, value) in iter {
+                        let value = magnitude(value);
+                        if value > best {
+                            best = value;
+                            best_index = index;
+                        }
+                    }
+                    Some(best_index)
+                }
+            }
+        }
     };
 }
 
 #[inline]
-fn abs_f32(x: &[f32]) -> f32x4 {
-    load_f32(x).abs()
+fn abs_f32<const STEP: usize>(x: &[f32]) -> f32x4 {
+    f32x4::new([x[0], x[STEP], x[2 * STEP], x[3 * STEP]]).abs()
 }
 #[inline]
-fn abs_f64(x: &[f64]) -> f64x2 {
-    load_f64(x).abs()
+fn abs_f64<const STEP: usize>(x: &[f64]) -> f64x2 {
+    f64x2::new([x[0], x[STEP]]).abs()
 }
 
 #[inline]
@@ -436,21 +542,34 @@ fn components_f64(x: &[Complex64]) -> (f64x2, f64x2) {
     )
 }
 #[inline]
-fn complex_abs_f32(x: &[Complex32]) -> f32x4 {
-    f32x4::new([
-        x[0].re.abs() + x[0].im.abs(),
-        x[1].re.abs() + x[1].im.abs(),
-        x[2].re.abs() + x[2].im.abs(),
-        x[3].re.abs() + x[3].im.abs(),
-    ])
+fn complex_abs_f32<const STEP: usize>(x: &[Complex32]) -> f32x4 {
+    if STEP == 1 {
+        return f32x4::new([
+            x[0].re.abs() + x[0].im.abs(),
+            x[1].re.abs() + x[1].im.abs(),
+            x[2].re.abs() + x[2].im.abs(),
+            x[3].re.abs() + x[3].im.abs(),
+        ]);
+    }
+    let x = [x[0], x[STEP], x[2 * STEP], x[3 * STEP]];
+    let re = f32x4::new(x.map(|v| v.re));
+    let im = f32x4::new(x.map(|v| v.im));
+    re.abs() + im.abs()
 }
+
 #[inline]
-fn complex_abs_f64(x: &[Complex64]) -> f64x2 {
-    f64x2::new([x[0].re.abs() + x[0].im.abs(), x[1].re.abs() + x[1].im.abs()])
+fn complex_abs_f64<const STEP: usize>(x: &[Complex64]) -> f64x2 {
+    if STEP == 1 {
+        return f64x2::new([x[0].re.abs() + x[0].im.abs(), x[1].re.abs() + x[1].im.abs()]);
+    }
+    let re = f64x2::new([x[0].re, x[STEP].re]);
+    let im = f64x2::new([x[0].im, x[STEP].im]);
+    re.abs() + im.abs()
 }
 
 iamax_blocks!(
     iamax_f32,
+    strided_iamax_f32,
     f32,
     f32,
     4,
@@ -460,6 +579,7 @@ iamax_blocks!(
 );
 iamax_blocks!(
     iamax_f64,
+    strided_iamax_f64,
     f64,
     f64,
     2,
@@ -469,6 +589,7 @@ iamax_blocks!(
 );
 iamax_blocks!(
     complex_iamax_f32,
+    strided_complex_iamax_f32,
     Complex32,
     f32,
     4,
@@ -478,6 +599,7 @@ iamax_blocks!(
 );
 iamax_blocks!(
     complex_iamax_f64,
+    strided_complex_iamax_f64,
     Complex64,
     f64,
     2,

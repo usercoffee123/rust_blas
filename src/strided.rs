@@ -148,6 +148,12 @@ impl<'a, T> Strided<'a, T> {
         (self.stride == 1).then_some(self.data)
     }
 
+    /// Returns the backing span and its signed increment.
+    #[inline]
+    pub(crate) fn storage(&self) -> (&'a [T], isize) {
+        (self.data, self.stride)
+    }
+
     /// Iterates over the elements in logical vector order.
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> + '_ {
@@ -252,6 +258,55 @@ impl<'a, T> StridedMut<'a, T> {
         Some((self.unit_stride_data_mut()?, other.data))
     }
 
+    /// Updates two vectors with matching directions and increments.
+    /// The caller has already checked that the lengths match.
+    #[inline]
+    pub(crate) fn update_mut_pair_stride_two_or_four(
+        &mut self,
+        other: &mut StridedMut<'_, T>,
+        update: impl FnMut(&mut T, &mut T),
+    ) -> bool {
+        if self.stride != other.stride {
+            return false;
+        }
+        match self.stride.unsigned_abs() {
+            2 => self.update_strided_mut_pair::<2, 8>(other, update),
+            4 => self.update_strided_mut_pair::<4, 16>(other, update),
+            _ => return false,
+        }
+        true
+    }
+
+    #[inline]
+    fn update_strided_mut_pair<const STEP: usize, const BLOCK: usize>(
+        &mut self,
+        other: &mut StridedMut<'_, T>,
+        mut update: impl FnMut(&mut T, &mut T),
+    ) {
+        // A view can end at its last selected element, without padding.
+        let end = self.len.saturating_sub(1) / 4 * BLOCK;
+        let (left, left_tail) = self.data.split_at_mut(end);
+        let (right, right_tail) = other.data.split_at_mut(end);
+        for (left, right) in left
+            .as_chunks_mut::<BLOCK>()
+            .0
+            .iter_mut()
+            .zip(right.as_chunks_mut::<BLOCK>().0)
+        {
+            update(&mut left[0], &mut right[0]);
+            update(&mut left[STEP], &mut right[STEP]);
+            update(&mut left[2 * STEP], &mut right[2 * STEP]);
+            update(&mut left[3 * STEP], &mut right[3 * STEP]);
+        }
+        for (left, right) in left_tail
+            .iter_mut()
+            .step_by(STEP)
+            .zip(right_tail.iter_mut().step_by(STEP))
+        {
+            update(left, right);
+        }
+    }
+
     #[inline]
     pub(crate) fn update_stride_two_or_four(&mut self, update: impl FnMut(&mut T)) -> bool {
         match self.stride.unsigned_abs() {
@@ -282,43 +337,56 @@ impl<'a, T> StridedMut<'a, T> {
         }
     }
 
-    /// Applies an elementwise update to matching stride-two views.
+    /// Applies an elementwise update to matching stride-two or stride-four views.
     /// The caller has already checked that the lengths match.
     #[inline]
-    pub(crate) fn update_stride_two(
+    pub(crate) fn update_pair_stride_two_or_four(
+        &mut self,
+        source: &Strided<'_, T>,
+        update: impl FnMut(&T, &mut T),
+    ) -> bool {
+        if self.stride != source.stride {
+            return false;
+        }
+        match self.stride.unsigned_abs() {
+            2 => self.update_binary_chunks::<2, 8>(source, update),
+            4 => self.update_binary_chunks::<4, 16>(source, update),
+            _ => return false,
+        }
+        true
+    }
+
+    #[inline]
+    fn update_binary_chunks<const STRIDE: usize, const CHUNK: usize>(
         &mut self,
         source: &Strided<'_, T>,
         mut update: impl FnMut(&T, &mut T),
-    ) -> bool {
+    ) {
         // Two reversed views can be traversed in physical order because
         // reversal preserves the pairing between their elements.
-        if self.stride != source.stride || self.stride.unsigned_abs() != 2 {
-            return false;
-        }
         // Leave the final lane group for the tail. Either view may
         // end immediately at its last selected element.
-        let end = self.len.saturating_sub(1) / 4 * 8;
+        let end = self.len.saturating_sub(1) / 4 * CHUNK;
         let (src_blocks, src_tail) = source.data.split_at(end);
         let (dst_blocks, dst_tail) = self.data.split_at_mut(end);
         for (src, dst) in src_blocks
-            .as_chunks::<8>()
+            .as_chunks::<CHUNK>()
             .0
             .iter()
-            .zip(dst_blocks.as_chunks_mut::<8>().0)
+            .zip(dst_blocks.as_chunks_mut::<CHUNK>().0)
         {
             update(&src[0], &mut dst[0]);
-            update(&src[2], &mut dst[2]);
-            update(&src[4], &mut dst[4]);
-            update(&src[6], &mut dst[6]);
+            update(&src[STRIDE], &mut dst[STRIDE]);
+            update(&src[2 * STRIDE], &mut dst[2 * STRIDE]);
+            update(&src[3 * STRIDE], &mut dst[3 * STRIDE]);
         }
         for (src, dst) in src_tail
             .iter()
-            .step_by(2)
-            .zip(dst_tail.iter_mut().step_by(2))
+            .step_by(STRIDE)
+            .zip(dst_tail.iter_mut().step_by(STRIDE))
         {
             update(src, dst);
         }
-        true
     }
 
     /// Copies elements in logical order after checking lengths.
@@ -332,7 +400,11 @@ impl<'a, T> StridedMut<'a, T> {
             dst.copy_from_slice(src);
             return Ok(());
         }
-        if self.update_stride_two(source, |src, dst| *dst = *src) {
+        if self.update_pair_stride_two_or_four(source, |src, dst| *dst = *src) {
+            return Ok(());
+        }
+        if self.stride == source.stride && self.stride.unsigned_abs() == 16 {
+            self.update_binary_chunks::<16, 64>(source, |src, dst| *dst = *src);
             return Ok(());
         }
         for (src, dst) in source.iter().zip(self.iter_mut()) {

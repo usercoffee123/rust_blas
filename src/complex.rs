@@ -41,7 +41,7 @@ complex_type!(Complex32, f32);
 complex_type!(Complex64, f64);
 
 macro_rules! complex_level1 {
-    ($module:ident, $complex:ident, $real:ty, $iamax:path, $asum:path, $dot:path) => {
+    ($module:ident, $complex:ident, $real:ty, $iamax:ident, $strided_iamax:path, $asum:path, $dot:path, $axpy:path) => {
         #[doc = concat!("Complex BLAS-1 operations for `", stringify!($complex), "` values.")]
         pub(crate) mod $module {
             use super::$complex;
@@ -50,6 +50,21 @@ macro_rules! complex_level1 {
             #[inline]
             fn multiply(x: $complex, y: $complex) -> $complex {
                 $complex::new(x.re * y.re - x.im * y.im, x.re * y.im + x.im * y.re)
+            }
+
+            #[inline]
+            fn add_scaled_pair(alpha: $complex, x: &$complex, y: &mut $complex) {
+                let product = multiply(alpha, *x);
+                y.re += product.re;
+                y.im += product.im;
+            }
+
+            #[inline]
+            fn rotate_pair(c: $real, s: $real, x: &mut $complex, y: &mut $complex) {
+                let old_x = *x;
+                let old_y = *y;
+                *x = $complex::new(c * old_x.re + s * old_y.re, c * old_x.im + s * old_y.im);
+                *y = $complex::new(c * old_y.re - s * old_x.re, c * old_y.im - s * old_x.im);
             }
 
             #[inline]
@@ -101,7 +116,7 @@ macro_rules! complex_level1 {
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
                     let x = self;
-                    $iamax(x)
+                    crate::simd::$iamax::<1>(x)
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
@@ -144,20 +159,7 @@ macro_rules! complex_level1 {
                 }
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
-                    if let Some(x) = self.as_slice() {
-                        return $iamax(x);
-                    }
-                    let mut iter = self.iter().enumerate();
-                    let (mut best_index, first) = iter.next()?;
-                    let mut best = first.re.abs() + first.im.abs();
-                    for (index, value) in iter {
-                        let magnitude = value.re.abs() + value.im.abs();
-                        if magnitude > best {
-                            best = magnitude;
-                            best_index = index;
-                        }
-                    }
-                    Some(best_index)
+                    $strided_iamax(self)
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
@@ -216,10 +218,12 @@ macro_rules! complex_level1 {
                     if alpha.re == 0.0 && alpha.im == 0.0 {
                         return Ok(());
                     }
-                    for (x, y) in x.iter().zip(y.iter_mut()) {
-                        let product = multiply(alpha, *x);
-                        y.re += product.re;
-                        y.im += product.im;
+                    if x.len() >= 64 {
+                        $axpy(alpha, x, y);
+                    } else {
+                        for (x, y) in x.iter().zip(y.iter_mut()) {
+                            add_scaled_pair(alpha, x, y);
+                        }
                     }
                     Ok(())
                 }
@@ -258,6 +262,9 @@ macro_rules! complex_level1 {
                         crate::VectorMut::scale(x, alpha);
                         return;
                     }
+                    if self.update_stride_two_or_four(|value| *value = multiply(alpha, *value)) {
+                        return;
+                    }
                     for value in self.iter_mut() {
                         *value = multiply(alpha, *value);
                     }
@@ -276,10 +283,11 @@ macro_rules! complex_level1 {
                     if alpha.re == 0.0 && alpha.im == 0.0 {
                         return Ok(());
                     }
+                    if self.update_pair_stride_two_or_four(x, |x, y| add_scaled_pair(alpha, x, y)) {
+                        return Ok(());
+                    }
                     for (x, y) in x.iter().zip(self.iter_mut()) {
-                        let product = multiply(alpha, *x);
-                        y.re += product.re;
-                        y.im += product.im;
+                        add_scaled_pair(alpha, x, y);
                     }
                     Ok(())
                 }
@@ -326,10 +334,7 @@ macro_rules! complex_level1 {
             ) -> Result<(), LengthMismatch> {
                 crate::check_lengths(x.len(), y.len())?;
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-                    let old_x = *x;
-                    let old_y = *y;
-                    *x = $complex::new(c * old_x.re + s * old_y.re, c * old_x.im + s * old_y.im);
-                    *y = $complex::new(c * old_y.re - s * old_x.re, c * old_y.im - s * old_x.im);
+                    rotate_pair(c, s, x, y);
                 }
                 Ok(())
             }
@@ -400,11 +405,11 @@ macro_rules! complex_level1 {
                     return rot(c, s, x, y);
                 }
                 crate::check_lengths(x.len(), y.len())?;
+                if x.update_mut_pair_stride_two_or_four(&mut y, |x, y| rotate_pair(c, s, x, y)) {
+                    return Ok(());
+                }
                 for (x, y) in x.iter_mut().zip(y.iter_mut()) {
-                    let old_x = *x;
-                    let old_y = *y;
-                    *x = $complex::new(c * old_x.re + s * old_y.re, c * old_x.im + s * old_y.im);
-                    *y = $complex::new(c * old_y.re - s * old_x.re, c * old_y.im - s * old_x.im);
+                    rotate_pair(c, s, x, y);
                 }
                 Ok(())
             }
@@ -416,15 +421,19 @@ complex_level1!(
     c,
     Complex32,
     f32,
-    crate::simd::complex_iamax_f32,
+    complex_iamax_f32,
+    crate::simd::strided_complex_iamax_f32,
     crate::simd::complex_asum_f32,
-    crate::simd::complex_dot_f32
+    crate::simd::complex_dot_f32,
+    crate::simd::complex_axpy_f32
 );
 complex_level1!(
     z,
     Complex64,
     f64,
-    crate::simd::complex_iamax_f64,
+    complex_iamax_f64,
+    crate::simd::strided_complex_iamax_f64,
     crate::simd::complex_asum_f64,
-    crate::simd::complex_dot_f64
+    crate::simd::complex_dot_f64,
+    crate::simd::complex_axpy_f64
 );

@@ -94,7 +94,7 @@ fn nrm2_f32_slice(values: &[f32]) -> f32 {
 
 #[inline]
 fn nrm2_f64_slice(values: &[f64]) -> f64 {
-    if values.len() >= 32 {
+    if values.len() >= 8 {
         let sum = sum_squares_f64(values);
         // Fall back when the unscaled sum overflowed or subnormal squares
         // could contribute more than a rounding unit to the sum.
@@ -106,7 +106,7 @@ fn nrm2_f64_slice(values: &[f64]) -> f64 {
 }
 
 macro_rules! real_level1 {
-    ($module:ident, $ty:ty, $norm:ident, $norm_slice:ident, $axpy:path, $dot:path, $asum:path, $iamax:path, $scal:path, {$($mixed:item)*}) => {
+    ($module:ident, $ty:ty, $norm:ident, $norm_slice:ident, $axpy:path, $dot:path, $asum:path, $iamax:ident, $strided_iamax:path, $scal:path, {$($mixed:item)*}) => {
         #[doc = concat!("Real BLAS-1 operations for `", stringify!($ty), "` values.")]
         pub(crate) mod $module {
             use crate::LengthMismatch;
@@ -127,7 +127,7 @@ macro_rules! real_level1 {
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
                     let x = self;
-                    $iamax(x)
+                    crate::simd::$iamax::<1>(x)
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$ty, LengthMismatch> {
@@ -157,20 +157,7 @@ macro_rules! real_level1 {
                 }
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
-                    if let Some(x) = self.as_slice() {
-                        return $iamax(x);
-                    }
-                    let mut iter = self.iter().copied().enumerate();
-                    let (mut best_index, first) = iter.next()?;
-                    let mut best_value = first.abs();
-                    for (index, value) in iter {
-                        let value = value.abs();
-                        if value > best_value {
-                            best_index = index;
-                            best_value = value;
-                        }
-                    }
-                    Some(best_index)
+                    $strided_iamax(self)
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$ty, LengthMismatch> {
@@ -179,6 +166,21 @@ macro_rules! real_level1 {
                     }
                     crate::check_lengths(self.len(), other.len())?;
                     let mut sum: $ty = 0.0;
+                    if let ((x, 2), (y, 2)) = (self.storage(), other.storage()) {
+                        let end = x.len().min(y.len()) / 8 * 8;
+                        let (x, x_tail) = x.split_at(end);
+                        let (y, y_tail) = y.split_at(end);
+                        for (x, y) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+                            sum += x[0] * y[0];
+                            sum += x[2] * y[2];
+                            sum += x[4] * y[4];
+                            sum += x[6] * y[6];
+                        }
+                        for (x, y) in x_tail.iter().step_by(2).zip(y_tail.iter().step_by(2)) {
+                            sum += *x * *y;
+                        }
+                        return Ok(sum);
+                    }
                     for (xi, yi) in self.iter().zip(other.iter()) {
                         sum += *xi * *yi;
                     }
@@ -251,7 +253,7 @@ macro_rules! real_level1 {
                         $axpy(alpha, x, y);
                         return Ok(());
                     }
-                    if self.update_stride_two(x, |xi, yi| *yi += alpha * *xi) {
+                    if self.update_pair_stride_two_or_four(x, |xi, yi| *yi += alpha * *xi) {
                         return Ok(());
                     }
                     for (xi, yi) in x.iter().zip(self.iter_mut()) {
@@ -510,7 +512,8 @@ real_level1!(
     crate::simd::axpy_f32,
     crate::simd::dot_f32,
     crate::simd::asum_f32,
-    crate::simd::iamax_f32,
+    iamax_f32,
+    crate::simd::strided_iamax_f32,
     crate::simd::scal_f32,
     {
         /// Computes a single-precision dot product with double-precision accumulation.
@@ -547,7 +550,8 @@ real_level1!(
     crate::simd::axpy_f64,
     crate::simd::dot_f64,
     crate::simd::asum_f64,
-    crate::simd::iamax_f64,
+    iamax_f64,
+    crate::simd::strided_iamax_f64,
     crate::simd::scal_f64,
     {
         /// Computes a double-precision dot product from single-precision vectors.

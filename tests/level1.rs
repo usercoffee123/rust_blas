@@ -102,42 +102,140 @@ fn long_norms_preserve_extreme_values_and_exception_order() {
 }
 
 #[test]
-fn stride_two_copy_preserves_gaps_and_a_short_final_group() {
+fn fixed_stride_copy_preserves_gaps_and_a_short_final_group() {
+    for stride in [2, 4, 16] {
+        check_fixed_stride_copy(stride);
+    }
+}
+
+fn check_fixed_stride_copy(stride: usize) {
     for len in [0_usize, 1, 4, 5, 8, 9] {
-        let padded_len = 2 * len;
-        let span_len = padded_len.saturating_sub(1);
+        let padded_len = stride * len;
+        let span_len = padded_len.saturating_sub(stride - 1);
         let mut source = vec![usize::MAX; padded_len];
-        for (i, value) in source.iter_mut().step_by(2).enumerate() {
+        for (i, value) in source.iter_mut().step_by(stride).enumerate() {
             *value = i;
         }
         let check = |out: &[usize]| {
             for (i, &value) in out.iter().enumerate() {
-                assert_eq!(value, if i % 2 == 0 { i / 2 } else { usize::MAX });
+                assert_eq!(value, if i % stride == 0 { i / stride } else { usize::MAX });
             }
         };
 
         let mut padded = vec![usize::MAX; padded_len];
-        StridedMut::every(&mut padded, 2)
+        StridedMut::every(&mut padded, stride)
             .unwrap()
-            .copy_from(&Strided::new(&source[..span_len], 0, 2, len).unwrap())
+            .copy_from(&Strided::new(&source[..span_len], 0, stride as isize, len).unwrap())
             .unwrap();
         check(&padded);
 
         let mut cropped = vec![usize::MAX; span_len];
-        StridedMut::new(&mut cropped, 0, 2, len)
+        StridedMut::new(&mut cropped, 0, stride as isize, len)
             .unwrap()
-            .copy_from(&Strided::every(&source, 2).unwrap())
+            .copy_from(&Strided::every(&source, stride).unwrap())
             .unwrap();
         check(&cropped);
 
         let start = span_len.saturating_sub(1);
         cropped.fill(usize::MAX);
-        StridedMut::new(&mut cropped, start, -2, len)
+        let reverse = -(stride as isize);
+        StridedMut::new(&mut cropped, start, reverse, len)
             .unwrap()
-            .copy_from(&Strided::new(&padded, start, -2, len).unwrap())
+            .copy_from(&Strided::new(&padded, start, reverse, len).unwrap())
             .unwrap();
         check(&cropped);
     }
+}
+
+#[test]
+fn fixed_stride_complex_updates_match_slice_operations() {
+    use blas_rust::rotation::{rotate, rotate_strided};
+
+    let values = (0..69)
+        .map(|i| Complex32::new(i as f32 - 2.0, i as f32 + 0.5))
+        .collect::<Vec<_>>();
+    let alpha = Complex32::new(0.75, -0.25);
+    let gap = Complex32::new(91.0, -37.0);
+    let mut expected_x = values.clone();
+    let mut expected_y = values.clone();
+    expected_y.add_scaled(alpha, &values).unwrap();
+    expected_y.scale(alpha);
+    rotate(0.8, 0.6, &mut expected_x, &mut expected_y).unwrap();
+
+    for stride in [2_isize, 4, -2, -4] {
+        let step = stride.unsigned_abs();
+        let span = (values.len() - 1) * step + 1;
+        let start = if stride < 0 { span - 1 } else { 0 };
+        let mut x = vec![gap; span];
+        for (i, &value) in values.iter().enumerate() {
+            x[start.checked_add_signed(i as isize * stride).unwrap()] = value;
+        }
+        let mut y = x.clone();
+        {
+            let mut y_view = StridedMut::new(&mut y, start, stride, values.len()).unwrap();
+            y_view
+                .add_scaled(alpha, &Strided::new(&x, start, stride, values.len()).unwrap())
+                .unwrap();
+            y_view.scale(alpha);
+        }
+        rotate_strided(
+            0.8,
+            0.6,
+            StridedMut::new(&mut x, start, stride, values.len()).unwrap(),
+            StridedMut::new(&mut y, start, stride, values.len()).unwrap(),
+        )
+        .unwrap();
+
+        for (actual, expected) in [(&x, &expected_x), (&y, &expected_y)] {
+            let view = Strided::new(actual, start, stride, values.len()).unwrap();
+            assert!(view.iter().eq(expected));
+            assert!(actual
+                .iter()
+                .enumerate()
+                .all(|(i, value)| i % step == 0 || *value == gap));
+        }
+    }
+}
+
+#[test]
+fn complex_axpy_simd_matches_scalar_arithmetic_for_an_imaginary_coefficient() {
+    let alpha = Complex64::new(0.75, -0.25);
+    let x: [Complex64; 69] =
+        std::array::from_fn(|i| Complex64::new(i as f64 - 2.0, i as f64 + 0.5));
+    let initial = Complex64::new(0.125, -0.5);
+    let mut y = [initial; 69];
+    let expected = x.map(|x| {
+        Complex64::new(
+            initial.re + (alpha.re * x.re - alpha.im * x.im),
+            initial.im + (alpha.re * x.im + alpha.im * x.re),
+        )
+    });
+    y.add_scaled(alpha, &x).unwrap();
+    assert_eq!(y, expected);
+}
+
+
+#[test]
+fn stride_two_dot_retains_order_with_different_backing_padding() {
+    let logical = [1.0e20_f64, 1.0, -1.0e20, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mut padded = [f64::NAN; 16];
+    let mut cropped = [f64::NAN; 15];
+    for ((x, y), value) in padded
+        .iter_mut()
+        .step_by(2)
+        .zip(cropped.iter_mut().step_by(2))
+        .zip(logical)
+    {
+        *x = value;
+        *y = 1.0;
+    }
+    assert_eq!(
+        Strided::every(&padded, 2)
+            .unwrap()
+            .dot(&Strided::every(&cropped, 2).unwrap())
+            .unwrap(),
+        logical.into_iter().sum::<f64>()
+    );
 }
 
 #[test]
@@ -450,6 +548,22 @@ fn double_complex_dotc_conjugates_the_first_vector() {
 
 #[test]
 fn vector_iamax_preserves_first_index_and_nan_behavior() {
+    fn check_strides<T: Copy>(values: &[T], padding: T, index: usize)
+    where
+        for<'a> Strided<'a, T>: Vector,
+    {
+        for step in [2, 4] {
+            let mut data = vec![padding; values.len() * step + 1];
+            for (slot, &value) in data[1..].iter_mut().step_by(step).zip(values) {
+                *slot = value;
+            }
+            let view = Strided::new(&data, 1, step as isize, values.len()).unwrap();
+            assert_eq!(view.max_abs_index(), Some(index));
+            let view = Strided::every(&data[1..], step).unwrap();
+            assert_eq!(view.max_abs_index(), Some(index));
+        }
+    }
+
     let mut x: Vec<f32> = (0..141).map(|i| (i % 17) as f32).collect();
     x[5] = f32::from_bits(0x7f80_0001);
     x[63] = -f32::INFINITY;
@@ -466,8 +580,13 @@ fn vector_iamax_preserves_first_index_and_nan_behavior() {
         assert_eq!(Strided::from_slice(&y).max_abs_index(), Some(index));
         assert_eq!(Strided::from_slice(&cx).max_abs_index(), Some(index));
         assert_eq!(Strided::from_slice(&cy).max_abs_index(), Some(index));
+        check_strides(x, f32::INFINITY, index);
+        check_strides(&y, f64::INFINITY, index);
+        check_strides(&cx, Complex32::new(f32::INFINITY, 0.0), index);
+        check_strides(&cy, Complex64::new(f64::INFINITY, 0.0), index);
     };
     check(&x, 63);
+    check(&x[..128], 63);
     check(&x[64..], 0);
     x[0] = f32::NAN;
     check(&x, 0);
