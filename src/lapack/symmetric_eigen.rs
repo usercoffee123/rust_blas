@@ -1,6 +1,6 @@
 //! Symmetric and Hermitian eigenproblems using scaled Jacobi rotations.
 
-use super::{LapackError, LapackReal};
+use super::{resize_workspace, LapackError, LapackReal};
 use crate::{rotation, Complex32, Complex64, MatrixMut, MatrixScalar, Triangle};
 
 /// Whether a symmetric or Hermitian eigenproblem also computes eigenvectors.
@@ -122,29 +122,38 @@ where
 pub fn heev<T: HermitianEigenScalar>(
     triangle: Triangle,
     job: Eigenvectors,
+    a: MatrixMut<'_, T>,
+    values: &mut [T::Real],
+) -> Result<(), LapackError> {
+    heev_with_workspace(triangle, job, a, values, &mut Vec::new(), &mut Vec::new())
+}
+
+pub(crate) fn heev_with_workspace<T: HermitianEigenScalar>(
+    triangle: Triangle,
+    job: Eigenvectors,
     mut a: MatrixMut<'_, T>,
     values: &mut [T::Real],
+    vectors: &mut Vec<T>,
+    indices: &mut Vec<usize>,
 ) -> Result<(), LapackError> {
     let n = a.rows();
     if a.cols() != n || values.len() != n {
         return Err(LapackError::ShapeMismatch);
     }
     let (magnitude, diagonal) = input_scale(&a, triangle)?;
-    let mut vectors = Vec::new();
-    let mut indices = Vec::new();
     if job == Eigenvectors::Compute {
         let len = n.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?;
-        vectors
-            .try_reserve_exact(len)
-            .map_err(|_| LapackError::WorkspaceAllocation)?;
-        indices
-            .try_reserve_exact(n)
-            .map_err(|_| LapackError::WorkspaceAllocation)?;
-        vectors.resize(len, T::zero());
+        resize_workspace(vectors, len, T::zero())?;
+        resize_workspace(indices, n, 0)?;
+        vectors.fill(T::zero());
         for i in 0..n {
             vectors[i * n + i] = T::one();
         }
-        indices.extend(0..n);
+        for (index, entry) in indices.iter_mut().enumerate() {
+            *entry = index;
+        }
+    } else {
+        vectors.clear();
     }
 
     // Preserve already diagonal matrices exactly, including small
@@ -168,13 +177,13 @@ pub fn heev<T: HermitianEigenScalar>(
         Triangle::Lower => {
             normalize::<T, true>(&mut a, scale);
             if !diagonal {
-                jacobi::<T, true>(&mut a, &mut vectors)?;
+                jacobi::<T, true>(&mut a, vectors)?;
             }
         }
         Triangle::Upper => {
             normalize::<T, false>(&mut a, scale);
             if !diagonal {
-                jacobi::<T, false>(&mut a, &mut vectors)?;
+                jacobi::<T, false>(&mut a, vectors)?;
             }
         }
     }
@@ -188,7 +197,7 @@ pub fn heev<T: HermitianEigenScalar>(
             values[i] = T::Real::from_f64(a[(original, original)].real().into() * scale);
         }
         for row in 0..n {
-            for (value, &original) in a.row_mut(row).iter_mut().zip(&indices) {
+            for (value, &original) in a.row_mut(row).iter_mut().zip(indices.iter()) {
                 *value = vectors[original * n + row];
             }
         }

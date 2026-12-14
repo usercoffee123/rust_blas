@@ -19,6 +19,23 @@ jobs:
       - run: cargo test --locked --features sme2-gemv
       - run: cargo test --locked --features metal
 
+  ndarray-downstream:
+    name: Rust ndarray integration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --features ndarray
+      - run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
+      - if: runner.os == 'macOS'
+        run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml --features native
+      - run: cargo bench --locked --features ndarray --bench ndarray_workflow --no-run
+
   reference-blas:
     name: Reference BLAS tests
     runs-on: ubuntu-latest

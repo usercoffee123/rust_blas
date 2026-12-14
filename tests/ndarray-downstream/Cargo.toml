@@ -1,0 +1,15 @@
+[package]
+name = "blas-rust-ndarray-downstream"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Build this fixture as an independent consumer of the published API.
+[workspace]
+
+[features]
+native = ["blas-rust/sme2-gemv", "blas-rust/sme2-gemm"]
+
+[dependencies]
+blas-rust = { path = "../..", features = ["ndarray"] }
+ndarray = "0.17"

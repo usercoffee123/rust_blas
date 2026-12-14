@@ -7,9 +7,12 @@ mod gemv;
 pub mod lapack;
 pub mod level2;
 pub mod level3;
+pub mod linalg;
 pub mod matrix;
 #[cfg(feature = "metal")]
 mod metal;
+#[cfg(feature = "ndarray")]
+pub mod ndarray_adapter;
 mod ops;
 mod real;
 mod simd;
@@ -21,6 +24,7 @@ use std::fmt;
 
 use complex::{c, z};
 pub use complex::{Complex32, Complex64};
+pub use linalg::LinearAlgebraWorkspace;
 pub use matrix::{
     Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
     Triangle,
@@ -70,12 +74,14 @@ pub use workspace::{GemmBackend, GemmWorkspace};
 
 /// Import the vector methods and types used in typical applications.
 pub mod prelude {
+    #[cfg(feature = "ndarray")]
+    pub use crate::ndarray_adapter::{CopyPolicy, NdarrayWorkspace};
     #[cfg(feature = "metal")]
     pub use crate::MetalWorkspace;
     pub use crate::{
         Complex32, Complex64, ComplexVector, ComplexVectorMut, Diagonal, GemmOptions,
-        GemmWorkspace, GemvOptions, MatrixMut, MatrixRef, PreciseDot, Side, Strided, StridedMut,
-        Transpose, Triangle, Vector, VectorMut,
+        GemmWorkspace, GemvOptions, LinearAlgebraWorkspace, MatrixMut, MatrixRef, PreciseDot, Side,
+        Strided, StridedMut, Transpose, Triangle, Vector, VectorMut,
     };
 }
 

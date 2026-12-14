@@ -1,10 +1,54 @@
 //! One-sided Jacobi singular value decomposition and least squares.
 
-use super::{filled_workspace, LapackError, LapackReal, LapackScalar};
+use super::{filled_workspace, resize_workspace, LapackError, LapackReal, LapackScalar, QrWork};
 use crate::{
-    level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, MatrixMut, MatrixRef,
-    MatrixScalar, Side, Transpose, Vector,
+    level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, GemmOptions, GemmWorkspace,
+    MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Vector,
 };
+
+pub(crate) struct SvdWork<T> {
+    jacobi: JacobiWork<T>,
+    least_squares: LeastSquaresWork<T>,
+}
+
+impl<T> Default for SvdWork<T> {
+    fn default() -> Self {
+        Self {
+            jacobi: JacobiWork {
+                basis: Vec::new(),
+                columns: Vec::new(),
+                rotations: Vec::new(),
+                norms: Vec::new(),
+                order: Vec::new(),
+            },
+            least_squares: LeastSquaresWork {
+                u: Vec::new(),
+                vh: Vec::new(),
+                b_scaled: Vec::new(),
+                projected: Vec::new(),
+                solution: Vec::new(),
+                magnitudes: Vec::new(),
+            },
+        }
+    }
+}
+
+struct JacobiWork<T> {
+    basis: Vec<T>,
+    columns: Vec<T>,
+    rotations: Vec<T>,
+    norms: Vec<ColumnNorm>,
+    order: Vec<usize>,
+}
+
+struct LeastSquaresWork<T> {
+    u: Vec<T>,
+    vh: Vec<T>,
+    b_scaled: Vec<T>,
+    projected: Vec<T>,
+    solution: Vec<T>,
+    magnitudes: Vec<ColumnNorm>,
+}
 
 /// A real or complex scalar supported by the singular value routines.
 pub trait SvdScalar: LapackScalar<Real: LapackReal> {
@@ -28,6 +72,15 @@ pub trait SvdScalar: LapackScalar<Real: LapackReal> {
     }
 
     #[doc(hidden)]
+    fn svd_qr_with_gemm(
+        a: MatrixMut<'_, Self>,
+        tau: &mut [Self],
+        _gemm: &mut GemmWorkspace,
+    ) -> Result<(), LapackError> {
+        Self::svd_qr(a, tau)
+    }
+
+    #[doc(hidden)]
     fn svd_apply_q(
         _a: MatrixRef<'_, Self>,
         _tau: &[Self],
@@ -44,6 +97,14 @@ macro_rules! real {
 
             fn svd_qr(a: MatrixMut<'_, Self>, tau: &mut [Self]) -> Result<(), LapackError> {
                 super::geqrf(a, tau)
+            }
+
+            fn svd_qr_with_gemm(
+                a: MatrixMut<'_, Self>,
+                tau: &mut [Self],
+                gemm: &mut GemmWorkspace,
+            ) -> Result<(), LapackError> {
+                super::qr::geqrf_with_workspace(a, tau, &mut QrWork::default(), Some(gemm))
             }
 
             fn svd_apply_q(
@@ -112,7 +173,18 @@ pub fn gesvd<T: SvdScalar>(
     u: Option<MatrixMut<'_, T>>,
     vh: Option<MatrixMut<'_, T>>,
 ) -> Result<(), LapackError> {
-    svd_with_magnitudes(a, singular, u, vh, &mut [], true)
+    gesvd_with_workspace(a, singular, u, vh, &mut SvdWork::default(), None)
+}
+
+pub(crate) fn gesvd_with_workspace<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    singular: &mut [T::Real],
+    u: Option<MatrixMut<'_, T>>,
+    vh: Option<MatrixMut<'_, T>>,
+    scratch: &mut SvdWork<T>,
+    gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    svd_with_magnitudes(a, singular, u, vh, &mut [], true, &mut scratch.jacobi, gemm)
 }
 
 fn svd_with_magnitudes<T: SvdScalar>(
@@ -122,6 +194,8 @@ fn svd_with_magnitudes<T: SvdScalar>(
     vh: Option<MatrixMut<'_, T>>,
     magnitudes: &mut [ColumnNorm],
     allow_tall_qr: bool,
+    scratch: &mut JacobiWork<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     let k = m.min(n);
@@ -150,7 +224,7 @@ fn svd_with_magnitudes<T: SvdScalar>(
             }
         }
         if safe_range {
-            return svd_tall_qr(a, singular, u, vh, magnitudes);
+            return svd_tall_qr(a, singular, u, vh, magnitudes, scratch, gemm);
         }
     }
 
@@ -158,17 +232,23 @@ fn svd_with_magnitudes<T: SvdScalar>(
     let rows = m.max(n);
     let need_rotations = if wide { u.is_some() } else { vh.is_some() };
     let need_left = if wide { vh.is_some() } else { u.is_some() };
-    let mut basis = if need_left {
-        filled_workspace(rows, T::zero())?
+    let JacobiWork {
+        basis,
+        columns,
+        rotations,
+        norms,
+        order,
+    } = scratch;
+    if need_left {
+        resize_workspace(basis, rows, T::zero())?;
+    }
+    resize_matrix(columns, rows, k)?;
+    if need_rotations {
+        resize_matrix(rotations, k, k)?;
+        rotations.fill(T::zero());
     } else {
-        Vec::new()
-    };
-    let mut columns = buffer(rows, k, T::zero())?;
-    let mut rotations = if need_rotations {
-        buffer(k, k, T::zero())?
-    } else {
-        Vec::new()
-    };
+        rotations.clear();
+    }
     for j in 0..k {
         for i in 0..rows {
             let value = if wide { a[(j, i)].conj() } else { a[(i, j)] };
@@ -181,17 +261,11 @@ fn svd_with_magnitudes<T: SvdScalar>(
             rotations[j * k + j] = T::one();
         }
     }
-    let mut norms = filled_workspace(k, ColumnNorm::ZERO)?;
-    let mut order = filled_workspace(k, 0_usize)?;
+    resize_workspace(norms, k, ColumnNorm::ZERO)?;
+    resize_workspace(order, k, 0_usize)?;
     let min_subnormal = ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
     let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
-    diagonalize(
-        &mut columns,
-        rows,
-        &mut rotations,
-        &mut norms,
-        deflation_limit,
-    )?;
+    diagonalize(columns, rows, rotations, norms, deflation_limit)?;
     for (j, index) in order.iter_mut().enumerate() {
         *index = j;
     }
@@ -205,16 +279,16 @@ fn svd_with_magnitudes<T: SvdScalar>(
 
     if let Some(out) = u {
         if wide {
-            write_rotations(out, &rotations, &order, false);
+            write_rotations(out, rotations, order, false);
         } else {
-            write_left(out, &columns, &norms, &order, &mut basis, false)?;
+            write_left(out, columns, norms, order, basis, false)?;
         }
     }
     if let Some(out) = vh {
         if wide {
-            write_left(out, &columns, &norms, &order, &mut basis, true)?;
+            write_left(out, columns, norms, order, basis, true)?;
         } else {
-            write_rotations(out, &rotations, &order, true);
+            write_rotations(out, rotations, order, true);
         }
     }
     Ok(())
@@ -226,6 +300,8 @@ fn svd_tall_qr<T: SvdScalar>(
     u: Option<MatrixMut<'_, T>>,
     vh: Option<MatrixMut<'_, T>>,
     magnitudes: &mut [ColumnNorm],
+    scratch: &mut JacobiWork<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     let mut factors = buffer(m, n, T::zero())?;
@@ -233,10 +309,12 @@ fn svd_tall_qr<T: SvdScalar>(
         row.copy_from_slice(a.row(i));
     }
     let mut tau = filled_workspace(n, T::zero())?;
-    T::svd_qr(
-        MatrixMut::new(&mut factors, m, n).expect("allocated QR factors"),
-        &mut tau,
-    )?;
+    let qr = MatrixMut::new(&mut factors, m, n).expect("allocated QR factors");
+    if let Some(gemm) = gemm {
+        T::svd_qr_with_gemm(qr, &mut tau, gemm)?;
+    } else {
+        T::svd_qr(qr, &mut tau)?;
+    }
     let mut r = buffer(n, n, T::zero())?;
     for i in 0..n {
         r[i * n + i..(i + 1) * n].copy_from_slice(&factors[i * n + i..(i + 1) * n]);
@@ -256,6 +334,8 @@ fn svd_tall_qr<T: SvdScalar>(
         vh,
         magnitudes,
         false,
+        scratch,
+        None,
     )?;
     if let Some(mut u) = u {
         let cols = u.cols();
@@ -286,9 +366,20 @@ fn svd_tall_qr<T: SvdScalar>(
 /// Supply `min(m, n)` slots for the singular values.
 pub fn gelss<T: SvdScalar>(
     a: MatrixRef<'_, T>,
+    b: MatrixMut<'_, T>,
+    singular: &mut [T::Real],
+    rcond: T::Real,
+) -> Result<usize, LapackError> {
+    gelss_with_workspace(a, b, singular, rcond, &mut SvdWork::default(), None)
+}
+
+pub(crate) fn gelss_with_workspace<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
     mut b: MatrixMut<'_, T>,
     singular: &mut [T::Real],
     rcond: T::Real,
+    scratch: &mut SvdWork<T>,
+    mut workspace: Option<&mut GemmWorkspace>,
 ) -> Result<usize, LapackError> {
     let (m, n) = a.shape();
     let k = m.min(n);
@@ -299,30 +390,41 @@ pub fn gelss<T: SvdScalar>(
     if !rcond.is_finite() {
         return Err(LapackError::NonFiniteInput);
     }
-    let mut u = buffer(m, k, T::zero())?;
-    let mut vh = buffer(k, n, T::zero())?;
-    let mut b_scaled = buffer(m, nrhs, T::zero())?;
-    let mut projected = buffer(k, nrhs, T::zero())?;
-    let mut solution = buffer(n, nrhs, T::zero())?;
-    let mut magnitudes = filled_workspace(k, ColumnNorm::ZERO)?;
+    let LeastSquaresWork {
+        u,
+        vh,
+        b_scaled,
+        projected,
+        solution,
+        magnitudes,
+    } = &mut scratch.least_squares;
+    resize_matrix(u, m, k)?;
+    resize_matrix(vh, k, n)?;
+    resize_matrix(b_scaled, m, nrhs)?;
+    resize_matrix(projected, k, nrhs)?;
+    resize_matrix(solution, n, nrhs)?;
+    resize_workspace(magnitudes, k, ColumnNorm::ZERO)?;
+    solution.fill(T::zero());
     for (i, row) in b_scaled.chunks_mut(nrhs.max(1)).enumerate() {
         row.copy_from_slice(b.row(i));
     }
-    let b_scale = T::Real::from_f64(rhs_scaling_factor::<T>(&b_scaled, m)?);
+    let b_scale = T::Real::from_f64(rhs_scaling_factor::<T>(b_scaled, m)?);
     if b_scale != T::Real::one() {
-        for value in &mut b_scaled {
+        for value in b_scaled.iter_mut() {
             *value = value.svd_scale(b_scale);
         }
     }
     svd_with_magnitudes(
         a,
         singular,
-        Some(MatrixMut::new(&mut u, m, k).expect("allocated U")),
-        Some(MatrixMut::new(&mut vh, k, n).expect("allocated V adjoint")),
-        &mut magnitudes,
+        Some(MatrixMut::new(u, m, k).expect("allocated U")),
+        Some(MatrixMut::new(vh, k, n).expect("allocated V adjoint")),
+        magnitudes,
         // A zero cutoff keeps the direct method's handling of exact
         // dependencies instead of counting roundoff from the QR reduction.
         rcond != T::Real::zero(),
+        &mut scratch.jacobi,
+        workspace.as_deref_mut(),
     )?;
     let cutoff = if rcond < T::Real::zero() {
         T::Real::epsilon()
@@ -339,39 +441,76 @@ pub fn gelss<T: SvdScalar>(
             .count()
     });
     if nrhs != 0 && rank != 0 {
-        gemm(
-            T::one(),
-            MatrixRef::new(&u, m, k)
+        adjoint_multiply(
+            workspace.as_deref_mut(),
+            MatrixRef::new(u, m, k)
                 .expect("allocated U")
                 .submatrix(0..m, 0..rank),
-            Transpose::ConjugateTranspose,
-            MatrixRef::new(&b_scaled, m, nrhs).expect("allocated RHS"),
-            Transpose::None,
-            T::zero(),
-            MatrixMut::new(&mut projected, rank, nrhs).expect("allocated projection"),
-        )
-        .expect("least-squares projection dimensions agree");
+            MatrixRef::new(b_scaled, m, nrhs).expect("allocated RHS"),
+            MatrixMut::new(projected, rank, nrhs).expect("allocated projection"),
+        );
 
         let rhs_scale = ColumnNorm::new(b_scale.into());
         for (i, row) in projected[..rank * nrhs].chunks_exact_mut(nrhs).enumerate() {
             magnitudes[i].multiply(rhs_scale).divide_row(row);
         }
-        gemm(
-            T::one(),
-            MatrixRef::new(&vh, rank, n).expect("allocated right singular vectors"),
-            Transpose::ConjugateTranspose,
-            MatrixRef::new(&projected, rank, nrhs).expect("allocated projection"),
-            Transpose::None,
-            T::zero(),
-            MatrixMut::new(&mut solution, n, nrhs).expect("allocated solution"),
-        )
-        .expect("least-squares solution dimensions agree");
+        adjoint_multiply(
+            workspace,
+            MatrixRef::new(vh, rank, n).expect("allocated right singular vectors"),
+            MatrixRef::new(projected, rank, nrhs).expect("allocated projection"),
+            MatrixMut::new(solution, n, nrhs).expect("allocated solution"),
+        );
     }
     for i in 0..n {
         b.row_mut(i)
             .copy_from_slice(&solution[i * nrhs..(i + 1) * nrhs]);
     }
     Ok(rank)
+}
+
+fn adjoint_multiply<T: MatrixScalar>(
+    workspace: Option<&mut GemmWorkspace>,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    out: MatrixMut<'_, T>,
+) {
+    if let Some(workspace) = workspace {
+        let backend = workspace
+            .mul_mat_into_with(
+                a,
+                b,
+                out,
+                GemmOptions {
+                    op_a: Transpose::ConjugateTranspose,
+                    ..GemmOptions::default()
+                },
+            )
+            .expect("least-squares product dimensions agree");
+        super::report_qr_backend(backend);
+    } else {
+        gemm(
+            T::one(),
+            a,
+            Transpose::ConjugateTranspose,
+            b,
+            Transpose::None,
+            T::zero(),
+            out,
+        )
+        .expect("least-squares product dimensions agree");
+    }
+}
+
+fn resize_matrix<T: MatrixScalar>(
+    buffer: &mut Vec<T>,
+    m: usize,
+    n: usize,
+) -> Result<(), LapackError> {
+    resize_workspace(
+        buffer,
+        m.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?,
+        T::zero(),
+    )
 }
 
 fn buffer<T: Copy>(m: usize, n: usize, zero: T) -> Result<Vec<T>, LapackError> {

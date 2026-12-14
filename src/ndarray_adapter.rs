@@ -1,0 +1,667 @@
+//! Checked BLAS and LAPACK on borrowed two-dimensional `ndarray` views.
+//!
+//! GEMM can borrow compact row-major and column-major matrices directly,
+//! including transposed views. Most factorizations borrow compact row-major
+//! storage directly. Use [`CopyPolicy::Allow`] for operations that need to
+//! pack an operand, such as LU on column-major storage or a view that skips
+//! elements. The adapter writes back only elements belonging to the supplied
+//! views. Reuse the workspace to reuse its packing buffers.
+
+use std::fmt;
+
+use ndarray::{ArrayView2, ArrayViewMut2};
+
+use crate::{
+    lapack::{Eigenvectors, LapackError, LapackScalar, SvdScalar},
+    linalg::QrScalar,
+    GemmBackend, GemmOptions, LinearAlgebraWorkspace, MatrixError, MatrixMut, MatrixRef,
+    MatrixScalar, OperationError, Side, Transpose, Triangle,
+};
+
+/// Whether an operation may pack a matrix view into workspace storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyPolicy {
+    /// Reject views that would require packing for this operation.
+    #[default]
+    Reject,
+    /// Pack views as needed and copy back the logical elements of mutable views.
+    Allow,
+}
+
+/// Errors from adapting array views or executing their underlying operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NdarrayError {
+    /// The operand would need packing under the current copy policy.
+    CopyRequired {
+        /// Name of the operand that would need packing.
+        operand: &'static str,
+    },
+    /// Temporary storage for a packed operand could not be allocated.
+    Allocation {
+        /// Name of the operand that would need packing.
+        operand: &'static str,
+    },
+    /// The BLAS operation failed.
+    Blas(OperationError),
+    /// The LAPACK operation failed.
+    Lapack(LapackError),
+}
+
+impl fmt::Display for NdarrayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CopyRequired { operand } => {
+                write!(f, "{operand} requires packing for this operation")
+            }
+            Self::Allocation { operand } => {
+                write!(f, "cannot allocate packing storage for {operand}")
+            }
+            Self::Blas(err) => err.fmt(f),
+            Self::Lapack(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NdarrayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Blas(err) => Some(err),
+            Self::Lapack(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<OperationError> for NdarrayError {
+    fn from(error: OperationError) -> Self {
+        Self::Blas(error)
+    }
+}
+
+impl From<MatrixError> for NdarrayError {
+    fn from(error: MatrixError) -> Self {
+        Self::Blas(error.into())
+    }
+}
+
+impl From<LapackError> for NdarrayError {
+    fn from(error: LapackError) -> Self {
+        Self::Lapack(error)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Row,
+    Column,
+}
+
+impl Order {
+    fn compact((rows, cols): (usize, usize), strides: &[isize]) -> Option<Self> {
+        if rows == 0
+            || cols == 0
+            || (cols <= 1 || strides[1] == 1)
+                && (rows <= 1 || usize::try_from(strides[0]) == Ok(cols))
+        {
+            Some(Self::Row)
+        } else if (rows <= 1 || strides[0] == 1)
+            && (cols <= 1 || usize::try_from(strides[1]) == Ok(rows))
+        {
+            Some(Self::Column)
+        } else {
+            None
+        }
+    }
+
+    fn stored_shape(self, (rows, cols): (usize, usize)) -> (usize, usize) {
+        match self {
+            Self::Row => (rows, cols),
+            Self::Column => (cols, rows),
+        }
+    }
+}
+
+fn packing_buffer<'a, T: MatrixScalar>(
+    scratch: &'a mut Vec<T>,
+    (rows, cols): (usize, usize),
+    policy: CopyPolicy,
+    operand: &'static str,
+) -> Result<&'a mut [T], NdarrayError> {
+    if policy == CopyPolicy::Reject {
+        return Err(NdarrayError::CopyRequired { operand });
+    }
+    let len = rows.checked_mul(cols).ok_or(MatrixError::SizeOverflow)?;
+    scratch
+        .try_reserve_exact(len.saturating_sub(scratch.len()))
+        .map_err(|_| NdarrayError::Allocation { operand })?;
+    scratch.resize(len, T::zero());
+    Ok(scratch)
+}
+
+fn row_input<'a, T: MatrixScalar>(
+    input: ArrayView2<'a, T>,
+    scratch: &'a mut Vec<T>,
+    policy: CopyPolicy,
+    operand: &'static str,
+) -> Result<MatrixRef<'a, T>, NdarrayError> {
+    let (rows, cols) = input.dim();
+    if rows == 0 || cols == 0 {
+        return Ok(MatrixRef::new(&[], rows, cols)?);
+    }
+    if input.is_standard_layout() {
+        let values = input
+            .to_slice_memory_order()
+            .ok_or(MatrixError::InvalidLayout)?;
+        return Ok(MatrixRef::new(values, rows, cols)?);
+    }
+    let values = packing_buffer(scratch, (rows, cols), policy, operand)?;
+    for (value, &source) in values.iter_mut().zip(input.iter()) {
+        *value = source;
+    }
+    Ok(MatrixRef::new(values, rows, cols)?)
+}
+
+enum Output<'a, T> {
+    Borrowed(MatrixMut<'a, T>),
+    Packed {
+        view: ArrayViewMut2<'a, T>,
+        data: &'a mut [T],
+    },
+}
+
+impl<'a, T: MatrixScalar> Output<'a, T> {
+    fn new(
+        view: ArrayViewMut2<'a, T>,
+        order: Option<Order>,
+        scratch: &'a mut Vec<T>,
+        policy: CopyPolicy,
+        operand: &'static str,
+        read: bool,
+    ) -> Result<Self, NdarrayError> {
+        let shape = view.dim();
+        if shape.0 == 0 || shape.1 == 0 {
+            return Ok(Self::Borrowed(MatrixMut::new(&mut [], shape.0, shape.1)?));
+        }
+        if let Some(order) = order {
+            let (rows, cols) = order.stored_shape(shape);
+            let values = view
+                .into_slice_memory_order()
+                .ok_or(MatrixError::InvalidLayout)?;
+            return Ok(Self::Borrowed(MatrixMut::new(values, rows, cols)?));
+        }
+        let data = packing_buffer(scratch, shape, policy, operand)?;
+        if read {
+            for (value, &source) in data.iter_mut().zip(view.iter()) {
+                *value = source;
+            }
+        }
+        Ok(Self::Packed { view, data })
+    }
+
+    fn row(
+        view: ArrayViewMut2<'a, T>,
+        scratch: &'a mut Vec<T>,
+        policy: CopyPolicy,
+        operand: &'static str,
+    ) -> Result<Self, NdarrayError> {
+        let order = Order::compact(view.dim(), view.strides()).filter(|order| *order == Order::Row);
+        Self::new(view, order, scratch, policy, operand, true)
+    }
+
+    fn row_output(
+        view: ArrayViewMut2<'a, T>,
+        scratch: &'a mut Vec<T>,
+        policy: CopyPolicy,
+        operand: &'static str,
+    ) -> Result<Self, NdarrayError> {
+        let order = Order::compact(view.dim(), view.strides()).filter(|order| *order == Order::Row);
+        Self::new(view, order, scratch, policy, operand, false)
+    }
+
+    fn matrix(&mut self) -> MatrixMut<'_, T> {
+        match self {
+            Self::Borrowed(view) => view.reborrow(),
+            Self::Packed { view, data } => {
+                let (rows, cols) = view.dim();
+                MatrixMut::new(data, rows, cols).expect("packing buffer has the view's shape")
+            }
+        }
+    }
+
+    fn finish(self) {
+        if let Self::Packed { mut view, data } = self {
+            for (dest, &source) in view.iter_mut().zip(data.iter()) {
+                *dest = source;
+            }
+        }
+    }
+}
+
+fn flip_triangle(triangle: Triangle) -> Triangle {
+    match triangle {
+        Triangle::Upper => Triangle::Lower,
+        Triangle::Lower => Triangle::Upper,
+    }
+}
+
+fn real_scalar<T: MatrixScalar>() -> bool {
+    // The supported complex types store two real components.
+    std::mem::size_of::<T>() == std::mem::size_of::<T::Real>()
+}
+
+fn solve_rhs<T: MatrixScalar>(
+    b: ArrayViewMut2<'_, T>,
+    scratch: &mut Vec<T>,
+    policy: CopyPolicy,
+    mut solve: impl FnMut(MatrixMut<'_, T>) -> Result<(), LapackError>,
+) -> Result<(), NdarrayError> {
+    let shape = b.dim();
+    if policy == CopyPolicy::Reject && Order::compact(shape, b.strides()) == Some(Order::Column) {
+        // Each column is a separate contiguous right-hand side. When packing
+        // is allowed, keep the right-hand sides together for a blocked solve.
+        let data = b
+            .into_slice_memory_order()
+            .ok_or(MatrixError::InvalidLayout)?;
+        for column in data.chunks_exact_mut(shape.0) {
+            solve(MatrixMut::new(column, shape.0, 1)?)?;
+        }
+    } else {
+        let mut b = Output::row(b, scratch, policy, "b")?;
+        let result = solve(b.matrix());
+        b.finish();
+        result?;
+    }
+    Ok(())
+}
+
+fn gemm_input<'a, T: MatrixScalar>(
+    view: ArrayView2<'a, T>,
+    op: Transpose,
+    output_order: Order,
+    scratch: &'a mut Vec<T>,
+    policy: CopyPolicy,
+    operand: &'static str,
+) -> Result<(MatrixRef<'a, T>, Transpose), NdarrayError> {
+    let shape = view.dim();
+    let conjugate = op == Transpose::ConjugateTranspose && !real_scalar::<T>();
+    let transpose_view = (op != Transpose::None) ^ (output_order == Order::Column);
+    if view.is_empty() {
+        let (rows, cols) = effective_shape(shape, transpose_view);
+        return Ok((MatrixRef::new(&[], rows, cols)?, Transpose::None));
+    }
+    if let Some(order) = Order::compact(shape, view.strides()) {
+        let transpose_storage = transpose_view ^ (order == Order::Column);
+        let operation = match (transpose_storage, conjugate) {
+            (false, false) => Some(Transpose::None),
+            (true, false) => Some(Transpose::Transpose),
+            (true, true) => Some(Transpose::ConjugateTranspose),
+            (false, true) => None,
+        };
+        if let Some(operation) = operation {
+            let (rows, cols) = order.stored_shape(shape);
+            let values = view
+                .to_slice_memory_order()
+                .ok_or(MatrixError::InvalidLayout)?;
+            return Ok((MatrixRef::new(values, rows, cols)?, operation));
+        }
+    }
+
+    let (rows, cols) = effective_shape(shape, transpose_view);
+    let packed = packing_buffer(scratch, (rows, cols), policy, operand)?;
+    let view = if transpose_view {
+        view.reversed_axes()
+    } else {
+        view
+    };
+    for (dest, &source) in packed.iter_mut().zip(view.iter()) {
+        *dest = if conjugate { source.conj() } else { source };
+    }
+    Ok((MatrixRef::new(packed, rows, cols)?, Transpose::None))
+}
+
+fn effective_shape((rows, cols): (usize, usize), transpose: bool) -> (usize, usize) {
+    if transpose {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    }
+}
+
+/// Reusable Rust BLAS and LAPACK workspace for matrices borrowed from `ndarray`.
+///
+/// One workspace serves one scalar type. It owns the ordinary Rust linear
+/// algebra workspace and reusable packing buffers.
+pub struct NdarrayWorkspace<T> {
+    inner: LinearAlgebraWorkspace,
+    policy: CopyPolicy,
+    scratch: [Vec<T>; 3],
+}
+
+impl<T: MatrixScalar + 'static> Default for NdarrayWorkspace<T> {
+    fn default() -> Self {
+        Self::portable()
+    }
+}
+
+impl<T: MatrixScalar + 'static> NdarrayWorkspace<T> {
+    /// Builds a workspace that prefers available acceleration and rejects copies.
+    pub fn new() -> Self {
+        Self::with_workspace(LinearAlgebraWorkspace::new(), CopyPolicy::Reject)
+    }
+
+    /// Builds a portable workspace that rejects copies.
+    pub fn portable() -> Self {
+        Self::with_workspace(LinearAlgebraWorkspace::portable(), CopyPolicy::Reject)
+    }
+
+    /// Adapts an existing workspace and selects the copy policy for its array calls.
+    pub fn with_workspace(inner: LinearAlgebraWorkspace, policy: CopyPolicy) -> Self {
+        Self {
+            inner,
+            policy,
+            scratch: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    /// Sets the packing policy while preserving the allocated workspace.
+    pub fn with_copy_policy(mut self, policy: CopyPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Borrows the core workspace for configuration or low-level Rust calls.
+    pub fn workspace_mut(&mut self) -> &mut LinearAlgebraWorkspace {
+        &mut self.inner
+    }
+
+    /// Computes the matrix product into the supplied output view.
+    pub fn mul_mat_into(
+        &mut self,
+        a: ArrayView2<'_, T>,
+        b: ArrayView2<'_, T>,
+        out: ArrayViewMut2<'_, T>,
+    ) -> Result<GemmBackend, NdarrayError> {
+        self.mul_mat_into_with(a, b, out, GemmOptions::default())
+    }
+
+    /// Computes `out = alpha × op(a) × op(b) + beta × out`.
+    ///
+    /// Compact column-major outputs use the transposed product with the
+    /// operand order reversed. A complex operand that would need a
+    /// conjugate without a transpose requires packing.
+    pub fn mul_mat_into_with(
+        &mut self,
+        a: ArrayView2<'_, T>,
+        b: ArrayView2<'_, T>,
+        out: ArrayViewMut2<'_, T>,
+        mut options: GemmOptions<T>,
+    ) -> Result<GemmBackend, NdarrayError> {
+        let (rows, a_cols) = effective_shape(a.dim(), options.op_a != Transpose::None);
+        let (b_rows, cols) = effective_shape(b.dim(), options.op_b != Transpose::None);
+        if a_cols != b_rows {
+            return Err(OperationError::InnerDimension { a_cols, b_rows }.into());
+        }
+        if out.dim() != (rows, cols) {
+            return Err(OperationError::OutputShape {
+                expected: (rows, cols),
+                actual: out.dim(),
+            }
+            .into());
+        }
+
+        let order = Order::compact(out.dim(), out.strides());
+        let output_order = order.unwrap_or(Order::Row);
+        let [a_scratch, b_scratch, out_scratch] = &mut self.scratch;
+        let (mut a, op_a) = gemm_input(a, options.op_a, output_order, a_scratch, self.policy, "a")?;
+        let (mut b, op_b) = gemm_input(b, options.op_b, output_order, b_scratch, self.policy, "b")?;
+        let mut out = Output::new(
+            out,
+            order,
+            out_scratch,
+            self.policy,
+            "out",
+            options.beta != T::zero(),
+        )?;
+        options.op_a = op_a;
+        options.op_b = op_b;
+        if output_order == Order::Column {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut options.op_a, &mut options.op_b);
+        }
+        let result = self.inner.mul_mat_into_with(a, b, out.matrix(), options)?;
+        out.finish();
+        Ok(result)
+    }
+}
+
+impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
+    /// Factors a matrix in place with partial row pivoting.
+    pub fn getrf(
+        &mut self,
+        a: ArrayViewMut2<'_, T>,
+        pivots: &mut [usize],
+    ) -> Result<(), NdarrayError> {
+        let mut a = Output::row(a, &mut self.scratch[0], self.policy, "a")?;
+        let result = self.inner.getrf(a.matrix(), pivots);
+        a.finish();
+        Ok(result?)
+    }
+
+    /// Solves with previously computed LU factors, leaving the factors unchanged.
+    /// Under Reject, a compact column-major right-hand side is solved column
+    /// by column. Allow may pack the right-hand sides for a blocked solve.
+    pub fn getrs(
+        &mut self,
+        op: Transpose,
+        lu: ArrayView2<'_, T>,
+        pivots: &[usize],
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [factors, rhs, _] = &mut self.scratch;
+        let lu = row_input(lu, factors, self.policy, "lu")?;
+        solve_rhs(b, rhs, self.policy, |column| {
+            self.inner.getrs(op, lu, pivots, column)
+        })
+    }
+
+    /// Factors a square matrix and solves in place for one or more right-hand sides.
+    pub fn gesv(
+        &mut self,
+        a: ArrayViewMut2<'_, T>,
+        pivots: &mut [usize],
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [factors, rhs, _] = &mut self.scratch;
+        let mut a = Output::row(a, factors, self.policy, "a")?;
+        let mut b = Output::row(b, rhs, self.policy, "b")?;
+        let result = self.inner.gesv(a.matrix(), pivots, b.matrix());
+        a.finish();
+        b.finish();
+        Ok(result?)
+    }
+
+    /// Computes an in-place Cholesky factorization of the selected triangle.
+    ///
+    /// Compact column-major storage can be borrowed by factoring the
+    /// opposite triangle of its transposed row-major representation.
+    pub fn potrf(
+        &mut self,
+        mut triangle: Triangle,
+        a: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let order = Order::compact(a.dim(), a.strides());
+        if order == Some(Order::Column) {
+            triangle = flip_triangle(triangle);
+        }
+        let mut a = Output::new(a, order, &mut self.scratch[0], self.policy, "a", true)?;
+        let result = self.inner.potrf(triangle, a.matrix());
+        a.finish();
+        Ok(result?)
+    }
+
+    /// Solves with previously computed Cholesky factors.
+    ///
+    /// Under Reject, a compact column-major right-hand side is solved column
+    /// by column. Allow may pack the right-hand sides for a blocked solve.
+    /// Real compact column-major factors can also be borrowed directly.
+    pub fn potrs(
+        &mut self,
+        triangle: Triangle,
+        factor: ArrayView2<'_, T>,
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [factors, rhs, _] = &mut self.scratch;
+        let shape = factor.dim();
+        let (factor, triangle) = if real_scalar::<T>()
+            && Order::compact(shape, factor.strides()) == Some(Order::Column)
+        {
+            let values = factor
+                .to_slice_memory_order()
+                .ok_or(MatrixError::InvalidLayout)?;
+            (
+                MatrixRef::new(values, shape.1, shape.0)?,
+                flip_triangle(triangle),
+            )
+        } else {
+            (row_input(factor, factors, self.policy, "factor")?, triangle)
+        };
+        solve_rhs(b, rhs, self.policy, |column| {
+            self.inner.potrs(triangle, factor, column)
+        })
+    }
+
+    /// Factors and solves a positive-definite system.
+    pub fn posv(
+        &mut self,
+        triangle: Triangle,
+        a: ArrayViewMut2<'_, T>,
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [factors, rhs, _] = &mut self.scratch;
+        let mut a = Output::row(a, factors, self.policy, "a")?;
+        let mut b = Output::row(b, rhs, self.policy, "b")?;
+        let result = self.inner.posv(triangle, a.matrix(), b.matrix());
+        a.finish();
+        b.finish();
+        Ok(result?)
+    }
+}
+
+impl<T: QrScalar> NdarrayWorkspace<T> {
+    /// Computes a compact QR factorization with Householder coefficients in `tau`.
+    pub fn geqrf(&mut self, a: ArrayViewMut2<'_, T>, tau: &mut [T]) -> Result<(), NdarrayError> {
+        let mut a = Output::row(a, &mut self.scratch[0], self.policy, "a")?;
+        let result = self.inner.geqrf(a.matrix(), tau);
+        a.finish();
+        Ok(result?)
+    }
+
+    /// Forms columns of Q from the reflectors and the supplied coefficients.
+    pub fn form_q(&mut self, a: ArrayViewMut2<'_, T>, tau: &[T]) -> Result<(), NdarrayError> {
+        let mut a = Output::row(a, &mut self.scratch[0], self.policy, "a")?;
+        let result = self.inner.form_q(a.matrix(), tau);
+        a.finish();
+        Ok(result?)
+    }
+
+    /// Applies Q or its transpose or adjoint to a matrix.
+    pub fn apply_q(
+        &mut self,
+        side: Side,
+        op: Transpose,
+        factors: ArrayView2<'_, T>,
+        tau: &[T],
+        c: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [packed, output, _] = &mut self.scratch;
+        let factors = row_input(factors, packed, self.policy, "factors")?;
+        let mut c = Output::row(c, output, self.policy, "c")?;
+        let result = self.inner.apply_q(side, op, factors, tau, c.matrix());
+        c.finish();
+        Ok(result?)
+    }
+
+    /// Solves a full-rank least-squares or minimum-norm system.
+    pub fn gels(
+        &mut self,
+        op: Transpose,
+        a: ArrayViewMut2<'_, T>,
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        let [factors, rhs, _] = &mut self.scratch;
+        let mut a = Output::row(a, factors, self.policy, "a")?;
+        let mut b = Output::row(b, rhs, self.policy, "b")?;
+        let result = self.inner.gels(op, a.matrix(), b.matrix());
+        a.finish();
+        b.finish();
+        Ok(result?)
+    }
+}
+
+impl<T: SvdScalar + 'static> NdarrayWorkspace<T> {
+    /// Computes singular values and optional thin or full singular vectors.
+    ///
+    /// Vector buffers requiring packing are copied back only after a
+    /// successful decomposition.
+    pub fn gesvd(
+        &mut self,
+        a: ArrayView2<'_, T>,
+        singular: &mut [T::Real],
+        u: Option<ArrayViewMut2<'_, T>>,
+        vh: Option<ArrayViewMut2<'_, T>>,
+    ) -> Result<(), NdarrayError> {
+        let [input, left, right] = &mut self.scratch;
+        let a = row_input(a, input, self.policy, "a")?;
+        let mut u = u
+            .map(|view| Output::row_output(view, left, self.policy, "u"))
+            .transpose()?;
+        let mut vh = vh
+            .map(|view| Output::row_output(view, right, self.policy, "vh"))
+            .transpose()?;
+        self.inner.gesvd(
+            a,
+            singular,
+            u.as_mut().map(Output::matrix),
+            vh.as_mut().map(Output::matrix),
+        )?;
+        if let Some(u) = u {
+            u.finish();
+        }
+        if let Some(vh) = vh {
+            vh.finish();
+        }
+        Ok(())
+    }
+
+    /// Finds an SVD-based minimum-norm least-squares solution and returns its rank.
+    pub fn gelss(
+        &mut self,
+        a: ArrayView2<'_, T>,
+        b: ArrayViewMut2<'_, T>,
+        singular: &mut [T::Real],
+        rcond: T::Real,
+    ) -> Result<usize, NdarrayError> {
+        let [input, rhs, _] = &mut self.scratch;
+        let a = row_input(a, input, self.policy, "a")?;
+        let mut b = Output::row(b, rhs, self.policy, "b")?;
+        let result = self.inner.gelss(a, b.matrix(), singular, rcond);
+        b.finish();
+        Ok(result?)
+    }
+}
+
+impl<T: crate::lapack::HermitianEigenScalar + 'static> NdarrayWorkspace<T> {
+    /// Computes the eigenvalues and optional eigenvectors of a Hermitian matrix.
+    pub fn heev(
+        &mut self,
+        triangle: Triangle,
+        job: Eigenvectors,
+        a: ArrayViewMut2<'_, T>,
+        eigenvalues: &mut [T::Real],
+    ) -> Result<(), NdarrayError> {
+        let mut a = Output::row(a, &mut self.scratch[0], self.policy, "a")?;
+        let result = self.inner.heev(triangle, job, a.matrix(), eigenvalues);
+        a.finish();
+        Ok(result?)
+    }
+}

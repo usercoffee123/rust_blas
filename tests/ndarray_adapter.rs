@@ -1,0 +1,316 @@
+#![cfg(feature = "ndarray")]
+
+use blas_rust::{
+    ndarray_adapter::{CopyPolicy, NdarrayError, NdarrayWorkspace},
+    Complex64, GemmOptions, Transpose, Triangle,
+};
+use ndarray::{arr2, s, Array2, ShapeBuilder};
+
+fn layout<T: Copy>(array: &Array2<T>, column: bool) -> Array2<T> {
+    if column {
+        Array2::from_shape_fn(array.dim().f(), |ij| array[ij])
+    } else {
+        array.clone()
+    }
+}
+
+#[test]
+fn compact_gemm_needs_no_copy_in_either_order_with_transposes() {
+    let mut workspace = NdarrayWorkspace::portable();
+    let a = arr2(&[[1., 2., 3.], [4., 5., 6.]]);
+    let b = arr2(&[[1., 2.], [3., 4.], [5., 6.]]);
+    let expected = arr2(&[[43., 55.], [97., 127.]]);
+    for mask in 0..32 {
+        let transpose_a = mask & 1 != 0;
+        let transpose_b = mask & 2 != 0;
+        let a = if transpose_a {
+            a.t().to_owned()
+        } else {
+            a.clone()
+        };
+        let b = if transpose_b {
+            b.t().to_owned()
+        } else {
+            b.clone()
+        };
+        let a = layout(&a.as_standard_layout().into_owned(), mask & 4 != 0);
+        let b = layout(&b.as_standard_layout().into_owned(), mask & 8 != 0);
+        let mut out = layout(&Array2::ones((2, 2)), mask & 16 != 0);
+        workspace
+            .mul_mat_into_with(
+                a.view(),
+                b.view(),
+                out.view_mut(),
+                GemmOptions {
+                    alpha: 2.,
+                    beta: -1.,
+                    op_a: if transpose_a {
+                        Transpose::Transpose
+                    } else {
+                        Transpose::None
+                    },
+                    op_b: if transpose_b {
+                        Transpose::Transpose
+                    } else {
+                        Transpose::None
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(out, expected, "layout mask {mask}");
+    }
+}
+
+#[test]
+fn complex_gemm_rejects_conjugate_only_storage_or_stages_it_explicitly() {
+    let mut workspace = NdarrayWorkspace::portable();
+    let a = arr2(&[
+        [Complex64::new(1., 2.), Complex64::new(-2., 3.)],
+        [Complex64::new(3., -1.), Complex64::new(1., 4.)],
+    ]);
+    let b: Array2<Complex64> = Array2::from_shape_fn((2, 2), |(i, j)| {
+        Complex64::new(if i == j { 1. } else { 0. }, 0.)
+    });
+    let a = layout(&a, true);
+    let sentinel = Complex64::new(42., -1.);
+    let mut out = Array2::from_elem((2, 2), sentinel);
+    let options = GemmOptions {
+        op_a: Transpose::ConjugateTranspose,
+        ..Default::default()
+    };
+    assert_eq!(
+        workspace.mul_mat_into_with(a.view(), b.view(), out.view_mut(), options),
+        Err(NdarrayError::CopyRequired { operand: "a" }),
+    );
+    assert!(out.iter().all(|&element| element == sentinel));
+
+    let mut workspace = workspace.with_copy_policy(CopyPolicy::Allow);
+    workspace
+        .mul_mat_into_with(a.view(), b.view(), out.view_mut(), options)
+        .unwrap();
+    let expected = a
+        .t()
+        .mapv(|element| Complex64::new(element.re, -element.im));
+    assert_eq!(out, expected);
+
+    // A column-major output changes which input orientations can be borrowed.
+    let mut out = layout(&Array2::from_elem((2, 2), sentinel), true);
+    NdarrayWorkspace::portable()
+        .mul_mat_into_with(a.view(), b.view(), out.view_mut(), options)
+        .unwrap();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn strided_gemm_preserves_padding_and_overwrites_nan_with_zero_beta() {
+    let a = arr2(&[[1., 2.], [3., 4.]]);
+    let b = arr2(&[[1., 0.], [0., 1.]]);
+    let mut out = arr2(&[
+        [f64::NAN, 71., f64::NAN, 72.],
+        [f64::NAN, 73., f64::NAN, 74.],
+    ]);
+    let initial = out.clone();
+    let mut workspace = NdarrayWorkspace::portable();
+    // Reversing a compact array still produces a layout that requires packing.
+    assert_eq!(
+        workspace.mul_mat_into(
+            a.slice(s![..;-1, ..]),
+            b.view(),
+            out.slice_mut(s![..;-1, ..;2])
+        ),
+        Err(NdarrayError::CopyRequired { operand: "a" }),
+    );
+    for (&got, &was) in out.iter().zip(initial.iter()) {
+        assert!(got == was || (got.is_nan() && was.is_nan()));
+    }
+    let mut workspace = workspace.with_copy_policy(CopyPolicy::Allow);
+    workspace
+        .mul_mat_into(
+            a.slice(s![..;-1, ..]),
+            b.view(),
+            out.slice_mut(s![..;-1, ..;2]),
+        )
+        .unwrap();
+    assert_eq!(out, arr2(&[[1., 71., 2., 72.], [3., 73., 4., 74.]]));
+}
+
+#[test]
+fn packed_lu_can_be_reused_and_rejection_preserves_all_operands() {
+    let mut factor = layout(&arr2(&[[2., 1.], [1., 3.]]), true);
+    let mut b = arr2(&[[4., 123., 5., 124.], [7., 125., 10., 126.]]);
+    let mut pivots = [77; 2];
+    let mut workspace = NdarrayWorkspace::portable();
+    assert_eq!(
+        workspace.gesv(factor.view_mut(), &mut pivots, b.slice_mut(s![.., ..;2])),
+        Err(NdarrayError::CopyRequired { operand: "a" }),
+    );
+    assert_eq!(factor, arr2(&[[2., 1.], [1., 3.]]));
+    assert_eq!(pivots, [77; 2]);
+    assert_eq!(b, arr2(&[[4., 123., 5., 124.], [7., 125., 10., 126.]]));
+
+    let mut workspace = workspace.with_copy_policy(CopyPolicy::Allow);
+    workspace.getrf(factor.view_mut(), &mut pivots).unwrap();
+    workspace
+        .getrs(
+            Transpose::None,
+            factor.view(),
+            &pivots,
+            b.slice_mut(s![.., ..;2]),
+        )
+        .unwrap();
+    assert_eq!(b, arr2(&[[1., 123., 1., 124.], [2., 125., 3., 126.]]));
+    let mut other = arr2(&[[3.], [4.]]);
+    workspace
+        .getrs(Transpose::None, factor.view(), &pivots, other.view_mut())
+        .unwrap();
+    assert_eq!(other, arr2(&[[1.], [1.]]));
+}
+
+#[test]
+fn column_major_complex_cholesky_borrows_storage_and_preserves_other_triangle() {
+    let sentinel = Complex64::new(23., 34.);
+    let mut a = layout(
+        &arr2(&[
+            [Complex64::new(4., 0.), sentinel],
+            [Complex64::new(2., 2.), Complex64::new(6., 0.)],
+        ]),
+        true,
+    );
+    let mut workspace = NdarrayWorkspace::portable();
+    workspace.potrf(Triangle::Lower, a.view_mut()).unwrap();
+    assert_eq!(
+        a,
+        arr2(&[
+            [Complex64::new(2., 0.), sentinel],
+            [Complex64::new(1., 1.), Complex64::new(2., 0.)],
+        ])
+    );
+}
+
+#[test]
+fn qr_and_least_squares_work_on_borrowed_view_outputs() {
+    let mut workspace = NdarrayWorkspace::portable().with_copy_policy(CopyPolicy::Allow);
+    let matrix = arr2(&[[1., 0.], [0., 1.], [1., 1.]]);
+    let mut factors = layout(&matrix, true);
+    let mut tau = [0.; 2];
+    workspace.geqrf(factors.view_mut(), &mut tau).unwrap();
+    let r = arr2(&[[factors[[0, 0]], factors[[0, 1]]], [0., factors[[1, 1]]]]);
+    workspace.form_q(factors.view_mut(), &tau).unwrap();
+    let mut reconstruction = Array2::zeros((3, 2));
+    workspace
+        .mul_mat_into(factors.view(), r.view(), reconstruction.view_mut())
+        .unwrap();
+    for (&got, &expected) in reconstruction.iter().zip(matrix.iter()) {
+        let error: f64 = got - expected;
+        assert!(error.abs() < 1e-12);
+    }
+
+    let mut factors = layout(&matrix, true);
+    let mut rhs = arr2(&[[2.], [-1.], [1.]]);
+    workspace
+        .gels(Transpose::None, factors.view_mut(), rhs.view_mut())
+        .unwrap();
+    assert!((rhs[[0, 0]] - 2.).abs() < 1e-12);
+    assert!((rhs[[1, 0]] + 1.).abs() < 1e-12);
+}
+
+#[test]
+fn svd_checks_all_copy_policies_before_writing_and_preserves_padding() {
+    let matrix = arr2(&[[3., 0.], [0., 2.]]);
+    let mut u: Array2<f64> = Array2::from_elem((2, 2), f64::NAN);
+    let mut vh = arr2(&[[f64::NAN, 33., f64::NAN], [f64::NAN, 34., f64::NAN]]);
+    let mut singular = [123.; 2];
+    let mut workspace = NdarrayWorkspace::portable();
+    assert_eq!(
+        workspace.gesvd(
+            matrix.view(),
+            &mut singular,
+            Some(u.view_mut()),
+            Some(vh.slice_mut(s![.., ..;2])),
+        ),
+        Err(NdarrayError::CopyRequired { operand: "vh" }),
+    );
+    assert_eq!(singular, [123.; 2]);
+    assert!(u.iter().all(|element| element.is_nan()));
+
+    let mut workspace = workspace.with_copy_policy(CopyPolicy::Allow);
+    workspace
+        .gesvd(
+            matrix.view(),
+            &mut singular,
+            Some(u.view_mut()),
+            Some(vh.slice_mut(s![.., ..;2])),
+        )
+        .unwrap();
+    assert_eq!(singular, [3., 2.]);
+    assert!(u.iter().all(|element| element.is_finite()));
+    assert!(vh
+        .slice(s![.., ..;2])
+        .iter()
+        .all(|element| element.is_finite()));
+    assert_eq!(vh.column(1).to_vec(), vec![33., 34.]);
+}
+
+#[test]
+fn compact_column_major_right_hand_sides_can_reuse_factors_without_packing() {
+    let mut workspace = NdarrayWorkspace::portable();
+    let mut lu = arr2(&[[2., 1.], [1., 3.]]);
+    let mut pivots = [0; 2];
+    workspace.getrf(lu.view_mut(), &mut pivots).unwrap();
+    let mut b = layout(&arr2(&[[4., 5.], [7., 10.]]), true);
+    workspace
+        .getrs(Transpose::None, lu.view(), &pivots, b.view_mut())
+        .unwrap();
+    assert_eq!(b, arr2(&[[1., 1.], [2., 3.]]));
+
+    let mut factor = layout(&arr2(&[[4., 9.], [0., 16.]]), true);
+    workspace.potrf(Triangle::Lower, factor.view_mut()).unwrap();
+    let mut b = layout(&arr2(&[[8., 12.], [16., 32.]]), true);
+    workspace
+        .potrs(Triangle::Lower, factor.view(), b.view_mut())
+        .unwrap();
+    assert_eq!(b, arr2(&[[2., 3.], [1., 2.]]));
+    assert_eq!(factor, arr2(&[[2., 9.], [0., 4.]]));
+}
+
+#[test]
+fn empty_inner_dimension_only_scales_the_output() {
+    let a = Array2::<f64>::zeros((2, 0));
+    let b = Array2::<f64>::zeros((0, 3));
+    let mut output = Array2::from_elem((2, 3).f(), 4.);
+    NdarrayWorkspace::portable()
+        .mul_mat_into_with(
+            a.view(),
+            b.view(),
+            output.view_mut(),
+            GemmOptions {
+                beta: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output, Array2::from_elem((2, 3), 2.));
+}
+
+#[test]
+fn packed_singular_lu_returns_partial_factors_and_preserves_rhs() {
+    use blas_rust::lapack::LapackError;
+
+    let a = arr2(&[[1., 2.], [2., 4.]]);
+    let mut direct = a.clone();
+    let mut packed = layout(&a, true);
+    let mut direct_pivots = [usize::MAX; 2];
+    let mut packed_pivots = [usize::MAX; 2];
+    let mut rhs = layout(&arr2(&[[8., 6.], [7., 9.]]), true);
+    let original_rhs = rhs.clone();
+    let mut workspace = NdarrayWorkspace::portable().with_copy_policy(CopyPolicy::Allow);
+    let err = Err(NdarrayError::Lapack(LapackError::Singular { index: 1 }));
+    assert_eq!(workspace.getrf(direct.view_mut(), &mut direct_pivots), err);
+    assert_eq!(
+        workspace.gesv(packed.view_mut(), &mut packed_pivots, rhs.view_mut()),
+        err
+    );
+    assert_eq!(packed, direct);
+    assert_eq!(packed_pivots, direct_pivots);
+    assert_eq!(rhs, original_rhs);
+}

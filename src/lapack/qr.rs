@@ -5,32 +5,58 @@ mod pivoted;
 pub use pivoted::{gelsy, geqp3};
 
 use super::qr_views::{fill_zero, read_reflector, subview};
-use super::{filled_workspace, solve_triangle, LapackError, LapackReal};
+use super::{
+    filled_workspace, gemm_or_default, resize_workspace, solve_triangle,
+    solve_triangle_with_workspace, LapackError, LapackReal, QrWork, ReflectorWork,
+};
 use crate::{
     level2::{gemv, ger},
-    Diagonal, GemmOptions, MatrixMut, MatrixRef, Side, Transpose, Triangle,
+    Diagonal, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
 
 /// Factors A in place as `Q × R`. A stores R on and above the diagonal
 /// and the Householder vector tails below it. Provide exactly
 /// `min(A.rows(), A.cols())` entries in `tau` for the scalar factors.
-pub fn geqrf<T: LapackReal>(mut a: MatrixMut<'_, T>, tau: &mut [T]) -> Result<(), LapackError> {
+pub fn geqrf<T: LapackReal>(a: MatrixMut<'_, T>, tau: &mut [T]) -> Result<(), LapackError> {
+    geqrf_with_workspace(a, tau, &mut QrWork::default(), None)
+}
+
+pub(crate) fn geqrf_with_workspace<T: LapackReal>(
+    mut a: MatrixMut<'_, T>,
+    tau: &mut [T],
+    scratch: &mut QrWork<T>,
+    gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
     if tau.len() != a.rows().min(a.cols()) {
         return Err(LapackError::ShapeMismatch);
     }
     if tau.is_empty() {
         return Ok(());
     }
-    let mut v = workspace(a.rows())?;
-    let mut work = workspace(a.cols())?;
-    factor(&mut a, tau, &mut v, &mut work);
+    scratch.reflector.prepare(a.rows(), a.cols())?;
+    factor_with_workspace(
+        &mut a,
+        tau,
+        &mut scratch.reflector.vector,
+        &mut scratch.reflector.work,
+        &mut scratch.panels,
+        gemm,
+    );
     Ok(())
 }
 
 /// Replaces A with the first `A.cols()` columns of Q. Its first
 /// `tau.len()` columns must store reflectors from [`geqrf`].
 /// The shape must satisfy `tau.len() ≤ A.cols() ≤ A.rows()`.
-pub fn orgqr<T: LapackReal>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), LapackError> {
+pub fn orgqr<T: LapackReal>(a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), LapackError> {
+    form_q_with_workspace(a, tau, &mut QrWork::default())
+}
+
+pub(crate) fn form_q_with_workspace<T: LapackReal>(
+    mut a: MatrixMut<'_, T>,
+    tau: &[T],
+    scratch: &mut QrWork<T>,
+) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     if tau.len() > n || n > m {
         return Err(LapackError::ShapeMismatch);
@@ -38,8 +64,8 @@ pub fn orgqr<T: LapackReal>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), La
     if n == 0 {
         return Ok(());
     }
-    let mut v = workspace(m)?;
-    let mut work = workspace(n)?;
+    scratch.reflector.prepare(m, n)?;
+    let ReflectorWork { vector: v, work } = &mut scratch.reflector;
     for j in tau.len()..n {
         for i in 0..m {
             a[(i, j)] = if i == j { T::one() } else { T::zero() };
@@ -59,7 +85,7 @@ pub fn orgqr<T: LapackReal>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), La
             active,
             t,
             subview(&mut a, k, k + 1, m - k, n - k - 1),
-            &mut work,
+            work,
         );
         T::scale_vector(&mut active[1..], -t);
         for (i, &entry) in active.iter().enumerate().skip(1) {
@@ -81,7 +107,18 @@ pub fn ormqr<T: LapackReal>(
     op: Transpose,
     factors: MatrixRef<'_, T>,
     tau: &[T],
+    c: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    apply_q_with_workspace(side, op, factors, tau, c, &mut QrWork::default())
+}
+
+pub(crate) fn apply_q_with_workspace<T: LapackReal>(
+    side: Side,
+    op: Transpose,
+    factors: MatrixRef<'_, T>,
+    tau: &[T],
     mut c: MatrixMut<'_, T>,
+    scratch: &mut QrWork<T>,
 ) -> Result<(), LapackError> {
     let (order, other) = match side {
         Side::Left => c.shape(),
@@ -93,9 +130,9 @@ pub fn ormqr<T: LapackReal>(
     if tau.is_empty() || other == 0 {
         return Ok(());
     }
-    let mut v = workspace(order)?;
-    let mut work = workspace(other)?;
-    apply(side, op, factors, tau, &mut c, &mut v, &mut work);
+    scratch.reflector.prepare(order, other)?;
+    let ReflectorWork { vector, work } = &mut scratch.reflector;
+    apply(side, op, factors, tau, &mut c, vector, work);
     Ok(())
 }
 
@@ -113,8 +150,18 @@ pub fn ormqr<T: LapackReal>(
 /// This routine does not estimate numerical rank.
 pub fn gels<T: LapackReal>(
     op: Transpose,
+    a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    gels_with_workspace(op, a, b, &mut QrWork::default(), None)
+}
+
+pub(crate) fn gels_with_workspace<T: LapackReal>(
+    op: Transpose,
     mut a: MatrixMut<'_, T>,
     b: MatrixMut<'_, T>,
+    scratch: &mut QrWork<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     let depth = m.min(n);
@@ -127,30 +174,46 @@ pub fn gels<T: LapackReal>(
         fill_zero(b);
         return Ok(());
     }
-    let mut tau = workspace(depth)?;
-    let mut v = workspace(order)?;
-    let mut work = workspace(depth.max(nrhs))?;
+    resize_workspace(&mut scratch.tau, depth, T::zero())?;
+    scratch.reflector.prepare(order, depth.max(nrhs))?;
+    let tau = &mut scratch.tau;
+    let ReflectorWork { vector: v, work } = &mut scratch.reflector;
     let tall = m >= n;
     let direct = tall == (op == Transpose::None);
 
     if tall {
         let scale = scale_for_solve(a.reborrow());
-        factor(&mut a, &mut tau, &mut v, &mut work);
-        let result = least_squares(direct, a.as_ref(), &tau, scale, b, &mut v, &mut work);
+        factor_with_workspace(
+            &mut a,
+            tau,
+            v,
+            work,
+            &mut scratch.panels,
+            gemm.as_deref_mut(),
+        );
+        let result = least_squares(direct, a.as_ref(), tau, scale, b, v, work, gemm);
         restore_r(&mut a, depth, scale);
         result
     } else {
-        let mut transposed = workspace(m.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?)?;
-        let mut qr =
-            MatrixMut::new(&mut transposed, n, m).expect("transpose storage has been allocated");
+        let count = m.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?;
+        resize_workspace(&mut scratch.transposed, count, T::zero())?;
+        let mut qr = MatrixMut::new(&mut scratch.transposed, n, m)
+            .expect("transpose storage has been allocated");
         for i in 0..n {
             for (j, value) in qr.row_mut(i).iter_mut().enumerate() {
                 *value = a[(j, i)];
             }
         }
         let scale = scale_for_solve(qr.reborrow());
-        factor(&mut qr, &mut tau, &mut v, &mut work);
-        let result = least_squares(direct, qr.as_ref(), &tau, scale, b, &mut v, &mut work);
+        factor_with_workspace(
+            &mut qr,
+            tau,
+            v,
+            work,
+            &mut scratch.panels,
+            gemm.as_deref_mut(),
+        );
+        let result = least_squares(direct, qr.as_ref(), tau, scale, b, v, work, gemm);
         restore_r(&mut qr, depth, scale);
         for i in 0..n {
             for (j, &value) in qr.row(i).iter().enumerate() {
@@ -169,6 +232,7 @@ fn least_squares<T: LapackReal>(
     mut b: MatrixMut<'_, T>,
     v: &mut [T],
     work: &mut [T],
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let k = tau.len();
     let nrhs = b.cols();
@@ -182,20 +246,22 @@ fn least_squares<T: LapackReal>(
     let rhs_scale = scale_for_solve(subview(&mut b, 0, 0, rhs_rows, nrhs));
     if direct {
         apply(Side::Left, Transpose::Transpose, qr, tau, &mut b, v, work);
-        solve_triangle(
+        solve_triangle_with_workspace(
             r,
             Transpose::None,
             Triangle::Upper,
             Diagonal::NonUnit,
             subview(&mut b, 0, 0, k, nrhs),
+            gemm,
         )?;
     } else {
-        solve_triangle(
+        solve_triangle_with_workspace(
             r,
             Transpose::Transpose,
             Triangle::Upper,
             Diagonal::NonUnit,
             subview(&mut b, 0, 0, k, nrhs),
+            gemm,
         )?;
         for i in k..b.rows() {
             b.row_mut(i).fill(T::zero());
@@ -297,6 +363,17 @@ fn make_reflector<T: LapackReal>(v: &mut [T]) -> (T, T) {
 }
 
 fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], work: &mut [T]) {
+    factor_with_workspace(a, tau, v, work, &mut Default::default(), None);
+}
+
+fn factor_with_workspace<T: LapackReal>(
+    a: &mut MatrixMut<'_, T>,
+    tau: &mut [T],
+    v: &mut [T],
+    work: &mut [T],
+    panels: &mut [Vec<T>; 3],
+    gemm: Option<&mut GemmWorkspace>,
+) {
     const BLOCK: usize = 64;
     let (m, n) = a.shape();
     // On the M4, FP32 tall panels are faster with rank-one updates.
@@ -305,15 +382,21 @@ fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], w
         factor_panel(a, tau, 0, n, v, work);
         return;
     }
-    let (Ok(mut vectors), Ok(mut weights), Ok(mut product)) = (
-        block_workspace::<T>(m, BLOCK),
-        block_workspace::<T>(m, BLOCK),
-        block_workspace::<T>(n, BLOCK),
-    ) else {
+    let [vectors, weights, product] = panels;
+    let sizes = (m.checked_mul(BLOCK), n.checked_mul(BLOCK));
+    let Some((vectors_len, product_len)) = sizes.0.zip(sizes.1) else {
         factor_panel(a, tau, 0, n, v, work);
         return;
     };
-    let mut gemm = super::qr_workspace();
+    if resize_workspace(vectors, vectors_len, T::zero()).is_err()
+        || resize_workspace(weights, vectors_len, T::zero()).is_err()
+        || resize_workspace(product, product_len, T::zero()).is_err()
+    {
+        factor_panel(a, tau, 0, n, v, work);
+        return;
+    }
+    let mut fallback = None;
+    let gemm = gemm_or_default(gemm, &mut fallback);
     for start in (0..tau.len()).step_by(BLOCK) {
         let end = start + BLOCK;
         if end >= tau.len() || n - end < BLOCK {
@@ -324,9 +407,8 @@ fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], w
         factor_panel(a, scalars, start, end, v, work);
         let rows = m - start;
         let cols = n - end;
-        let mut panel = MatrixMut::new(&mut vectors, rows, BLOCK).expect("allocated QR panel");
-        let mut transform =
-            MatrixMut::new(&mut weights, rows, BLOCK).expect("allocated QR transform");
+        let mut panel = MatrixMut::new(vectors, rows, BLOCK).expect("allocated QR panel");
+        let mut transform = MatrixMut::new(weights, rows, BLOCK).expect("allocated QR transform");
         form_block(
             a.as_ref(),
             start,
@@ -336,7 +418,7 @@ fn factor<T: LapackReal>(a: &mut MatrixMut<'_, T>, tau: &mut [T], v: &mut [T], w
             v,
             work,
         );
-        let mut product = MatrixMut::new(&mut product, BLOCK, cols).expect("allocated QR product");
+        let mut product = MatrixMut::new(product, BLOCK, cols).expect("allocated QR product");
         // The forward product of reflectors is I - W Vᵀ. Factorizing
         // applies its transpose, so the trailing update is C - V(Wᵀ C).
         let trailing = subview(a, start, end, rows, cols);

@@ -11,11 +11,13 @@ path = "src/lib.rs"
 
 [dependencies]
 wide = "0.7"
+ndarray = { version = "0.17", optional = true }
 rayon = { version = "1.12", optional = true }
 blas-rust-sme = { path = "backends/sme", optional = true }
 blas-rust-metal = { path = "backends/metal", optional = true }
 
 [features]
+ndarray = ["dep:ndarray"]
 threading = ["dep:rayon", "blas-rust-sme?/threading"]
 sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
@@ -72,6 +74,11 @@ required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm", "metal"]
 [[bench]]
 name = "lapack"
 harness = false
+
+[[bench]]
+name = "ndarray_workflow"
+harness = false
+required-features = ["ndarray"]
 
 [[bench]]
 name = "lapack_qr"

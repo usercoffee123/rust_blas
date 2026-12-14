@@ -5,16 +5,21 @@ use std::mem::size_of;
 use crate::{
     level3::{rank_update, BlockGemm},
     matrix::matrix_dot_adjoint,
-    MatrixMut, MatrixRef, Transpose, Triangle,
+    GemmWorkspace, MatrixMut, MatrixRef, Transpose, Triangle,
 };
 
-use super::{potrf_unblocked, qr_workspace, report_block_backend, LapackError, LapackScalar};
+use super::{
+    gemm_or_default, potrf_unblocked, report_block_backend, resize_workspace, LapackError,
+    LapackScalar,
+};
 
 const BLOCK: usize = 64;
 
 pub(super) fn try_potrf<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Option<Result<(), LapackError>> {
     let n = a.rows();
     // Smaller FP32 matrices benefit from the unblocked kernel's locality.
@@ -25,13 +30,11 @@ pub(super) fn try_potrf<T: LapackScalar>(
     // Store the off-diagonal factor in row-dot order for either triangle.
     // This also keeps its storage disjoint from the trailing output view.
     let len = (n - BLOCK).checked_mul(BLOCK)?;
-    let mut panel = Vec::new();
-    panel.try_reserve_exact(len).ok()?;
-    panel.resize(len, T::zero());
+    resize_workspace(panel, len, T::zero()).ok()?;
 
-    let mut workspace = qr_workspace();
-    let mut blocks = BlockGemm::new(Some(&mut workspace));
-    let result = factor(triangle, a, &mut panel, &mut blocks);
+    let mut fallback = None;
+    let mut blocks = BlockGemm::new(Some(gemm_or_default(gemm, &mut fallback)));
+    let result = factor(triangle, a, panel, &mut blocks);
     report_block_backend(&blocks);
     Some(result)
 }

@@ -164,6 +164,65 @@ least squares, along with structured solves and spectral decompositions.
 It uses the same checked row-major matrix views as the BLAS routines.
 See the [LAPACK usage, coverage, and benchmark guide](LAPACK.md).
 
+## Use BLAS and LAPACK with `ndarray`
+
+Enable the `ndarray` Cargo feature and use `ndarray` 0.17. Pass borrowed
+`ArrayView2` inputs and `ArrayViewMut2` outputs to an
+`NdarrayWorkspace`. The same workspace can multiply matrices, factor and
+solve systems, and compute least-squares solutions and decompositions.
+
+```rust
+# #[cfg(not(feature = "ndarray"))]
+# fn main() {}
+# #[cfg(feature = "ndarray")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use blas_rust::{ndarray_adapter::NdarrayWorkspace, Transpose};
+    use ndarray::array;
+
+    let mut work = NdarrayWorkspace::portable();
+    let a = array![[4.0_f64, 1.0], [1.0, 3.0]];
+    let mut product = ndarray::Array2::zeros((2, 2));
+    work.mul_mat_into(a.view(), a.view(), product.view_mut())?;
+
+    let mut factors = a;
+    let mut pivots = [0; 2];
+    work.getrf(factors.view_mut(), &mut pivots)?;
+    for mut rhs in [array![[6.0], [7.0]], array![[9.0], [5.0]]] {
+        work.getrs(Transpose::None, factors.view(), &pivots, rhs.view_mut())?;
+    }
+    Ok(())
+}
+```
+
+The default `CopyPolicy::Reject` requires a layout the adapter can borrow directly.
+Compact row-major matrices are borrowed for both BLAS and LAPACK. GEMM
+also borrows compact column-major and transposed views when it can express
+the requested operation using the underlying matrix views. For other
+layouts, use `work.with_copy_policy(CopyPolicy::Allow)` to pack into reusable
+buffers and copy results back into the supplied output view. This includes
+many sliced views and column-major inputs to LU, QR, and SVD.
+Output copy-back touches only elements in the supplied view.
+
+`LinearAlgebraWorkspace` offers the same backend choice for callers using
+the crate's checked `MatrixRef` and `MatrixMut` types directly. Use
+`new()` to select native acceleration when enabled and available, or
+`portable()` to select portable kernels. The workspace retains GEMM
+packing buffers, LU and Cholesky panels, Householder scratch, and buffers
+used by SVD and Hermitian eigensolves. Some algorithm paths still allocate
+temporary storage. The lower-level BLAS and LAPACK entry points remain
+available.
+
+The downstream example covers factor reuse, least squares, and SVD. Add
+`--features native` to exercise SME dispatch on supported hardware. The
+benchmark compares borrowed layouts, packing with fresh and reused workspaces,
+and complete solve and decomposition workflows that include allocation.
+
+```sh
+CARGO_TARGET_DIR=target/ndarray-downstream \
+  cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
+cargo bench --locked --features ndarray --bench ndarray_workflow
+```
+
 ## Verify and benchmark
 
 ```sh

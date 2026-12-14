@@ -1,12 +1,16 @@
 //! Householder QR and least squares for complex row-major matrices.
 
 use super::qr_views::{fill_zero, identity_permutation, read_reflector, subview};
-use super::{filled_workspace, solve_triangle, swap_rows, LapackError, LapackReal, LapackScalar};
+use super::{
+    filled_workspace, gemm_or_default, resize_workspace, solve_triangle,
+    solve_triangle_with_workspace, swap_rows, LapackError, LapackReal, LapackScalar, QrWork,
+    ReflectorWork as Scratch,
+};
 use crate::{
     level2::{gemv, gerc},
     matrix::matrix_dot_adjoint,
-    Complex32, Complex64, ComplexVectorMut, Diagonal, GemmOptions, MatrixMut, MatrixRef,
-    MatrixScalar, Side, Transpose, Triangle, Vector, VectorMut,
+    Complex32, Complex64, ComplexVectorMut, Diagonal, GemmOptions, GemmWorkspace, MatrixMut,
+    MatrixRef, MatrixScalar, Side, Transpose, Triangle, Vector, VectorMut,
 };
 
 /// Complex scalar supported by the complex QR and least-squares routines.
@@ -55,14 +59,29 @@ complex_scalar!(Complex64, f64);
 /// Factors A in place as `Q × R`. Pass `min(m, n)` tau entries.
 /// R occupies the upper triangle and Q's Householder vector tails
 /// occupy the strict lower triangle.
-pub fn geqrf<T: LapackComplex>(mut a: MatrixMut<'_, T>, tau: &mut [T]) -> Result<(), LapackError> {
+pub fn geqrf<T: LapackComplex>(a: MatrixMut<'_, T>, tau: &mut [T]) -> Result<(), LapackError> {
+    geqrf_with_workspace(a, tau, &mut QrWork::default(), None)
+}
+
+pub(crate) fn geqrf_with_workspace<T: LapackComplex>(
+    mut a: MatrixMut<'_, T>,
+    tau: &mut [T],
+    scratch: &mut QrWork<T>,
+    gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     if tau.len() != m.min(n) {
         return Err(LapackError::ShapeMismatch);
     }
     if !tau.is_empty() {
-        let mut scratch = Scratch::new(m, n)?;
-        factor(&mut a, tau, &mut scratch);
+        scratch.reflector.prepare(m, n)?;
+        factor_with_workspace(
+            &mut a,
+            tau,
+            &mut scratch.reflector,
+            &mut scratch.panels,
+            gemm,
+        );
     }
     Ok(())
 }
@@ -94,7 +113,15 @@ pub fn geqp3<T: LapackComplex>(
 /// Replaces A with the first n columns of Q. A's reflectors occupy
 /// the first `tau.len()` columns. The dimensions satisfy
 /// `tau.len() ≤ n ≤ m`.
-pub fn ungqr<T: LapackComplex>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), LapackError> {
+pub fn ungqr<T: LapackComplex>(a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), LapackError> {
+    form_q_with_workspace(a, tau, &mut QrWork::default())
+}
+
+pub(crate) fn form_q_with_workspace<T: LapackComplex>(
+    mut a: MatrixMut<'_, T>,
+    tau: &[T],
+    scratch: &mut QrWork<T>,
+) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     if tau.len() > n || n > m {
         return Err(LapackError::ShapeMismatch);
@@ -102,7 +129,8 @@ pub fn ungqr<T: LapackComplex>(mut a: MatrixMut<'_, T>, tau: &[T]) -> Result<(),
     if n == 0 {
         return Ok(());
     }
-    let mut scratch = Scratch::new(m, n)?;
+    scratch.reflector.prepare(m, n)?;
+    let scratch = &mut scratch.reflector;
     for j in tau.len()..n {
         identity_column(&mut a, j);
     }
@@ -140,7 +168,18 @@ pub fn unmqr<T: LapackComplex>(
     op: Transpose,
     factors: MatrixRef<'_, T>,
     tau: &[T],
+    c: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    apply_q_with_workspace(side, op, factors, tau, c, &mut QrWork::default())
+}
+
+pub(crate) fn apply_q_with_workspace<T: LapackComplex>(
+    side: Side,
+    op: Transpose,
+    factors: MatrixRef<'_, T>,
+    tau: &[T],
     mut c: MatrixMut<'_, T>,
+    scratch: &mut QrWork<T>,
 ) -> Result<(), LapackError> {
     let (order, work) = match side {
         Side::Left => c.shape(),
@@ -150,14 +189,8 @@ pub fn unmqr<T: LapackComplex>(
         return Err(LapackError::ShapeMismatch);
     }
     if !tau.is_empty() && work != 0 {
-        apply(
-            side,
-            op,
-            factors,
-            tau,
-            &mut c,
-            &mut Scratch::new(order, work)?,
-        );
+        scratch.reflector.prepare(order, work)?;
+        apply(side, op, factors, tau, &mut c, &mut scratch.reflector);
     }
     Ok(())
 }
@@ -172,8 +205,18 @@ pub fn unmqr<T: LapackComplex>(
 /// diagonal returns [`LapackError::RankDeficient`] and preserves B.
 pub fn gels<T: LapackComplex>(
     op: Transpose,
+    a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    gels_with_workspace(op, a, b, &mut QrWork::default(), None)
+}
+
+pub(crate) fn gels_with_workspace<T: LapackComplex>(
+    op: Transpose,
     mut a: MatrixMut<'_, T>,
     b: MatrixMut<'_, T>,
+    scratch: &mut QrWork<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let (m, n) = a.shape();
     let order = m.max(n);
@@ -189,42 +232,60 @@ pub fn gels<T: LapackComplex>(
     let tall = m >= n;
     let direct = tall == (op == Transpose::None);
     let conjugate_rhs = op == Transpose::Transpose;
-    let mut tau = workspace(depth)?;
-    let mut scratch = Scratch::new(order, depth.max(b.cols()))?;
+    resize_workspace(&mut scratch.tau, depth, T::zero())?;
+    scratch.reflector.prepare(order, depth.max(b.cols()))?;
+    let tau = &mut scratch.tau;
+    let reflector = &mut scratch.reflector;
 
     if tall {
         let scale = scale_for_solve(a.reborrow());
-        factor(&mut a, &mut tau, &mut scratch);
+        factor_with_workspace(
+            &mut a,
+            tau,
+            reflector,
+            &mut scratch.panels,
+            gemm.as_deref_mut(),
+        );
         let result = least_squares(
             direct,
             conjugate_rhs,
             a.as_ref(),
-            &tau,
+            tau,
             scale,
             b,
-            &mut scratch,
+            reflector,
+            gemm,
         );
         restore_upper(&mut a, depth, scale);
         result
     } else {
         // Aᴴ = Qᵣ R means A = Rᴴ Qᵣᴴ; solve using the same QR path.
-        let mut transposed = matrix_workspace(n, m)?;
-        let mut qr = MatrixMut::new(&mut transposed, n, m).expect("allocated transposed factor");
+        let count = m.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?;
+        resize_workspace(&mut scratch.transposed, count, T::zero())?;
+        let mut qr =
+            MatrixMut::new(&mut scratch.transposed, n, m).expect("allocated transposed factor");
         for i in 0..n {
             for (j, value) in qr.row_mut(i).iter_mut().enumerate() {
                 *value = a[(j, i)].conj();
             }
         }
         let scale = scale_for_solve(qr.reborrow());
-        factor(&mut qr, &mut tau, &mut scratch);
+        factor_with_workspace(
+            &mut qr,
+            tau,
+            reflector,
+            &mut scratch.panels,
+            gemm.as_deref_mut(),
+        );
         let result = least_squares(
             direct,
             conjugate_rhs,
             qr.as_ref(),
-            &tau,
+            tau,
             scale,
             b,
-            &mut scratch,
+            reflector,
+            gemm,
         );
         restore_upper(&mut qr, depth, scale);
         for i in 0..n {
@@ -295,20 +356,6 @@ pub fn gelsy<T: LapackComplex>(
     };
     restore_upper(&mut a, depth, scale);
     result.map(|()| rank)
-}
-
-struct Scratch<T> {
-    vector: Vec<T>,
-    work: Vec<T>,
-}
-
-impl<T: MatrixScalar> Scratch<T> {
-    fn new(length: usize, work: usize) -> Result<Self, LapackError> {
-        Ok(Self {
-            vector: workspace(length)?,
-            work: workspace(work)?,
-        })
-    }
 }
 
 fn workspace<T: MatrixScalar>(len: usize) -> Result<Vec<T>, LapackError> {
@@ -465,15 +512,28 @@ fn factor_one<T: LapackComplex>(
 }
 
 fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &mut Scratch<T>) {
+    factor_with_workspace(a, tau, scratch, &mut Default::default(), None);
+}
+
+fn factor_with_workspace<T: LapackComplex>(
+    a: &mut MatrixMut<'_, T>,
+    tau: &mut [T],
+    scratch: &mut Scratch<T>,
+    panels: &mut [Vec<T>; 3],
+    gemm: Option<&mut GemmWorkspace>,
+) {
     const BLOCK: usize = 64;
     let (m, n) = a.shape();
     if tau.len() >= 2 * BLOCK && n >= 3 * BLOCK {
-        if let (Ok(mut vectors), Ok(mut weights), Ok(mut product)) = (
-            matrix_workspace(m, BLOCK),
-            matrix_workspace(m, BLOCK),
-            matrix_workspace(BLOCK, n),
-        ) {
-            let mut gemm = super::qr_workspace();
+        let [vectors, weights, product] = panels;
+        let sizes = m.checked_mul(BLOCK).zip(n.checked_mul(BLOCK));
+        if sizes.is_some_and(|(vectors_len, product_len)| {
+            resize_workspace(vectors, vectors_len, T::zero()).is_ok()
+                && resize_workspace(weights, vectors_len, T::zero()).is_ok()
+                && resize_workspace(product, product_len, T::zero()).is_ok()
+        }) {
+            let mut fallback = None;
+            let gemm = gemm_or_default(gemm, &mut fallback);
             let mut start = 0;
             while start + BLOCK < tau.len() && n - (start + BLOCK) >= BLOCK {
                 let end = start + BLOCK;
@@ -481,9 +541,8 @@ fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &m
                     *entry = factor_one(a, k, end, scratch);
                 }
                 let (rows, cols) = (m - start, n - end);
-                let mut panel = MatrixMut::new(&mut vectors, rows, BLOCK).expect("allocated panel");
-                let mut weight =
-                    MatrixMut::new(&mut weights, rows, BLOCK).expect("allocated weights");
+                let mut panel = MatrixMut::new(vectors, rows, BLOCK).expect("allocated panel");
+                let mut weight = MatrixMut::new(weights, rows, BLOCK).expect("allocated weights");
                 form_panel(
                     a.as_ref(),
                     start,
@@ -493,7 +552,7 @@ fn factor<T: LapackComplex>(a: &mut MatrixMut<'_, T>, tau: &mut [T], scratch: &m
                     scratch,
                 );
                 let mut product =
-                    MatrixMut::new(&mut product, BLOCK, cols).expect("allocated projection");
+                    MatrixMut::new(product, BLOCK, cols).expect("allocated projection");
                 let trailing = subview(a, start, end, rows, cols);
                 // The panel's forward transform is I − W Vᴴ. Apply
                 // its adjoint to the trailing matrix.
@@ -716,6 +775,7 @@ fn least_squares<T: LapackComplex>(
     coefficient_scale: T::Real,
     mut b: MatrixMut<'_, T>,
     scratch: &mut Scratch<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let order = b.rows();
     let nrhs = b.cols();
@@ -747,12 +807,13 @@ fn least_squares<T: LapackComplex>(
     } else {
         Transpose::ConjugateTranspose
     };
-    solve_triangle(
+    solve_triangle_with_workspace(
         r,
         orientation,
         Triangle::Upper,
         Diagonal::NonUnit,
         subview(&mut b, 0, 0, k, nrhs),
+        gemm,
     )?;
     if !direct {
         fill_zero(subview(&mut b, k, 0, order - k, nrhs));

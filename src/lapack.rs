@@ -38,12 +38,17 @@ pub use general_eigen::{
     gees, geev, gges, ggev, GeneralEigen, GeneralEigenScalar, GeneralEigenvectors,
     GeneralizedEigen, GeneralizedSchur, Schur,
 };
+pub(crate) use qr::{
+    apply_q_with_workspace, form_q_with_workspace, gels_with_workspace, geqrf_with_workspace,
+};
 pub use qr::{gels, gelsy, geqp3, geqrf, orgqr, ormqr};
 pub use structured::{
     gbsv, gbtrf, gbtrs, gecon, gerfs, gtsv, gttrf, gttrs, hesv, hetrf, hetrs, sysv, sytrf, sytrs,
     ConditionNorm, SymmetricPivot,
 };
 pub use svd::{gelss, gesvd, SvdScalar};
+pub(crate) use svd::{gelss_with_workspace, gesvd_with_workspace, SvdWork};
+pub(crate) use symmetric_eigen::heev_with_workspace;
 pub use symmetric_eigen::{heev, syev, Eigenvectors, HermitianEigenScalar};
 
 use std::fmt;
@@ -51,8 +56,8 @@ use std::fmt;
 use crate::{
     level3::{trsm, BlockGemm},
     matrix::matrix_dot_adjoint,
-    Complex32, Complex64, Diagonal, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side,
-    Transpose, Triangle,
+    Complex32, Complex64, Diagonal, GemmWorkspace, MatrixError, MatrixMut, MatrixRef, MatrixScalar,
+    Side, Transpose, Triangle,
 };
 
 /// A real or complex scalar supported by LU and Cholesky.
@@ -165,11 +170,69 @@ lapack_real!(f64);
 
 fn filled_workspace<T: Copy>(len: usize, value: T) -> Result<Vec<T>, LapackError> {
     let mut values = Vec::new();
+    resize_workspace(&mut values, len, value)?;
+    Ok(values)
+}
+
+pub(crate) fn resize_workspace<T: Copy>(
+    values: &mut Vec<T>,
+    len: usize,
+    value: T,
+) -> Result<(), LapackError> {
     values
-        .try_reserve_exact(len)
+        .try_reserve_exact(len.saturating_sub(values.len()))
         .map_err(|_| LapackError::WorkspaceAllocation)?;
     values.resize(len, value);
-    Ok(values)
+    Ok(())
+}
+
+fn gemm_or_default<'a>(
+    gemm: Option<&'a mut GemmWorkspace>,
+    fallback: &'a mut Option<GemmWorkspace>,
+) -> &'a mut GemmWorkspace {
+    gemm.unwrap_or_else(|| fallback.get_or_insert_with(qr_workspace))
+}
+
+pub(crate) struct QrWork<T> {
+    reflector: ReflectorWork<T>,
+    tau: Vec<T>,
+    transposed: Vec<T>,
+    panels: [Vec<T>; 3],
+}
+
+impl<T> Default for QrWork<T> {
+    fn default() -> Self {
+        Self {
+            reflector: ReflectorWork {
+                vector: Vec::new(),
+                work: Vec::new(),
+            },
+            tau: Vec::new(),
+            transposed: Vec::new(),
+            panels: Default::default(),
+        }
+    }
+}
+
+struct ReflectorWork<T> {
+    vector: Vec<T>,
+    work: Vec<T>,
+}
+
+impl<T: MatrixScalar> ReflectorWork<T> {
+    fn new(length: usize, work: usize) -> Result<Self, LapackError> {
+        let mut scratch = Self {
+            vector: Vec::new(),
+            work: Vec::new(),
+        };
+        scratch.prepare(length, work)?;
+        Ok(scratch)
+    }
+
+    fn prepare(&mut self, length: usize, work: usize) -> Result<(), LapackError> {
+        resize_workspace(&mut self.vector, length, T::zero())?;
+        resize_workspace(&mut self.work, work, T::zero())
+    }
 }
 
 /// An invalid input or failed factorization.
@@ -258,25 +321,32 @@ impl std::error::Error for LapackError {}
 /// original matrix to obtain L × U. The first zero pivot is reported after
 /// completing the factorization. Invalid pivot storage leaves A unchanged.
 pub fn getrf<T: LapackScalar>(
+    a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+) -> Result<(), LapackError> {
+    getrf_with_workspace(a, pivots, &mut Vec::new(), None)
+}
+
+pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     mut a: MatrixMut<'_, T>,
     pivots: &mut [usize],
+    panel: &mut Vec<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_pivot_length(a.rows().min(a.cols()), pivots.len())?;
     const BLOCK: usize = 64;
     let depth = pivots.len();
-    let mut panel = Vec::new();
     let count = if depth >= 3 * BLOCK {
         a.rows().checked_mul(BLOCK).unwrap_or(0)
     } else {
         0
     };
-    if count == 0 || panel.try_reserve_exact(count).is_err() {
+    if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
         let cols = a.cols();
         return factor_lu_panel(&mut a, pivots, 0, cols);
     }
-    panel.resize(count, T::zero());
-    let mut workspace = qr_workspace();
-    let mut blocks = BlockGemm::new(Some(&mut workspace));
+    let mut fallback = None;
+    let mut blocks = BlockGemm::new(Some(gemm_or_default(gemm, &mut fallback)));
     let mut first_zero = None;
     for (group, swaps) in pivots.chunks_mut(BLOCK).enumerate() {
         let start = group * BLOCK;
@@ -287,7 +357,7 @@ pub fn getrf<T: LapackScalar>(
             first_zero.get_or_insert(error);
         }
         if !last_panel {
-            update_lu_trailing(&mut a, &mut panel, start, end, &mut blocks)?;
+            update_lu_trailing(&mut a, panel, start, end, &mut blocks)?;
         }
     }
     report_block_backend(&blocks);
@@ -393,7 +463,17 @@ pub fn getrs<T: LapackScalar>(
     op: Transpose,
     lu: MatrixRef<'_, T>,
     pivots: &[usize],
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    getrs_with_workspace(op, lu, pivots, b, None)
+}
+
+pub(crate) fn getrs_with_workspace<T: LapackScalar>(
+    op: Transpose,
+    lu: MatrixRef<'_, T>,
+    pivots: &[usize],
     mut b: MatrixMut<'_, T>,
+    mut gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_solve_shapes(lu.shape(), b.rows())?;
     let n = lu.rows();
@@ -415,11 +495,25 @@ pub fn getrs<T: LapackScalar>(
         for (index, &pivot) in pivots.iter().enumerate() {
             swap_rows(&mut b, index, pivot);
         }
-        solve_triangle(lu, op, Triangle::Lower, Diagonal::Unit, b.reborrow())?;
-        solve_triangle(lu, op, Triangle::Upper, Diagonal::NonUnit, b)?;
+        solve_triangle_with_workspace(
+            lu,
+            op,
+            Triangle::Lower,
+            Diagonal::Unit,
+            b.reborrow(),
+            gemm.as_deref_mut(),
+        )?;
+        solve_triangle_with_workspace(lu, op, Triangle::Upper, Diagonal::NonUnit, b, gemm)?;
     } else {
-        solve_triangle(lu, op, Triangle::Upper, Diagonal::NonUnit, b.reborrow())?;
-        solve_triangle(lu, op, Triangle::Lower, Diagonal::Unit, b.reborrow())?;
+        solve_triangle_with_workspace(
+            lu,
+            op,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            b.reborrow(),
+            gemm.as_deref_mut(),
+        )?;
+        solve_triangle_with_workspace(lu, op, Triangle::Lower, Diagonal::Unit, b.reborrow(), gemm)?;
         for (index, &pivot) in pivots.iter().enumerate().rev() {
             swap_rows(&mut b, index, pivot);
         }
@@ -432,13 +526,23 @@ pub fn getrs<T: LapackScalar>(
 /// A and the pivot buffer retain the factorization. B is overwritten with X
 /// only if factorization succeeds.
 pub fn gesv<T: LapackScalar>(
-    mut a: MatrixMut<'_, T>,
+    a: MatrixMut<'_, T>,
     pivots: &mut [usize],
     b: MatrixMut<'_, T>,
 ) -> Result<(), LapackError> {
+    gesv_with_workspace(a, pivots, b, &mut Vec::new(), None)
+}
+
+pub(crate) fn gesv_with_workspace<T: LapackScalar>(
+    mut a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    b: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
     check_solve_shapes(a.shape(), b.rows())?;
-    getrf(a.reborrow(), pivots)?;
-    getrs(Transpose::None, a.as_ref(), pivots, b)
+    getrf_with_workspace(a.reborrow(), pivots, panel, gemm.as_deref_mut())?;
+    getrs_with_workspace(Transpose::None, a.as_ref(), pivots, b, gemm)
 }
 
 /// Computes an in-place Cholesky factorization of a symmetric or Hermitian
@@ -448,12 +552,18 @@ pub fn gesv<T: LapackScalar>(
 /// for `A = L × Lᴴ` or U for `A = Uᴴ × U`. Only the real part of each
 /// input diagonal entry is read. On failure the leading part may already
 /// contain factors.
-pub fn potrf<T: LapackScalar>(
+pub fn potrf<T: LapackScalar>(triangle: Triangle, a: MatrixMut<'_, T>) -> Result<(), LapackError> {
+    potrf_with_workspace(triangle, a, &mut Vec::new(), None)
+}
+
+pub(crate) fn potrf_with_workspace<T: LapackScalar>(
     triangle: Triangle,
     mut a: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_solve_shapes(a.shape(), a.rows())?;
-    if let Some(result) = cholesky::try_potrf(triangle, &mut a) {
+    if let Some(result) = cholesky::try_potrf(triangle, &mut a, panel, gemm) {
         return result;
     }
     potrf_unblocked(triangle, a)
@@ -504,7 +614,16 @@ fn potrf_unblocked<T: LapackScalar>(
 pub fn potrs<T: LapackScalar>(
     triangle: Triangle,
     factor: MatrixRef<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    potrs_with_workspace(triangle, factor, b, None)
+}
+
+pub(crate) fn potrs_with_workspace<T: LapackScalar>(
+    triangle: Triangle,
+    factor: MatrixRef<'_, T>,
     mut b: MatrixMut<'_, T>,
+    mut gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_solve_shapes(factor.shape(), b.rows())?;
     if b.rows() == 0 || b.cols() == 0 {
@@ -517,20 +636,37 @@ pub fn potrs<T: LapackScalar>(
         Triangle::Lower => (Transpose::None, Transpose::ConjugateTranspose),
         Triangle::Upper => (Transpose::ConjugateTranspose, Transpose::None),
     };
-    solve_triangle(factor, first, triangle, Diagonal::NonUnit, b.reborrow())?;
-    solve_triangle(factor, second, triangle, Diagonal::NonUnit, b)
+    solve_triangle_with_workspace(
+        factor,
+        first,
+        triangle,
+        Diagonal::NonUnit,
+        b.reborrow(),
+        gemm.as_deref_mut(),
+    )?;
+    solve_triangle_with_workspace(factor, second, triangle, Diagonal::NonUnit, b, gemm)
 }
 
 /// Factors the selected triangle of A with [`potrf`] and solves
 /// `A × X = B`. B is overwritten with X only if factorization succeeds.
 pub fn posv<T: LapackScalar>(
     triangle: Triangle,
-    mut a: MatrixMut<'_, T>,
+    a: MatrixMut<'_, T>,
     b: MatrixMut<'_, T>,
 ) -> Result<(), LapackError> {
+    posv_with_workspace(triangle, a, b, &mut Vec::new(), None)
+}
+
+pub(crate) fn posv_with_workspace<T: LapackScalar>(
+    triangle: Triangle,
+    mut a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
     check_solve_shapes(a.shape(), b.rows())?;
-    potrf(triangle, a.reborrow())?;
-    potrs(triangle, a.as_ref(), b)
+    potrf_with_workspace(triangle, a.reborrow(), panel, gemm.as_deref_mut())?;
+    potrs_with_workspace(triangle, a.as_ref(), b, gemm)
 }
 
 fn check_pivot_length(expected: usize, actual: usize) -> Result<(), LapackError> {
@@ -567,11 +703,29 @@ fn solve_triangle<T: LapackScalar>(
     op: Transpose,
     triangle: Triangle,
     diagonal: Diagonal,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    solve_triangle_with_workspace(a, op, triangle, diagonal, b, None)
+}
+
+fn solve_triangle_with_workspace<T: LapackScalar>(
+    a: MatrixRef<'_, T>,
+    op: Transpose,
+    triangle: Triangle,
+    diagonal: Diagonal,
     mut b: MatrixMut<'_, T>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let result = if b.cols() == 1 && b.row_stride() == 1 {
         let n = b.rows();
         crate::level2::trsv(triangle, op, diagonal, a, &mut b.backing_slice_mut()[..n])
+    } else if let Some(gemm) = gemm {
+        gemm.trsm(T::one(), a, op, Side::Left, triangle, diagonal, b)
+            .map(|sme| {
+                if sme {
+                    report_qr_backend(crate::GemmBackend::Sme);
+                }
+            })
     } else {
         trsm(T::one(), a, op, Side::Left, triangle, diagonal, b)
     };
