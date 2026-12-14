@@ -734,6 +734,38 @@ macro_rules! four_row_dot {
     ($name:ident, $t:ty, $v:ident, $lanes:literal, $width:literal) => {
         #[inline]
         pub(crate) fn $name(rows: [&[$t]; 4], x: &[$t]) -> [$t; 4] {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if x.len() >= 64 {
+                // Explicit fused operations let LLVM vectorize the independent lanes.
+                let [a, b, c, d] = rows;
+                let mut sums = [[0.0 as $t; $width]; 4];
+                for ((((x, a), b), c), d) in x
+                    .as_chunks::<$width>()
+                    .0
+                    .iter()
+                    .zip(a.as_chunks::<$width>().0)
+                    .zip(b.as_chunks::<$width>().0)
+                    .zip(c.as_chunks::<$width>().0)
+                    .zip(d.as_chunks::<$width>().0)
+                {
+                    for lane in 0..$width {
+                        sums[0][lane] = a[lane].mul_add(x[lane], sums[0][lane]);
+                        sums[1][lane] = b[lane].mul_add(x[lane], sums[1][lane]);
+                        sums[2][lane] = c[lane].mul_add(x[lane], sums[2][lane]);
+                        sums[3][lane] = d[lane].mul_add(x[lane], sums[3][lane]);
+                    }
+                }
+                let end = x.len() / $width * $width;
+                return std::array::from_fn(|r| {
+                    let (lo, hi) = sums[r].split_at($lanes);
+                    let lo = $v::new(lo.try_into().unwrap());
+                    let hi = $v::new(hi.try_into().unwrap());
+                    rows[r][end..]
+                        .iter()
+                        .zip(&x[end..])
+                        .fold((lo + hi).reduce_add(), |sum, (&a, &b)| sum + a * b)
+                });
+            }
             let mut lo = [$v::ZERO; 4];
             let mut hi = [$v::ZERO; 4];
             let [a, b, c, d] = rows;

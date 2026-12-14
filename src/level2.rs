@@ -67,6 +67,21 @@ fn scale_y<T: MatrixScalar>(y: &mut [T], beta: T) {
     }
 }
 
+#[inline]
+fn add_four_rows<T: MatrixScalar>(
+    trans: Transpose,
+    [a, b, c, d]: [&[T]; 4],
+    [wa, wb, wc, wd]: [T; 4],
+    y: &mut [T],
+) {
+    for ((((out, &a), &b), &c), &d) in y.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        let sum = *out + op(a, trans) * wa;
+        let sum = sum + op(b, trans) * wb;
+        let sum = sum + op(c, trans) * wc;
+        *out = sum + op(d, trans) * wd;
+    }
+}
+
 impl<T: MatrixScalar> MatrixRef<'_, T> {
     /// Multiplies this matrix by `x`, returning a new vector.
     pub fn mul_vec(self, x: &[T]) -> Result<Vec<T>> {
@@ -129,12 +144,24 @@ pub(crate) fn gemv_checked<T: MatrixScalar>(
         return;
     }
 
+    const TILED_BYTES: usize = 16 * 1024 * 1024;
+    let tiled = n >= 32
+        && m.saturating_mul(n).saturating_mul(std::mem::size_of::<T>()) <= TILED_BYTES;
     if transposed(trans) {
         scale_y(y, beta);
         if crate::matrix::try_gemv_transposed(alpha, a, x, y) {
             return;
         }
-        for (i, &xi) in x.iter().enumerate() {
+        let mut first = 0;
+        if tiled {
+            let (groups, _) = x.as_chunks::<4>();
+            for weights in groups {
+                let rows = std::array::from_fn(|r| a.row(first + r));
+                add_four_rows(trans, rows, weights.map(|xi| alpha * xi), y);
+                first += 4;
+            }
+        }
+        for (i, &xi) in x.iter().enumerate().skip(first) {
             let ax = alpha * xi;
             for (yi, &aij) in y.iter_mut().zip(a.row(i)) {
                 *yi = *yi + op(aij, trans) * ax;
@@ -144,9 +171,7 @@ pub(crate) fn gemv_checked<T: MatrixScalar>(
         let mut first = 0;
         // The four-row kernel reuses x well while the matrix is cache
         // resident. Stream one row at a time on larger working sets.
-        const TILED_BYTES: usize = 16 * 1024 * 1024;
-        let row_bytes = n.saturating_mul(std::mem::size_of::<T>());
-        if n >= 32 && m.saturating_mul(row_bytes) <= TILED_BYTES {
+        if tiled {
             for block in y.chunks_exact_mut(4) {
                 let rows = std::array::from_fn(|r| a.row(first + r));
                 let Some(sums) = crate::matrix::four_row_dot(rows, x) else {
@@ -264,6 +289,22 @@ pub fn gbmv<T: MatrixScalar>(
     }
     if alpha == T::zero() {
         scale_y(y, beta);
+        return Ok(());
+    }
+    if !transposed(trans) && lower == 1 && upper == 1 && rows == cols && rows >= 3 {
+        // The first and last rows have two entries. In the interior all
+        // three stored columns are valid, even when the rows are padded.
+        let sum = crate::matrix::matrix_dot(&band.row(0)[1..3], &x[..2]);
+        update_y(&mut y[0], alpha * sum, beta);
+        let (mut left, mut center) = (x[0], x[1]);
+        for (i, (yi, &right)) in y[1..rows - 1].iter_mut().zip(&x[2..]).enumerate() {
+            let a = band.row(i + 1);
+            let sum = ((T::zero() + a[0] * left) + a[1] * center) + a[2] * right;
+            update_y(yi, alpha * sum, beta);
+            (left, center) = (center, right);
+        }
+        let sum = crate::matrix::matrix_dot(&band.row(rows - 1)[..2], &x[rows - 2..]);
+        update_y(&mut y[rows - 1], alpha * sum, beta);
         return Ok(());
     }
     if transposed(trans) {
@@ -606,6 +647,59 @@ fn triangular_rows<'a, T: MatrixScalar + 'a>(
     }
 }
 
+fn triangular_transposed_dense<T: MatrixScalar>(
+    triangle: Triangle,
+    trans: Transpose,
+    unit: bool,
+    a: MatrixRef<'_, T>,
+    x: &mut [T],
+    solve: bool,
+) {
+    let n = x.len();
+    let upper = upper(triangle);
+    let forward = upper == solve;
+    let row_index = |index| if forward { index } else { n - 1 - index };
+    for offset in (0..n).step_by(4) {
+        let count = (n - offset).min(4);
+        let start = if forward { offset } else { n - offset - count };
+        let end = start + count;
+        let shared = if upper { end..n } else { 0..start };
+        let mut weights = [T::zero(); 4];
+        // Finish the dependencies inside the tile before streaming the
+        // shared rectangle. Its outputs are outside the active tile.
+        for (local, weight) in weights[..count].iter_mut().enumerate() {
+            let i = row_index(offset + local);
+            let row = a.row(i);
+            let xi = x[i];
+            *weight = if solve {
+                let value = if unit { xi } else { xi / op(row[i], trans) };
+                x[i] = value;
+                -value
+            } else {
+                if !unit {
+                    x[i] = op(row[i], trans) * xi;
+                }
+                xi
+            };
+            let local_columns = if upper { i + 1..end } else { start..i };
+            for (out, &value) in x[local_columns.clone()].iter_mut().zip(&row[local_columns]) {
+                *out = *out + op(value, trans) * *weight;
+            }
+        }
+        if count == 4 {
+            let rows = std::array::from_fn(|r| &a.row(row_index(offset + r))[shared.clone()]);
+            add_four_rows(trans, rows, weights, &mut x[shared]);
+        } else {
+            for (local, weight) in weights[..count].iter().copied().enumerate() {
+                let row = &a.row(row_index(offset + local))[shared.clone()];
+                for (out, &value) in x[shared.clone()].iter_mut().zip(row) {
+                    *out = *out + op(value, trans) * weight;
+                }
+            }
+        }
+    }
+}
+
 fn triangular<T: MatrixScalar>(
     triangle: Triangle,
     trans: Transpose,
@@ -628,7 +722,11 @@ fn triangular<T: MatrixScalar>(
     }
     match a {
         Stored::Dense(data) => {
-            triangular_rows(triangle, trans, unit, |i| (data.row(i), 0, i), x, solve);
+            if transposed(trans) && n >= 64 {
+                triangular_transposed_dense(triangle, trans, unit, data, x, solve);
+            } else {
+                triangular_rows(triangle, trans, unit, |i| (data.row(i), 0, i), x, solve);
+            }
             return Ok(());
         }
         Stored::Banded { data, bandwidth } => {

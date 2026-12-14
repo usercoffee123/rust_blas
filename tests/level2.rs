@@ -51,6 +51,33 @@ fn gemv_complex_conjugates_only_for_adjoint() {
 }
 
 #[test]
+fn transposed_complex_gemv_handles_partial_tiles_and_padded_rows() {
+    let (m, n, stride) = (9, 35, 39);
+    let nan = c(f64::NAN, f64::NAN);
+    let mut storage = vec![nan; m * stride];
+    for (i, row) in storage.chunks_exact_mut(stride).enumerate() {
+        for (j, value) in row[..n].iter_mut().enumerate() {
+            *value = c(i as f64 / 8., (j % 13) as f64 / 16.);
+        }
+    }
+    let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+    let x: Vec<_> = (0..m).map(|i| c(i as f64 / 4., -0.25)).collect();
+    let alpha = c(0.75, -0.25);
+    for trans in [T, H] {
+        let mut expected = vec![c(0., 0.); n];
+        for (i, &xi) in x.iter().enumerate() {
+            for (out, &value) in expected.iter_mut().zip(a.row(i)) {
+                let value = if trans == H { value.conj() } else { value };
+                *out = *out + value * (alpha * xi);
+            }
+        }
+        let mut actual = vec![nan; n];
+        gemv(trans, alpha, a, &x, c(0., 0.), &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn zero_coefficients_skip_unneeded_values() {
     let a = MatrixRef::new(&[f64::NAN], 1, 1).unwrap();
     let mut y = [f64::NAN];
@@ -110,6 +137,23 @@ fn gbmv_respects_padding_and_handles_rows_outside_the_band() {
     )
     .unwrap();
     assert_eq!(transpose, [-6., 8.]);
+}
+
+#[test]
+fn tridiagonal_gbmv_respects_the_end_rows_and_padding() {
+    let q = f64::NAN;
+    let stored = [
+        q, 2., 3., q, 4., 5., 6., q, 7., 8., 9., q, 10., 11., q, q,
+    ];
+    let band = MatrixRef::with_stride(&stored, 4, 3, 4).unwrap();
+    let dense = [2., 3., 0., 0., 4., 5., 6., 0., 0., 7., 8., 9., 0., 0., 10., 11.];
+    let dense = MatrixRef::new(&dense, 4, 4).unwrap();
+    let x = [1., -2., 3., 4.];
+    let mut actual = [2.; 4];
+    let mut expected = actual;
+    gbmv(N, 0.5, band, 4, 1, 1, &x, -0.25, &mut actual).unwrap();
+    gemv(N, 0.5, dense, &x, -0.25, &mut expected).unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -239,6 +283,45 @@ fn triangular_formats_multiply_and_solve_in_place() {
     assert_eq!(x, [c(1., 0.), c(5., -3.)]);
     trsv(U, H, Diagonal::Unit, a, &mut x).unwrap();
     assert_eq!(x, [c(1., 0.), c(3., 0.)]);
+}
+
+#[test]
+fn transposed_dense_triangular_tiles_match_packed_storage() {
+    let (n, stride) = (67, 70);
+    let original: Vec<_> = (0..n).map(|i| c((i % 11) as f64 - 5., 0.5)).collect();
+    for triangle in [U, L] {
+        for diag in [D, Diagonal::Unit] {
+            let nan = c(f64::NAN, f64::NAN);
+            let mut dense = vec![nan; n * stride];
+            let mut packed = Vec::new();
+            for (i, row) in dense.chunks_exact_mut(stride).enumerate() {
+                let columns = if triangle == U { i..n } else { 0..i + 1 };
+                for j in columns {
+                    let value = if i == j {
+                        if diag == D { c(2., -0.5) } else { nan }
+                    } else {
+                        c(((i + j) % 5) as f64 / 512., -1. / 256.)
+                    };
+                    row[j] = value;
+                    packed.push(value);
+                }
+            }
+            let a = MatrixRef::with_stride(&dense, n, n, stride).unwrap();
+            for trans in [T, H] {
+                let mut actual = original.clone();
+                let mut expected = original.clone();
+                trmv(triangle, trans, diag, a, &mut actual).unwrap();
+                tpmv(triangle, trans, diag, &packed, n, &mut expected).unwrap();
+                for (u, v) in actual.iter().zip(&expected) {
+                    close(&[u.re, u.im], &[v.re, v.im]);
+                }
+                trsv(triangle, trans, diag, a, &mut actual).unwrap();
+                for (u, v) in actual.iter().zip(&original) {
+                    close(&[u.re, u.im], &[v.re, v.im]);
+                }
+            }
+        }
+    }
 }
 
 #[test]
