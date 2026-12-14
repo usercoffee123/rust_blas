@@ -234,3 +234,44 @@ fn householder_and_gels_handle_subnormal_and_large_inputs() {
     .unwrap();
     assert!((b[0] - 1.).abs() < 2e-6);
 }
+
+#[test]
+fn least_squares_with_no_rhs_preserves_storage_and_initializes_pivots() {
+    use blas_rust::{
+        lapack::{complex_qr, gelsy},
+        Complex64,
+    };
+
+    macro_rules! check_empty_rhs {
+        ($gels:path, $gelsy:path, $value:expr) => {{
+            let mut factors = [$value; 2];
+            let mut rhs = [$value; 1];
+            $gels(
+                Transpose::None,
+                MatrixMut::new(&mut factors, 1, 2).unwrap(),
+                MatrixMut::with_stride(&mut rhs, 2, 0, 5).unwrap(),
+            )
+            .unwrap();
+
+            let mut permutation = [usize::MAX; 2];
+            let rank = $gelsy(
+                MatrixMut::new(&mut factors, 1, 2).unwrap(),
+                MatrixMut::with_stride(&mut rhs, 2, 0, 5).unwrap(),
+                &mut permutation,
+                0.0,
+            )
+            .unwrap();
+            assert_eq!(rank, 0);
+            assert_eq!(permutation, [0, 1]);
+            assert_eq!(factors, [$value; 2]);
+            assert_eq!(rhs, [$value; 1]);
+        }};
+    }
+
+    check_empty_rhs!(gels, gelsy, 3.0_f64);
+    check_empty_rhs!(
+        complex_qr::gels,
+        complex_qr::gelsy,
+        Complex64::new(3.0, 1.0)
+    );
+}

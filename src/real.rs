@@ -378,8 +378,27 @@ macro_rules! real_level1 {
             }
 
             /// Generates a modified Givens rotation and its updated scalars.
+            ///
+            /// Non-finite inputs, or an invalid scale before rescaling, return
+            /// zero scalars and a zero transform.
             #[inline]
             pub fn rotmg(d1: $ty, d2: $ty, x1: $ty, y1: $ty) -> crate::rotation::RotmgResult<$ty> {
+                const ZERO_RESULT: crate::rotation::RotmgResult<$ty> = crate::rotation::RotmgResult {
+                    d1: 0.0,
+                    d2: 0.0,
+                    x1: 0.0,
+                    rotation: crate::rotation::ModifiedRotation {
+                        h11: 0.0,
+                        h12: 0.0,
+                        h21: 0.0,
+                        h22: 0.0,
+                    },
+                };
+
+                if d1 < 0.0 || !d1.is_finite() || !d2.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                    return ZERO_RESULT;
+                }
+
                 let gamma: $ty = 4096.0;
                 let gamma_sq: $ty = 16_777_216.0;
                 let reciprocal_gamma_sq: $ty = 1.0 / gamma_sq;
@@ -390,20 +409,6 @@ macro_rules! real_level1 {
                 let mut d1 = d1;
                 let mut d2 = d2;
                 let mut x1 = x1;
-
-                if d1 < 0.0 {
-                    return crate::rotation::RotmgResult {
-                        d1: 0.0,
-                        d2: 0.0,
-                        x1: 0.0,
-                        rotation: crate::rotation::ModifiedRotation {
-                            h11: 0.0,
-                            h12: 0.0,
-                            h21: 0.0,
-                            h22: 0.0,
-                        },
-                    };
-                }
 
                 let p2 = d2 * y1;
                 if p2 == 0.0 {
@@ -428,33 +433,13 @@ macro_rules! real_level1 {
                     h12 = p2 / p1;
                     let u = 1.0 - h12 * h21;
                     if u <= 0.0 {
-                        return crate::rotation::RotmgResult {
-                            d1: 0.0,
-                            d2: 0.0,
-                            x1: 0.0,
-                            rotation: crate::rotation::ModifiedRotation {
-                                h11: 0.0,
-                                h12: 0.0,
-                                h21: 0.0,
-                                h22: 0.0,
-                            },
-                        };
+                        return ZERO_RESULT;
                     }
                     d1 /= u;
                     d2 /= u;
                     x1 *= u;
                 } else if q2 < 0.0 {
-                    return crate::rotation::RotmgResult {
-                        d1: 0.0,
-                        d2: 0.0,
-                        x1: 0.0,
-                        rotation: crate::rotation::ModifiedRotation {
-                            h11: 0.0,
-                            h12: 0.0,
-                            h21: 0.0,
-                            h22: 0.0,
-                        },
-                    };
+                    return ZERO_RESULT;
                 } else {
                     h11 = p1 / p2;
                     h12 = 1.0;
@@ -467,6 +452,11 @@ macro_rules! real_level1 {
                     x1 = y1 * u;
                 }
 
+                // Rescaling moves a finite, nonnegative d1 and a finite |d2|
+                // toward the required range. Invalid scales cannot make progress.
+                if d1 < 0.0 || !d1.is_finite() || !d2.is_finite() {
+                    return ZERO_RESULT;
+                }
                 while d1 != 0.0 && (d1 <= reciprocal_gamma_sq || d1 >= gamma_sq) {
                     if d1 <= reciprocal_gamma_sq {
                         d1 *= gamma_sq;

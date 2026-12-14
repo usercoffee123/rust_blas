@@ -674,3 +674,35 @@ fn complex_givens_handles_normal_and_extreme_scales() {
     check!(Complex32, f32);
     check!(Complex64, f64);
 }
+
+#[test]
+fn modified_givens_returns_zero_for_nonfinite_inputs() {
+    use blas_rust::rotation::{modified_givens, ModifiedRotation, RotmgResult};
+
+    macro_rules! check {
+        ($scalar:ty) => {{
+            let zero = RotmgResult {
+                d1: 0.0,
+                d2: 0.0,
+                x1: 0.0,
+                rotation: ModifiedRotation {
+                    h11: 0.0,
+                    h12: 0.0,
+                    h21: 0.0,
+                    h22: 0.0,
+                },
+            };
+            for value in [<$scalar>::NAN, <$scalar>::INFINITY, <$scalar>::NEG_INFINITY] {
+                for index in 0..4 {
+                    let mut args = [1.0; 4];
+                    args[index] = value;
+                    let [d1, d2, x1, y1] = args;
+                    assert_eq!(modified_givens(d1, d2, x1, y1), zero);
+                }
+            }
+        }};
+    }
+
+    check!(f32);
+    check!(f64);
+}

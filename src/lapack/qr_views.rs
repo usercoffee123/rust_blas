@@ -20,6 +20,9 @@ pub(super) fn subview<'a, T>(
 }
 
 pub(super) fn fill_zero<T: MatrixScalar>(mut a: MatrixMut<'_, T>) {
+    if a.cols() == 0 {
+        return;
+    }
     for i in 0..a.rows() {
         a.row_mut(i).fill(T::zero());
     }

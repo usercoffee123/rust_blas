@@ -124,6 +124,9 @@ pub trait ModifiedRotationScalar: RotationScalar<Real = Self> {
 }
 
 /// Constructs a modified Givens rotation and returns the updated scalars.
+///
+/// For `f32` and `f64`, non-finite inputs or an invalid scale before
+/// rescaling return zero scalars and a zero transform.
 #[inline]
 pub fn modified_givens<T: ModifiedRotationScalar>(d1: T, d2: T, x1: T, y1: T) -> RotmgResult<T> {
     T::build_modified(d1, d2, x1, y1)
