@@ -8,7 +8,17 @@ use ndarray::{s, Array2, ShapeBuilder};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "openblas-bench")]
+#[path = "ndarray_workflow/compare.rs"]
+mod compare;
+
 fn main() {
+    #[cfg(feature = "openblas-bench")]
+    if std::env::args().any(|argument| argument == "--compare") {
+        compare::run();
+        return;
+    }
+
     println!("case,calls,median_us_per_call");
     gemm();
     linear_solves();

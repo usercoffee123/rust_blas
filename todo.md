@@ -1,9 +1,84 @@
-# BLAS Level 1 optimization follow-up
+# BLAS and LAPACK follow-up
 
-Work is paused. The current optimizations are in the working tree and are
-not committed. No benchmarks or profiling jobs are running.
+## Rust workflow comparison
 
-## Remaining work
+Status as of December 13, 2026. The `ndarray` adapter, reusable workspace,
+downstream example, and first workflow benchmark are committed and pushed in
+`2364bd6` on `optimize/m4-fp32-gemm`. The comparison and Cargo packaging changes
+below are local and uncommitted. No benchmark or profiling jobs are running.
+
+### Completed locally
+
+- [x] Added an OpenBLAS comparison mode to
+  [`ndarray_workflow`](benches/ndarray_workflow/compare.rs). It runs matched
+  single-threaded `f64` GEMM, LU and Cholesky with four solves per factor,
+  QR least squares, and thin SVD. It covers two sizes and row- and
+  column-major storage for each workflow.
+- [x] Ran all 40 timing rows on Apple M4 with preferred Rust CPU dispatch
+  and OpenBLAS 0.3.34.dev (VORTEXM4). Prepared timing excludes caller-side
+  allocation and input copies. Workflow timing includes them. Both include
+  any conversion and allocation inside either implementation. Five paired
+  rounds alternate backend order. The largest numerical check, including
+  residual and SVD orthogonality checks, was `1.13e-14`.
+- [x] Built Cargo archives for the main crate and both backend crates.
+
+### What the first Mac run showed
+
+These are selected prepared timings from one run, in microseconds per call.
+The two solve rows each include one factorization and four solves.
+
+| Workflow | Layout | Matrix shape | Rust | OpenBLAS |
+| --- | --- | ---: | ---: | ---: |
+| GEMM | Row | 192 × 208, output width 96 | 22.1 | 21.9 |
+| LU and solves | Row | 192 × 192 | 261.9 | 249.7 |
+| LU and solves | Column | 192 × 192 | 409.9 | 164.7 |
+| Cholesky and solves | Row | 192 × 192 | 488.9 | 183.8 |
+| Cholesky and solves | Column | 192 × 192 | 480.3 | 118.4 |
+| QR least squares | Row | 192 × 64 | 185.2 | 193.5 |
+| Thin SVD | Column | 192 × 64 | 1826.4 | 881.8 |
+
+The largest absolute gap here is thin SVD. Cholesky has the largest relative
+gap among the prepared cases shown. Repeat the run, then time factorization,
+solves, and layout conversion separately before attributing the gaps to a
+particular kernel.
+
+Local artifacts are
+[`mac-native.csv`](target/workflow-comparison/mac-native.csv) and
+[`mac-native.log`](target/workflow-comparison/mac-native.log). Reproduce this run
+with an LP64 OpenBLAS shared library that exports LAPACKE. This is the command
+used with the existing local build on macOS.
+
+```sh
+lib="$PWD/target/blas-compare-lapack-threaded"
+RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
+  cargo bench --locked --features ndarray,openblas-bench,sme2-gemm \
+  --bench ndarray_workflow -- --compare
+```
+
+### Remaining work
+
+- [ ] Finish the [packaged consumer check](scripts/check-packaged-ndarray.sh).
+  Cargo creates all three archives. The extracted consumer currently fails
+  under `--locked` because its copied lockfile describes the checkout
+  dependencies and Cargo needs to resolve the temporary archive patches.
+  Resolve the temporary manifest, then verify portable and native builds from
+  the archives and wire the check into macOS and Linux CI.
+- [ ] Run the paired benchmark repeatedly on the Mac with both preferred and
+  portable Rust policies. Add `--portable` after `--compare` to force portable
+  Rust. Only the first preferred-CPU comparison has run so far.
+- [ ] Run the comparison on a physical Linux x86-64 machine. This workspace
+  runs on macOS arm64 and no physical Linux machine has been identified. The
+  earlier Linux cross-compile covered the adapter as of `2364bd6`. Linux
+  runtime and performance results are still pending.
+- [ ] Use repeated results and profiles to choose and test optimizations.
+  Thin SVD, Cholesky, and the column-major LU path are the first candidates
+  from the Mac run. No kernel changes have been made in this pass.
+- [ ] Document the Rust migration and supported routine and layout coverage,
+  including when the adapter packs operands, with reproducible benchmark
+  commands. The archive test uses local backend patches. A registry release
+  needs a plan for the currently private backend crates and package licensing.
+
+## Earlier BLAS Level 1 follow-up
 
 - [x] Optimize contiguous single-precision complex `iamax`, currently
   0.190 ns/element in Rust versus 0.105 in OpenBLAS at 4,194,304 elements.
@@ -35,9 +110,9 @@ not committed. No benchmarks or profiling jobs are running.
   cache or TLB miss counts, so the existing traces cannot attribute the
   remaining gaps to either.
 
-## Resume from here
+### Earlier measurements
 
-The current version passed 19 tests. At 4,194,304 elements, sustained
+That pass ran 19 tests. At 4,194,304 elements, sustained
 single-precision real `iamax` went from 0.917 to 0.047 ns/element in
 Rust, versus 0.043 in OpenBLAS. Rust matched OpenBLAS within 10% or beat
 it in 38 of 44 vector cases at that size. The ten optimization ideas have

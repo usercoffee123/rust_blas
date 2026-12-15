@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2021"
 description = "Safe, high-performance Rust BLAS"
 build = "build.rs"
+repository = "https://github.com/usercoffee123/rust_blas"
+include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md"]
+
+[workspace]
+members = ["backends/metal", "backends/sme"]
+default-members = ["."]
+resolver = "2"
 
 [lib]
 name = "blas_rust"
@@ -13,8 +20,8 @@ path = "src/lib.rs"
 wide = "0.7"
 ndarray = { version = "0.17", optional = true }
 rayon = { version = "1.12", optional = true }
-blas-rust-sme = { path = "backends/sme", optional = true }
-blas-rust-metal = { path = "backends/metal", optional = true }
+blas-rust-sme = { version = "0.1.0", path = "backends/sme", optional = true }
+blas-rust-metal = { version = "0.1.0", path = "backends/metal", optional = true }
 
 [features]
 ndarray = ["dep:ndarray"]
