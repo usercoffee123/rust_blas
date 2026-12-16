@@ -1,10 +1,49 @@
 //! Reusable component packing for the checked complex SME2 kernels.
 
 use super::{grow, AppleGemm};
+use crate::level3::{combine_rank, triangle_columns};
+use crate::ops::RankKOptions;
 use crate::{Complex32, Complex64, GemmOptions, MatrixMut, MatrixRef, Transpose};
 
+// Pack depth-major panels for the SME kernels.
+#[inline(always)]
+fn pack_left<T: Copy>(
+    a: MatrixRef<'_, T>,
+    op: Transpose,
+    panel_rows: usize,
+    mut pack: impl FnMut(usize, T) -> bool,
+) -> bool {
+    let (m, k) = a.op_shape(op);
+    const TILE: usize = 32;
+    for row in (0..m).step_by(panel_rows) {
+        let rows = (m - row).min(panel_rows);
+        let offset = row * k;
+        if op == Transpose::None {
+            for depth in (0..k).step_by(TILE) {
+                let end = (depth + TILE).min(k);
+                for i in 0..rows {
+                    for (q, &z) in a.row(row + i)[depth..end].iter().enumerate() {
+                        if !pack(offset + (depth + q) * rows + i, z) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            for p in 0..k {
+                for (i, &z) in a.row(p)[row..row + rows].iter().enumerate() {
+                    if !pack(offset + p * rows + i, z) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 macro_rules! complex_product {
-    ($method:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $rows:literal, $cols:literal) => {
+    ($method:ident, $rank:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $rank_kernel:ident, $rows:literal, $cols:literal) => {
         pub(in crate::workspace) fn $method(
             &mut self,
             a: MatrixRef<'_, $type>,
@@ -49,11 +88,7 @@ macro_rules! complex_product {
             let (ar, ai) = a_components.split_at_mut(alen / 2);
             let (interleaved_b, interleaved_c) = rest.split_at_mut(blen);
             let mut max_a: $real = 0.;
-            let mut max_b: $real = 0.;
-            const TILE: usize = 32;
-            const ROWS: usize = $rows;
-            const COLS: usize = $cols;
-            let mut pack_a = |index, z: $type| {
+            if !pack_left(a, op_a, $rows, |index, z| {
                 if !z.re.is_finite() || !z.im.is_finite() {
                     return false;
                 }
@@ -65,31 +100,12 @@ macro_rules! complex_product {
                     z.im
                 };
                 true
-            };
-            for row in (0..m).step_by(ROWS) {
-                let rows = (m - row).min(ROWS);
-                let offset = row * k;
-                if op_a == Transpose::None {
-                    for depth in (0..k).step_by(TILE) {
-                        let end = (depth + TILE).min(k);
-                        for i in 0..rows {
-                            for (q, &z) in a.row(row + i)[depth..end].iter().enumerate() {
-                                if !pack_a(offset + (depth + q) * rows + i, z) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for p in 0..k {
-                        for (i, &z) in a.row(p)[row..row + rows].iter().enumerate() {
-                            if !pack_a(offset + p * rows + i, z) {
-                                return false;
-                            }
-                        }
-                    }
-                }
+            }) {
+                return false;
             }
+            let mut max_b: $real = 0.;
+            const TILE: usize = 32;
+            const COLS: usize = $cols;
             let mut pack_b = |index: usize, z: $type| {
                 if !z.re.is_finite() || !z.im.is_finite() {
                     return false;
@@ -160,27 +176,109 @@ macro_rules! complex_product {
             }
             true
         }
+
+        pub(in crate::workspace) fn $rank(
+            &mut self,
+            a: MatrixRef<'_, $type>,
+            out: &mut MatrixMut<'_, $type>,
+            options: RankKOptions<$type>,
+        ) -> bool {
+            let RankKOptions {
+                alpha,
+                beta,
+                op,
+                triangle,
+                hermitian,
+            } = options;
+            let (n, k) = a.op_shape(op);
+            if n.min(k) < 64
+                || !self.sme.$available()
+                || alpha == <$type>::new(0., 0.)
+                || !alpha.re.is_finite()
+                || !alpha.im.is_finite()
+                || !beta.re.is_finite()
+                || !beta.im.is_finite()
+            {
+                return false;
+            }
+            let (Some(a_len), Some(c_len)) = (
+                n.checked_mul(k),
+                n.checked_mul(n).and_then(|len| len.checked_mul(2)),
+            ) else {
+                return false;
+            };
+            let Some(len) = a_len.checked_mul(2).and_then(|len| len.checked_add(c_len)) else {
+                return false;
+            };
+            const MAX_BYTES: usize = 64 * 1024 * 1024;
+            let scratch = &mut self.$scratch;
+            if len > MAX_BYTES / size_of::<$real>() || !grow(scratch, len) {
+                return false;
+            }
+            let (packed, product) = scratch[..len].split_at_mut(2 * a_len);
+            let (ar, ai) = packed.split_at_mut(a_len);
+            let conj = op == Transpose::ConjugateTranspose;
+            pack_left(a, op, $rows, |index, z| {
+                ar[index] = z.re;
+                ai[index] = if conj { -z.im } else { z.im };
+                true
+            });
+            // A supplies both operands. Bound every component so the
+            // independent sums and their final combination stay finite.
+            let bound = (<$real>::MAX / (16. * k as $real)).sqrt();
+            let bounded = |within, x: &$real| within & (x.abs() <= bound);
+            if !ar.iter().chain(ai.iter()).fold(true, bounded) {
+                return false;
+            }
+            if !self
+                .sme
+                .$rank_kernel(
+                    n,
+                    k,
+                    ar,
+                    ai,
+                    product,
+                    triangle == crate::Triangle::Upper,
+                    hermitian,
+                )
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            for (i, row) in product.chunks_exact(2 * n).enumerate() {
+                let out = out.row_mut(i);
+                for j in triangle_columns(triangle, i, n) {
+                    let value = alpha * <$type>::new(row[2 * j], row[2 * j + 1]);
+                    combine_rank(value, &mut out[j], beta, hermitian && i == j);
+                }
+            }
+            true
+        }
     };
 }
 
 impl AppleGemm {
     complex_product!(
         try_cgemm,
+        try_c_rank_k,
         Complex32,
         f32,
         c32,
         supports_cgemm,
         try_cgemm_split,
+        try_c_rank_k_split,
         16,
         16
     );
     complex_product!(
         try_zgemm,
+        try_z_rank_k,
         Complex64,
         f64,
         c64,
         supports_f64_gemm,
         try_zgemm_wide_split,
+        try_z_rank_k_split,
         16,
         8
     );

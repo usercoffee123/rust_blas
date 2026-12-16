@@ -1,12 +1,15 @@
 #include <arm_sme.h>
+#include <stdbool.h>
 #include <stddef.h>
 
-// A uses split real and imaginary depth-major panels. B uses packed
-// column panels of interleaved pairs. C uses row-major pairs. The caller bounds the input magnitudes so
-// the four real accumulators can be combined without spurious overflow.
-__arm_new("za") __arm_locally_streaming int blas_rust_cgemm_split(
+// A uses split depth-major panels and B uses interleaved column panels.
+// Rank-k reads both operands from A and skips tiles outside the triangle.
+// The caller masks diagonal tiles when scaling the interleaved product.
+// Input magnitudes are bounded so the four accumulators can be combined.
+static inline __attribute__((always_inline)) int cgemm_split(
     size_t m, size_t n, size_t k, const float *ar, const float *ai,
-    const float *b, float *c) {
+    const float *b, float *c, bool rank_k, bool upper, bool adjoint)
+    __arm_streaming __arm_inout("za") {
   const size_t l = 16;
   if (svcntsw() != l)
     return 0;
@@ -14,18 +17,29 @@ __arm_new("za") __arm_locally_streaming int blas_rust_cgemm_split(
     for (size_t i = 0; i < m; i += l) {
       const size_t h = m - i < l ? m - i : l;
       const size_t w = n - j < l ? n - j : l;
+      if (rank_k && (upper ? i >= j + w : j >= i + h))
+        continue;
       const svbool_t rows = svwhilelt_b32_u64(i, m);
       const svbool_t pg = svwhilelt_b32_u64(j, n);
       svzero_za();
       for (size_t p = 0; p < k; ++p) {
         const svfloat32_t r = svld1_f32(rows, ar + i * k + p * h),
                           u = svld1_f32(rows, ai + i * k + p * h);
-        const svfloat32x2_t pairs = svld2_f32(pg, b + 2 * (j * k + p * w));
-        const svfloat32_t v = svget2_f32(pairs, 0), w = svget2_f32(pairs, 1);
-        svmopa_za32_f32_m(0, rows, pg, r, v);
-        svmopa_za32_f32_m(1, rows, pg, u, w);
-        svmopa_za32_f32_m(2, rows, pg, r, w);
-        svmopa_za32_f32_m(3, rows, pg, u, v);
+        svfloat32_t br, bi;
+        if (!rank_k) {
+          const svfloat32x2_t pairs = svld2_f32(pg, b + 2 * (j * k + p * w));
+          br = svget2_f32(pairs, 0);
+          bi = svget2_f32(pairs, 1);
+        } else {
+          br = svld1_f32(pg, ar + j * k + p * w);
+          bi = svld1_f32(pg, ai + j * k + p * w);
+          if (adjoint)
+            bi = svneg_f32_x(pg, bi);
+        }
+        svmopa_za32_f32_m(0, rows, pg, r, br);
+        svmopa_za32_f32_m(1, rows, pg, u, bi);
+        svmopa_za32_f32_m(2, rows, pg, r, bi);
+        svmopa_za32_f32_m(3, rows, pg, u, br);
       }
       for (size_t r = 0; r < l && i + r < m; ++r) {
         const svfloat32_t re =
@@ -38,6 +52,18 @@ __arm_new("za") __arm_locally_streaming int blas_rust_cgemm_split(
       }
     }
   return 1;
+}
+
+__arm_new("za") __arm_locally_streaming int blas_rust_cgemm_split(
+    size_t m, size_t n, size_t k, const float *ar, const float *ai,
+    const float *b, float *c) {
+  return cgemm_split(m, n, k, ar, ai, b, c, false, false, false);
+}
+
+__arm_new("za") __arm_locally_streaming int blas_rust_c_rank_k_split(
+    size_t n, size_t k, const float *ar, const float *ai, float *c, bool upper,
+    bool adjoint) {
+  return cgemm_split(n, n, k, ar, ai, NULL, c, true, upper, adjoint);
 }
 
 __arm_new("za") __arm_locally_streaming int blas_rust_zgemm_split(
@@ -78,26 +104,40 @@ __arm_new("za") __arm_locally_streaming int blas_rust_zgemm_split(
 
 // Wide A panels have up to sixteen rows per depth. Share each RHS load
 // between the two halves and keep all eight FP64 accumulator tiles live.
-__arm_new("za") __arm_locally_streaming int blas_rust_zgemm_wide_split(
+static inline __attribute__((always_inline)) int zgemm_wide_split(
     size_t m, size_t n, size_t k, const double *ar, const double *ai,
-    const double *b, double *c) {
+    const double *b, double *c, bool rank_k, bool upper, bool adjoint)
+    __arm_streaming __arm_inout("za") {
   const size_t lanes = 8;
   if (svcntsd() != lanes)
     return 0;
   for (size_t j = 0; j < n; j += lanes) {
     const size_t cols = n - j < lanes ? n - j : lanes;
     const svbool_t columns = svwhilelt_b64_u64(j, n);
+    const size_t panel = j / (2 * lanes) * (2 * lanes);
+    const size_t panel_rows = n - panel < 2 * lanes ? n - panel : 2 * lanes;
     for (size_t i = 0; i < m; i += 2 * lanes) {
       const size_t rows = m - i < 2 * lanes ? m - i : 2 * lanes;
+      if (rank_k && (upper ? i >= j + cols : j >= i + rows))
+        continue;
       const svbool_t top = svwhilelt_b64_u64(0, rows);
       const svbool_t bottom = svwhilelt_b64_u64(lanes, rows);
       svzero_za();
       for (size_t p = 0; p < k; ++p) {
         const double *re = ar + i * k + p * rows;
         const double *im = ai + i * k + p * rows;
-        const svfloat64x2_t pairs = svld2_f64(columns, b + 2 * (j * k + p * cols));
-        const svfloat64_t br = svget2_f64(pairs, 0);
-        const svfloat64_t bi = svget2_f64(pairs, 1);
+        svfloat64_t br, bi;
+        if (!rank_k) {
+          const svfloat64x2_t pairs = svld2_f64(columns, b + 2 * (j * k + p * cols));
+          br = svget2_f64(pairs, 0);
+          bi = svget2_f64(pairs, 1);
+        } else {
+          const size_t offset = panel * k + p * panel_rows + j - panel;
+          br = svld1_f64(columns, ar + offset);
+          bi = svld1_f64(columns, ai + offset);
+          if (adjoint)
+            bi = svneg_f64_x(columns, bi);
+        }
         const svfloat64_t ar0 = svld1_f64(top, re);
         const svfloat64_t ai0 = svld1_f64(top, im);
         svmopa_za64_f64_m(0, top, columns, ar0, br);
@@ -130,4 +170,16 @@ __arm_new("za") __arm_locally_streaming int blas_rust_zgemm_wide_split(
     }
   }
   return 1;
+}
+
+__arm_new("za") __arm_locally_streaming int blas_rust_zgemm_wide_split(
+    size_t m, size_t n, size_t k, const double *ar, const double *ai,
+    const double *b, double *c) {
+  return zgemm_wide_split(m, n, k, ar, ai, b, c, false, false, false);
+}
+
+__arm_new("za") __arm_locally_streaming int blas_rust_z_rank_k_split(
+    size_t n, size_t k, const double *ar, const double *ai, double *c, bool upper,
+    bool adjoint) {
+  return zgemm_wide_split(n, n, k, ar, ai, NULL, c, true, upper, adjoint);
 }

@@ -1,9 +1,20 @@
 //! Named options and shape diagnostics for the matrix convenience methods.
 
+#[cfg(feature = "sme2-gemm")]
+use crate::Triangle;
 use crate::{
     level2, level3, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Transpose,
 };
 use std::fmt;
+
+#[cfg(feature = "sme2-gemm")]
+pub struct RankKOptions<T> {
+    pub(crate) alpha: T,
+    pub(crate) beta: T,
+    pub(crate) op: Transpose,
+    pub(crate) triangle: Triangle,
+    pub(crate) hermitian: bool,
+}
 
 /// Why a checked matrix operation could not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1220,3 +1220,114 @@ fn workspace_syrk_preserves_the_other_triangle_and_padding() {
         }
     }
 }
+
+#[test]
+fn workspace_complex_rank_k_handles_padded_operands_and_triangle_tails() {
+    use blas_rust::GemmWorkspace;
+
+    let (n, k) = (75, 67);
+    let mut workspace = GemmWorkspace::prefer_sme();
+    let seed = Complex64::new(12., 14.);
+    let stride = n + 3;
+    for op in [N, T, H] {
+        let (rows, cols) = if op == N { (n, k) } else { (k, n) };
+        let input_stride = cols + 2;
+        let mut input = vec![Complex64::new(f64::NAN, f64::NAN); rows * input_stride];
+        for (i, row) in input.chunks_exact_mut(input_stride).enumerate() {
+            for (j, value) in row[..cols].iter_mut().enumerate() {
+                *value =
+                    Complex64::new(((i + 3 * j) % 7) as f64 - 3., ((2 * i + j) % 5) as f64 - 2.);
+            }
+        }
+        let a = MatrixRef::with_stride(&input, rows, cols, input_stride).unwrap();
+        let read = |i, p| match op {
+            N => a[(i, p)],
+            T => a[(p, i)],
+            H => a[(p, i)].conj(),
+        };
+        for triangle in [Triangle::Upper, Triangle::Lower] {
+            for hermitian in [false, true] {
+                let alpha = if hermitian {
+                    Complex64::new(0.5, 0.)
+                } else {
+                    Complex64::new(0.5, -0.25)
+                };
+                let beta = if hermitian {
+                    Complex64::new(-0.25, 0.)
+                } else {
+                    Complex64::new(-0.25, 0.125)
+                };
+                let mut c = vec![seed; n * stride];
+                let out = MatrixMut::with_stride(&mut c, n, n, stride).unwrap();
+                let used_sme = if hermitian {
+                    workspace.herk(alpha.re, a, op, triangle, beta.re, out)
+                } else {
+                    workspace.syrk(alpha, a, op, triangle, beta, out)
+                }
+                .unwrap();
+                #[cfg(feature = "sme2-gemm")]
+                assert_eq!(
+                    used_sme,
+                    blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm())
+                );
+                #[cfg(not(feature = "sme2-gemm"))]
+                assert!(!used_sme);
+                for (i, row) in c.chunks_exact(stride).enumerate() {
+                    for (j, &actual) in row[..n].iter().enumerate() {
+                        let selected = match triangle {
+                            Triangle::Upper => i <= j,
+                            Triangle::Lower => i >= j,
+                        };
+                        let expected = if selected {
+                            let sum = (0..k).fold(Complex64::new(0., 0.), |sum, p| {
+                                let right = read(j, p);
+                                sum + read(i, p) * if hermitian { right.conj() } else { right }
+                            });
+                            let result = alpha * sum + beta * seed;
+                            if hermitian && i == j {
+                                Complex64::new(result.re, 0.)
+                            } else {
+                                result
+                            }
+                        } else {
+                            seed
+                        };
+                        assert_eq!(actual, expected, "{op:?} {triangle:?} ({i}, {j})");
+                    }
+                    assert_eq!(row[n..], [seed; 3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_complex_rank_k_uses_portable_cancellation_for_extreme_values() {
+    use blas_rust::GemmWorkspace;
+
+    let n = 64;
+    let zero = Complex64::new(0., 0.);
+    let seed = Complex64::new(f64::NAN, f64::NAN);
+    let value = (f64::MAX / 16.).sqrt();
+    let mut a = vec![zero; n * n];
+    a[0] = Complex64::new(value, value);
+    a[1] = Complex64::new(value, -value);
+    let mut c = vec![seed; n * n];
+    let used_sme = GemmWorkspace::prefer_sme()
+        .syrk(
+            Complex64::new(1., 0.),
+            matrix(&a, n, n),
+            N,
+            Triangle::Upper,
+            zero,
+            output(&mut c, n, n),
+        )
+        .unwrap();
+    assert!(!used_sme);
+    for (i, row) in c.chunks_exact(n).enumerate() {
+        assert!(row[..i]
+            .iter()
+            .all(|value| value.re.is_nan() && value.im.is_nan()));
+        assert!(row[i..].iter().all(|value| *value == zero));
+    }
+}

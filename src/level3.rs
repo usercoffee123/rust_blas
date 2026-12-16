@@ -9,6 +9,8 @@ pub use triangular::{trmm, trsm};
 
 use crate::matrix::{matrix_dot, matrix_dot_adjoint, try_packed_gemm, try_packed_symm};
 use crate::ops::GemmSize;
+#[cfg(feature = "sme2-gemm")]
+use crate::ops::RankKOptions;
 use crate::{
     GemmBackend, GemmOptions, GemmWorkspace, MatrixError, MatrixMut, MatrixOutput, MatrixRef,
     MatrixScalar, Side, Transpose, Triangle,
@@ -353,7 +355,7 @@ fn in_triangle(triangle: Triangle, row: usize, col: usize) -> bool {
 }
 
 #[inline]
-fn triangle_columns(triangle: Triangle, row: usize, n: usize) -> std::ops::Range<usize> {
+pub(crate) fn triangle_columns(triangle: Triangle, row: usize, n: usize) -> std::ops::Range<usize> {
     match triangle {
         Triangle::Upper => row..n,
         Triangle::Lower => 0..row + 1,
@@ -643,6 +645,26 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     if (alpha == T::zero() || k == 0) && beta == T::one() {
         return Ok(());
     }
+    #[cfg(feature = "sme2-gemm")]
+    if b.is_none()
+        && blocks.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_rank_k(
+                workspace,
+                a,
+                &mut c,
+                RankKOptions {
+                    alpha,
+                    beta,
+                    op,
+                    triangle,
+                    hermitian,
+                },
+            )
+        })
+    {
+        blocks.used_sme = true;
+        return Ok(());
+    }
     let adjoint = |v: T| if hermitian { v.conj() } else { v };
     let row_dot = if hermitian {
         matrix_dot_adjoint::<T>
@@ -800,7 +822,7 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     Ok(())
 }
 
-fn combine_rank<T: MatrixScalar>(value: T, out: &mut T, beta: T, real_diagonal: bool) {
+pub(crate) fn combine_rank<T: MatrixScalar>(value: T, out: &mut T, beta: T, real_diagonal: bool) {
     if real_diagonal {
         let beta = beta.real();
         *out = T::from_real(if beta == T::Real::zero() {

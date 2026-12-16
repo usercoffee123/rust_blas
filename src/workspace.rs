@@ -14,7 +14,7 @@ mod apple;
 
 #[cfg(feature = "sme2-gemm")]
 macro_rules! complex_workspace {
-    ($method:ident, $scalar:ty, $kernel:ident) => {
+    ($method:ident, $rank:ident, $scalar:ty) => {
         pub(crate) fn $method(
             &mut self,
             a: MatrixRef<'_, $scalar>,
@@ -24,7 +24,18 @@ macro_rules! complex_workspace {
         ) -> bool {
             self.apple
                 .as_mut()
-                .is_some_and(|apple| apple.$kernel(a, b, out, options))
+                .is_some_and(|apple| apple.$method(a, b, out, options))
+        }
+
+        pub(crate) fn $rank(
+            &mut self,
+            a: MatrixRef<'_, $scalar>,
+            out: &mut MatrixMut<'_, $scalar>,
+            options: crate::ops::RankKOptions<$scalar>,
+        ) -> bool {
+            self.apple
+                .as_mut()
+                .is_some_and(|apple| apple.$rank(a, out, options))
         }
     };
 }
@@ -163,9 +174,9 @@ fn operand_rows<T>(
 
 impl GemmWorkspace {
     #[cfg(feature = "sme2-gemm")]
-    complex_workspace!(try_cgemm, crate::Complex32, try_cgemm);
+    complex_workspace!(try_cgemm, try_c_rank_k, crate::Complex32);
     #[cfg(feature = "sme2-gemm")]
-    complex_workspace!(try_zgemm, crate::Complex64, try_zgemm);
+    complex_workspace!(try_zgemm, try_z_rank_k, crate::Complex64);
 
     /// Prefers an enabled native backend for eligible products.
     /// Falls back to portable Rust when native support is unavailable.

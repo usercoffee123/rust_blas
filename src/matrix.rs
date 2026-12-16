@@ -440,6 +440,8 @@ impl<T> IndexMut<(usize, usize)> for MatrixMut<'_, T> {
 }
 
 mod private {
+    #[cfg(feature = "sme2-gemm")]
+    use crate::ops::RankKOptions;
     use crate::{
         gemm, level3::gemm_checked, ops::GemmSize, simd, Complex32, Complex64, GemmBackend,
         GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, MatrixScalar, OperationError, Side,
@@ -481,6 +483,15 @@ mod private {
         }
 
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_rank_k(
+            _workspace: &mut GemmWorkspace,
+            _a: MatrixRef<'_, Self>,
+            _out: &mut MatrixMut<'_, Self>,
+            _options: RankKOptions<Self>,
+        ) -> bool {
+            false
+        }
         const TILED_TRIANGULAR_LEFT: bool = false;
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
             None
@@ -682,6 +693,16 @@ mod private {
 
     impl Scalar for Complex32 {
         #[cfg(feature = "sme2-gemm")]
+        fn workspace_rank_k(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            out: &mut MatrixMut<'_, Self>,
+            options: RankKOptions<Self>,
+        ) -> bool {
+            workspace.try_c_rank_k(a, out, options)
+        }
+
+        #[cfg(feature = "sme2-gemm")]
         fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,
             size: GemmSize,
@@ -725,6 +746,16 @@ mod private {
     }
 
     impl Scalar for Complex64 {
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_rank_k(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            out: &mut MatrixMut<'_, Self>,
+            options: RankKOptions<Self>,
+        ) -> bool {
+            workspace.try_z_rank_k(a, out, options)
+        }
+
         #[cfg(feature = "sme2-gemm")]
         fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,

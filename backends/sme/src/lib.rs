@@ -114,6 +114,15 @@ extern "C" {
         b: *const f32,
         c: *mut f32,
     ) -> std::ffi::c_int;
+    fn blas_rust_c_rank_k_split(
+        n: usize,
+        k: usize,
+        ar: *const f32,
+        ai: *const f32,
+        c: *mut f32,
+        upper: bool,
+        adjoint: bool,
+    ) -> std::ffi::c_int;
     fn blas_rust_zgemm_split(
         m: usize,
         n: usize,
@@ -131,6 +140,15 @@ extern "C" {
         ai: *const f64,
         b: *const f64,
         c: *mut f64,
+    ) -> std::ffi::c_int;
+    fn blas_rust_z_rank_k_split(
+        n: usize,
+        k: usize,
+        ar: *const f64,
+        ai: *const f64,
+        c: *mut f64,
+        upper: bool,
+        adjoint: bool,
     ) -> std::ffi::c_int;
     fn blas_sme2_dgemm_strided(
         m: usize,
@@ -227,6 +245,55 @@ macro_rules! split_complex_gemm {
     };
 }
 
+#[cfg(feature = "sme2-gemm")]
+macro_rules! split_complex_rank_k {
+    ($name:ident, $real:ty, $native:ident, $supported:ident) => {
+        /// Forms the selected triangle of a packed complex symmetric or
+        /// Hermitian rank-k product. The packed components must be finite
+        /// and bounded to avoid intermediate overflow.
+        #[doc(hidden)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            &self,
+            n: usize,
+            k: usize,
+            ar: &[$real],
+            ai: &[$real],
+            c: &mut [$real],
+            _upper: bool,
+            _adjoint: bool,
+        ) -> Result<bool, ShapeMismatch> {
+            if n.checked_mul(k) != Some(ar.len())
+                || ar.len() != ai.len()
+                || n.checked_mul(n).and_then(|size| size.checked_mul(2)) != Some(c.len())
+            {
+                return Err(ShapeMismatch);
+            }
+            if !self.$supported || n == 0 || k == 0 {
+                return Ok(false);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                // SAFETY: The packed operand and destination lengths and
+                // the required CPU feature have been checked.
+                Ok(unsafe {
+                    $native(
+                        n,
+                        k,
+                        ar.as_ptr(),
+                        ai.as_ptr(),
+                        c.as_mut_ptr(),
+                        _upper,
+                        _adjoint,
+                    )
+                } != 0)
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Ok(false)
+        }
+    };
+}
+
 impl Sme {
     #[cfg(feature = "sme2-gemm")]
     split_complex_gemm!(try_cgemm_split, f32, blas_rust_cgemm_split, f32_sme2);
@@ -234,6 +301,10 @@ impl Sme {
     split_complex_gemm!(try_zgemm_split, f64, blas_rust_zgemm_split, dgemm);
     #[cfg(feature = "sme2-gemm")]
     split_complex_gemm!(try_zgemm_wide_split, f64, blas_rust_zgemm_wide_split, dgemm);
+    #[cfg(feature = "sme2-gemm")]
+    split_complex_rank_k!(try_c_rank_k_split, f32, blas_rust_c_rank_k_split, f32_sme2);
+    #[cfg(feature = "sme2-gemm")]
+    split_complex_rank_k!(try_z_rank_k_split, f64, blas_rust_z_rank_k_split, dgemm);
 
     #[cfg(feature = "sme2-gemm")]
     pub fn supports_cgemm(&self) -> bool {
