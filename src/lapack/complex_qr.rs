@@ -562,7 +562,7 @@ fn factor_with_workspace<T: LapackComplex>(
                 let trailing = subview(a, start, end, rows, cols);
                 // The panel's forward transform is I − W Vᴴ. Apply
                 // its adjoint to the trailing matrix.
-                super::report_qr_backend(
+                super::report_gemm_backend(
                     gemm.mul_mat_into_with(
                         weight.as_ref(),
                         trailing.as_ref(),
@@ -574,7 +574,7 @@ fn factor_with_workspace<T: LapackComplex>(
                     )
                     .expect("panel projection shapes agree"),
                 );
-                super::report_qr_backend(
+                super::report_gemm_backend(
                     gemm.mul_mat_into_with(
                         panel.as_ref(),
                         product.as_ref(),

@@ -5,11 +5,11 @@ link to a native BLAS library.
 
 ## Start here
 
-Import `blas_rust::prelude::*`. The element type selects the precision. Use
-`f32`, `f64`, `Complex32`, or `Complex64`.
+The element type selects the precision. Use `f32`, `f64`, `Complex32`,
+or `Complex64`.
 
 ```rust
-use blas_rust::prelude::*;
+use blas_rust::{MatrixRef, Vector, VectorMut};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = [1.0_f32, 2.0, 3.0];
@@ -29,16 +29,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | To do this | Use this |
 | --- | --- |
-| Get a new vector or matrix | `a.mul_vec(&x)?` or `a.mul_mat(b)?` |
-| Write to a buffer you already have | `a.mul_vec_into(&x, &mut y)?` or `a.mul_mat_into(b, &mut c)?` |
-| Transpose or scale | `mul_vec_into_with` and `GemvOptions`, or `mul_mat_into_with` and `GemmOptions` |
-| Use padded rows | `MatrixRef::with_stride` for input and `MatrixMut::with_stride` for output |
-| Use a strided vector | `Strided::every(&x, step)?`, or `Strided::new` for a signed stride and explicit length |
-| Solve triangular systems or use structured matrices | The routines in [`level2`](src/level2.rs) and [`level3`](src/level3.rs) |
+| Compute a dot product or norm | `x.dot(&y)?` or `x.norm()` with the `Vector` trait |
+| Multiply into a new vector or matrix | `a.mul_vec(&x)?` or `a.mul_mat(b)?` |
+| Multiply into a buffer you already have | `a.mul_vec_into(&x, &mut y)?` or `a.mul_mat_into(b, &mut c)?` |
+| Multiply with transpose or scaling | `mul_vec_into_with` and `GemvOptions`, or `mul_mat_into_with` and `GemmOptions` |
+| Solve a square system | [`linalg::solve(a, b)?`](#solve-a-square-system) |
+| Solve repeatedly with the same A | [`linalg::lu_factor(a)?` and `lu.solve(b)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
+| Fit least squares or compute a thin SVD | [`linalg::least_squares(a, b)?` or `linalg::svd(a)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
+| Reuse GEMM scratch or select acceleration | [`GemmWorkspace`](#reuse-a-workspace-for-gemm) |
+| Use `ndarray` views | [`NdarrayWorkspace`](#use-blas-and-lapack-with-ndarray) |
 
 Both matrix views take and report the **stored row-major shape**. Use
-`shape()` to get `(rows, columns)`. A transpose option changes how an
-operation reads the view, not the shape you pass to its constructor.
+`shape()` to get `(rows, columns)`. A transpose option swaps the effective
+rows and columns for that operation. Use
+`MatrixRef::with_stride` and `MatrixMut::with_stride` for padded rows.
 
 For GEMM, pass a mutable slice, array, or `Vec` to infer the output shape
 from the effective inputs. Pass a `MatrixMut` if you want to supply the
@@ -46,7 +50,7 @@ shape explicitly or preserve padding between rows. Either way, extra
 elements and padding are left alone.
 
 ```rust
-use blas_rust::prelude::*;
+use blas_rust::{GemmOptions, MatrixRef, Transpose};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = MatrixRef::new(&[1.0_f64, 2., 3., 4., 5., 6.], 2, 3)?;
@@ -66,14 +70,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For vectors, `dot` conjugates the first complex operand. Use
 `dot_unconjugated` for no conjugation, or `dot_precise` for an FP64
-accumulation of FP32 inputs. With a strided operand, wrap a contiguous
-slice with `Strided::from_slice(&x)`. For `add_scaled` on a
-`StridedMut`, wrap the source the same way. See [rotations](src/rotation.rs)
-for Givens rotations and related operations.
+accumulation of FP32 inputs. Use `Strided::every(&x, step)?` for evenly
+spaced elements or `Strided::new` for a signed stride and explicit length.
+When passing a contiguous operand alongside a strided one, wrap the slice
+with `Strided::from_slice(&x)`. See [rotations](src/rotation.rs) for Givens
+rotations and related operations.
 
-Default matrix options overwrite the output. With zero inner dimension
-`mul_vec_into` writes zeros, while `mul_vec_into_with` follows BLAS GEMV
-and leaves the output unchanged.
+Default matrix options overwrite nonempty products. With zero inner
+dimension, `mul_vec_into` writes zeros. `mul_vec_into_with` preserves the
+output under BLAS GEMV rules.
+
+## Solve a square system
+
+Pass a square `n × n` coefficient matrix and an `n × nrhs` matrix with one
+right-hand side per column. The returned matrix has shape `(n, nrhs)` and
+owns its row-major elements. Both inputs are borrowed read-only.
+
+```rust
+use blas_rust::{linalg, MatrixRef};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let a = MatrixRef::new(&[2.0_f64, 1., 1., 3.], 2, 2)?;
+    let b = MatrixRef::new(&[4., 7.], 2, 1)?;
+    let x = linalg::solve(a, b)?;
+    assert_eq!(x.shape(), (2, 1));
+    assert_eq!(x.as_slice(), [1., 2.]);
+    Ok(())
+}
+```
+
+## Reuse a factor, fit least squares, or compute an SVD
+
+`lu_factor` copies A once and stores its factors and pivots together. Call
+`lu.solve(b)` to return a new solution or `lu.solve_in_place(b)` with a
+`MatrixMut` to overwrite the right-hand sides.
+
+```rust
+use blas_rust::{linalg, MatrixRef};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let a = MatrixRef::new(&[2.0_f64, 1., 1., 3.], 2, 2)?;
+    let lu = linalg::lu_factor(a)?;
+    for (rhs, expected) in [([4., 7.], [1., 2.]), ([5., 5.], [2., 1.])] {
+        let b = MatrixRef::new(&rhs, 2, 1)?;
+        assert_eq!(lu.solve(b)?.as_slice(), expected);
+    }
+
+    let a = MatrixRef::new(&[1.0_f64, 0., 0., 2., 0., 0.], 3, 2)?;
+    let b = MatrixRef::new(&[1., 4., 0.], 3, 1)?;
+    let fit = linalg::least_squares(a, b)?;
+    assert_eq!(fit.rank, 2);
+    assert_eq!(fit.solution.as_slice(), [1., 2.]);
+
+    let decomposition = linalg::svd(a)?;
+    assert_eq!(decomposition.singular_values, [2., 1.]);
+    assert_eq!(decomposition.u.shape(), (3, 2));
+    assert_eq!(decomposition.vh.shape(), (2, 2));
+    Ok(())
+}
+```
+
+Least squares accepts B with the same number of rows as A and returns a
+minimum-norm solution with one row per column of A. It uses a rank cutoff
+relative to machine epsilon. Thin SVD returns `U`, the singular values, and
+`Vᴴ` for `A = U Σ Vᴴ`. Use the [LAPACK routines](LAPACK.md) for explicit
+output buffers, Cholesky and other structured solves, full singular
+vectors, or a custom rank cutoff.
 
 ## Reuse a workspace for GEMM
 
@@ -81,10 +143,10 @@ Use `GemmWorkspace::new()` with the same `mul_mat_into` and
 `mul_mat_into_with` methods for FP32, FP64, and complex values.
 The workspace selects an eligible native backend when enabled and keeps its
 scratch for later calls. It returns the backend used, which you can ignore
-with `?`. You do not need the precision-specific workspace methods.
+with `?`.
 
 ```rust
-use blas_rust::prelude::*;
+use blas_rust::{GemmWorkspace, MatrixRef};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = MatrixRef::new(&[1.0_f32, 2., 3., 4.], 2, 2)?;
@@ -98,9 +160,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Enable `sme` for contiguous FP32 overwrite GEMM or `sme2-gemm` for eligible
-  FP64 and complex GEMM with transpose, scaling, and strided views.
-  Unsupported shapes or systems use portable Rust.
+- Enable `sme` for eligible FP32 products, including some transpose, scaling,
+  and padded layout cases. Enable `sme2-gemm` for eligible FP64 and complex
+  products. Shapes outside the native kernels' supported ranges use portable Rust.
 - Enable `threading` and call `gemm.set_num_threads` with a
   `NonZeroUsize` to set the worker limit for supported real GEMM paths.
   The default is one worker.
@@ -157,13 +219,6 @@ Use `--shape 256x4096x1024 --backend metal-raw --backend metal-prepared` to
 compare ordinary and prepared calls for one shape. See the [profiling guide](experiments/metal/README.md)
 for cache-pressure runs and Instruments traces.
 
-## Solve dense systems with LAPACK
-
-The `lapack` module provides real and complex LU, Cholesky, QR, and
-least squares, along with structured solves and spectral decompositions.
-It uses the same checked row-major matrix views as the BLAS routines.
-See the [LAPACK usage, coverage, and benchmark guide](LAPACK.md).
-
 ## Use BLAS and LAPACK with `ndarray`
 
 Enable the `ndarray` Cargo feature and use `ndarray` 0.17. Pass borrowed
@@ -197,16 +252,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The default `CopyPolicy::Reject` requires a layout the adapter can borrow directly.
 Compact row-major matrices are borrowed for both BLAS and LAPACK. GEMM
 also borrows compact column-major and transposed views when it can express
-the requested operation using the underlying matrix views. For other
-layouts, use `work.with_copy_policy(CopyPolicy::Allow)` to pack into reusable
-buffers and copy results back into the supplied output view. This includes
-many sliced views and column-major inputs to LU, QR, and SVD.
-Output copy-back touches only elements in the supplied view.
+the requested operation using the underlying matrix views. `potrf` can
+borrow compact column-major inputs, and `getrs` and `potrs` can borrow
+compact column-major right-hand sides column by column. For layouts that
+require packing, such as many sliced views and column-major inputs to
+`getrf`, `geqrf`, and `gesvd`, use
+`work.with_copy_policy(CopyPolicy::Allow)`. The workspace reuses its
+packing buffers and copies back only elements in the supplied output view.
 
 `LinearAlgebraWorkspace` offers the same backend choice for callers using
-the crate's checked `MatrixRef` and `MatrixMut` types directly. Use
-`new()` to select native acceleration when enabled and available, or
-`portable()` to select portable kernels. The workspace retains GEMM
+the crate's checked `MatrixRef` and `MatrixMut` types directly. `new()`
+prefers enabled native kernels. `portable()` and `default()` select
+portable kernels. The workspace retains GEMM
 packing buffers, LU and Cholesky panels, Householder scratch, and buffers
 used by SVD and Hermitian eigensolves. Some algorithm paths still allocate
 temporary storage. The lower-level BLAS and LAPACK entry points remain
@@ -231,6 +288,16 @@ cargo bench --bench level1
 cargo bench --bench level2
 cargo bench --bench level3
 ```
+
+### Find the implementation
+
+| Area | Start here | Tests |
+| --- | --- | --- |
+| Vector operations and strides | [Vector traits](src/vector.rs), [strided views](src/strided.rs) | [Level 1](tests/level1.rs) |
+| Matrix views and shape checks | [Views](src/matrix.rs), [checked options](src/ops.rs) | [Matrix views](tests/matrix.rs), [convenience methods](tests/ergonomics.rs) |
+| Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [SME](backends/sme), [Metal](backends/metal) | [Level 3](tests/level3.rs) |
+| Solves and decompositions | [Dense API](src/linalg/dense.rs), [LU](src/lapack/lu.rs), [Cholesky](src/lapack/cholesky.rs), [LAPACK index](src/lapack.rs) | [Dense API](tests/linalg.rs), [LAPACK](tests/lapack.rs) |
+| Array layouts and packing | [ndarray adapter](src/ndarray_adapter.rs) | [Adapter tests](tests/ndarray_adapter.rs) |
 
 To compare to vendored OpenBLAS on macOS, run these commands.
 

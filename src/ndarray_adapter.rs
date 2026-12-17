@@ -14,6 +14,7 @@ use ndarray::{ArrayView2, ArrayViewMut2};
 use crate::{
     lapack::{Eigenvectors, LapackError, LapackScalar, SvdScalar},
     linalg::QrScalar,
+    ops::GemmSize,
     GemmBackend, GemmOptions, LinearAlgebraWorkspace, MatrixError, MatrixMut, MatrixRef,
     MatrixScalar, OperationError, Side, Transpose, Triangle,
 };
@@ -396,18 +397,11 @@ impl<T: MatrixScalar + 'static> NdarrayWorkspace<T> {
         out: ArrayViewMut2<'_, T>,
         mut options: GemmOptions<T>,
     ) -> Result<GemmBackend, NdarrayError> {
-        let (rows, a_cols) = effective_shape(a.dim(), options.op_a != Transpose::None);
-        let (b_rows, cols) = effective_shape(b.dim(), options.op_b != Transpose::None);
-        if a_cols != b_rows {
-            return Err(OperationError::InnerDimension { a_cols, b_rows }.into());
-        }
-        if out.dim() != (rows, cols) {
-            return Err(OperationError::OutputShape {
-                expected: (rows, cols),
-                actual: out.dim(),
-            }
-            .into());
-        }
+        let (size, b_rows) = GemmSize::from_shapes(
+            effective_shape(a.dim(), options.op_a != Transpose::None),
+            effective_shape(b.dim(), options.op_b != Transpose::None),
+        );
+        size.check_output(b_rows, out.dim())?;
 
         let order = Order::compact(out.dim(), out.strides());
         let output_order = order.unwrap_or(Order::Row);

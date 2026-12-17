@@ -14,13 +14,13 @@ fn f32_parallel_workspace_reuses_pool_and_accepts_uneven_rows() {
     let mut actual = expected.clone();
     a.mul_mat_into(b, MatrixMut::new(&mut expected, m, n).unwrap())
         .unwrap();
-    for mut ws in [GemmWorkspace::portable(), GemmWorkspace::prefer_sme()] {
+    for mut ws in [GemmWorkspace::portable(), GemmWorkspace::new()] {
         for threads in [2, 4, 4, 1] {
             ws.set_num_threads(NonZeroUsize::new(threads).unwrap())
                 .unwrap();
             assert_eq!(ws.num_threads().get(), threads);
             actual.fill(f32::NAN);
-            ws.multiply_into(a, b, MatrixMut::new(&mut actual, m, n).unwrap())
+            ws.mul_mat_into(a, b, MatrixMut::new(&mut actual, m, n).unwrap())
                 .unwrap();
             assert_eq!(actual, expected);
         }
@@ -54,11 +54,11 @@ fn f64_parallel_handles_transposed_padded_views_and_beta() {
         op,
     )
     .unwrap();
-    for mut ws in [GemmWorkspace::portable(), GemmWorkspace::prefer_sme()] {
+    for mut ws in [GemmWorkspace::portable(), GemmWorkspace::new()] {
         ws.set_num_threads(NonZeroUsize::new(4).unwrap()).unwrap();
         actual.fill(3.);
         let backend = ws
-            .multiply_f64_into_with(
+            .mul_mat_into_with(
                 a,
                 b,
                 MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),
@@ -67,7 +67,7 @@ fn f64_parallel_handles_transposed_padded_views_and_beta() {
             .unwrap();
         assert_eq!(actual, expected, "{backend:?}");
         let wrong = MatrixMut::with_stride(&mut actual, m - 1, n, ldc).unwrap();
-        assert!(ws.multiply_f64_into_with(a, b, wrong, op).is_err());
+        assert!(ws.mul_mat_into_with(a, b, wrong, op).is_err());
         assert_eq!(actual, expected);
     }
 }
@@ -77,9 +77,9 @@ fn thread_limit_keeps_tiny_and_empty_products_valid() {
     let mut ws = GemmWorkspace::portable();
     ws.set_num_threads(NonZeroUsize::new(4).unwrap()).unwrap();
     let a = MatrixRef::new(&[], 0, 5).unwrap();
-    let b = MatrixRef::new(&[1.; 10], 5, 2).unwrap();
+    let b = MatrixRef::new(&[1.0_f32; 10], 5, 2).unwrap();
     let c = MatrixMut::new(&mut [], 0, 2).unwrap();
-    assert_eq!(ws.multiply_into(a, b, c).unwrap(), GemmBackend::Portable);
+    assert_eq!(ws.mul_mat_into(a, b, c).unwrap(), GemmBackend::Portable);
 }
 
 #[cfg(feature = "sme2-gemm")]
@@ -108,9 +108,9 @@ fn fp64_native_row_blocks_keep_scaling_and_transpose() {
         options,
     )
     .unwrap();
-    let mut ws = GemmWorkspace::prefer_sme();
+    let mut ws = GemmWorkspace::new();
     assert_eq!(
-        ws.multiply_f64_into_with(
+        ws.mul_mat_into_with(
             a,
             b,
             MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),
@@ -136,7 +136,7 @@ fn fp64_native_packs_wide_rhs_with_partial_output_tile() {
         beta: -0.5,
         ..GemmOptions::default()
     };
-    let mut ws = GemmWorkspace::prefer_sme();
+    let mut ws = GemmWorkspace::new();
     for (k, ldb) in [(1025, 2048), (2049, 1024)] {
         assert_eq!(
             Sme::recommended_f64_b_scratch_len(n, k, ldb, false),
@@ -160,7 +160,7 @@ fn fp64_native_packs_wide_rhs_with_partial_output_tile() {
         )
         .unwrap();
         assert_eq!(
-            ws.multiply_f64_into_with(
+            ws.mul_mat_into_with(
                 a,
                 b,
                 MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),

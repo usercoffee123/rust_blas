@@ -1287,7 +1287,7 @@ fn workspace_syrk_preserves_the_other_triangle_and_padding() {
     let (n, k, stride) = (259, 129, 262);
     let a = vec![2.0_f64; n * k];
     let a = MatrixRef::new(&a, n, k).unwrap();
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     for triangle in [Triangle::Upper, Triangle::Lower] {
         let mut c = vec![f64::NAN; n * stride];
         workspace
@@ -1328,7 +1328,7 @@ fn narrow_transposed_syrk_preserves_padding_and_applies_beta() {
         }
     }
     let a = MatrixRef::with_stride(&input, k, n, lda).unwrap();
-    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    let mut workspace = blas_rust::GemmWorkspace::new();
     for triangle in [Triangle::Upper, Triangle::Lower] {
         let mut output = vec![17.; n * ldc];
         workspace
@@ -1365,7 +1365,7 @@ fn workspace_single_precision_syrk_handles_partial_tiles() {
     let (n, k, ldc) = (99, 53, 103);
     let a: Vec<_> = (0..k * n).map(|i| (i % 13) as f32 - 6.).collect();
     let a = matrix(&a, k, n);
-    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    let mut workspace = blas_rust::GemmWorkspace::new();
     for triangle in [Triangle::Upper, Triangle::Lower] {
         let mut output = vec![f32::NAN; n * ldc];
         let used = workspace
@@ -1415,7 +1415,7 @@ fn workspace_rank_2k_combines_conjugate_products_and_preserves_padding() {
     let (a, b) = (matrix(&a, k, n), matrix(&b, k, n));
     let alpha = Complex64::new(0.5, -0.75);
     let seed = Complex64::new(12., 14.);
-    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    let mut workspace = blas_rust::GemmWorkspace::new();
     for triangle in [Triangle::Lower, Triangle::Upper] {
         let mut output = vec![seed; n * ldc];
         workspace
@@ -1456,7 +1456,7 @@ fn workspace_complex_rank_k_handles_padded_operands_and_triangle_tails() {
     use blas_rust::GemmWorkspace;
 
     let (n, k) = (75, 67);
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     let seed = Complex64::new(12., 14.);
     let stride = n + 3;
     for op in [N, T, H] {
@@ -1543,7 +1543,7 @@ fn workspace_complex_rank_k_uses_portable_cancellation_for_extreme_values() {
     a[0] = Complex64::new(value, value);
     a[1] = Complex64::new(value, -value);
     let mut c = vec![seed; n * n];
-    let used_sme = GemmWorkspace::prefer_sme()
+    let used_sme = GemmWorkspace::new()
         .syrk(
             Complex64::new(1., 0.),
             matrix(&a, n, n),

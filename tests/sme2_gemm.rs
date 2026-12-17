@@ -79,7 +79,7 @@ fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
 #[test]
 fn dgemm_all_transposes_and_strides_preserve_padding() {
     let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     for (m, n, k) in [(35, 43, 37), (73, 131, 67), (101, 100, 103), (128, 137, 64)] {
         for op_a in [Transpose::None, Transpose::Transpose] {
             for op_b in [Transpose::None, Transpose::ConjugateTranspose] {
@@ -127,7 +127,7 @@ fn dgemm_all_transposes_and_strides_preserve_padding() {
                     )
                     .unwrap();
                     let backend = workspace
-                        .multiply_f64_into_with(
+                        .mul_mat_into_with(
                             av,
                             bv,
                             MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
@@ -188,7 +188,7 @@ fn dgemm_scaled_output_above_scratch_cap_keeps_native_tail() {
         op_b: Transpose::Transpose,
     };
     assert_eq!(
-        GemmWorkspace::prefer_sme()
+        GemmWorkspace::new()
             .mul_mat_into_with(
                 MatrixRef::with_stride(&a, k, m, lda).unwrap(),
                 MatrixRef::with_stride(&b, n, k, ldb).unwrap(),
@@ -219,7 +219,7 @@ fn complex_sme2_gemm_handles_partial_tiles_padded_views_and_options() {
             let one = $complex::new(1., 0.);
             let pad = $complex::new(31., -9.);
             let invalid = $complex::new(f32::NAN as _, f32::NAN as _);
-            let mut workspace = GemmWorkspace::prefer_sme();
+            let mut workspace = GemmWorkspace::new();
             for (op_a, op_b, alpha, beta) in [
                 (Transpose::None, Transpose::None, one, zero),
                 (

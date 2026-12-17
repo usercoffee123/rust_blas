@@ -485,7 +485,7 @@ fn factor_with_workspace<T: LapackReal>(
         // The forward product of reflectors is I - W Vᵀ. Factorizing
         // applies its transpose, so the trailing update is C - V(Wᵀ C).
         let trailing = subview(a, start, end, rows, cols);
-        super::report_qr_backend(
+        super::report_gemm_backend(
             gemm.mul_mat_into_with(
                 transform.as_ref(),
                 trailing.as_ref(),
@@ -497,7 +497,7 @@ fn factor_with_workspace<T: LapackReal>(
             )
             .expect("QR block projection shapes agree"),
         );
-        super::report_qr_backend(
+        super::report_gemm_backend(
             gemm.mul_mat_into_with(
                 panel.as_ref(),
                 product.as_ref(),
@@ -748,7 +748,7 @@ fn apply_left_optimized<T: LapackReal>(
         // The forward product of these reflectors is I - V T Vᵀ.
         let output = subview(c, start, 0, height, n);
         let mut projection = MatrixMut::new(&mut product[..width * n], width, n).unwrap();
-        super::report_qr_backend(
+        super::report_gemm_backend(
             gemm.mul_mat_into(panel.as_ref(), output.as_ref(), projection.reborrow())
                 .expect("QR block projection shapes agree"),
         );
@@ -762,7 +762,7 @@ fn apply_left_optimized<T: LapackReal>(
             projection.reborrow(),
         )
         .expect("QR block transform shapes agree");
-        super::report_qr_backend(
+        super::report_gemm_backend(
             gemm.mul_mat_into_with(
                 panel.as_ref(),
                 projection.as_ref(),

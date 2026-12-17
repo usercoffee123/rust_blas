@@ -1,4 +1,15 @@
-//! A single backend policy and reusable buffers for dense linear algebra.
+//! Dense solves, decompositions, and reusable workspaces.
+//!
+//! Use [`solve`] for a square system and [`lu_factor`] to solve several
+//! systems with the same coefficient matrix. Use [`least_squares`] for
+//! a rectangular or rank-deficient system and [`svd`] for a thin singular
+//! value decomposition. These functions borrow the inputs and return owned
+//! results. [`LinearAlgebraWorkspace`] reuses scratch and accepts output
+//! buffers for the underlying [`crate::lapack`] routines.
+
+mod dense;
+
+pub use dense::{least_squares, lu_factor, solve, svd, LeastSquares, Lu, Matrix, Svd};
 
 use std::any::Any;
 

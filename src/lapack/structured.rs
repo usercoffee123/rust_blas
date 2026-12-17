@@ -202,7 +202,7 @@ fn check_band_shape(lower: usize, upper: usize, slots: usize) -> Result<usize, L
 ///
 /// In the expanded band view AB, each logical row j stores original matrix
 /// column j. Use n rows and `2 * lower + upper + 1` slots per row. Store
-/// A[i,j] at `AB[(j, lower + upper + i - j)]` for entries inside the
+/// `A[(i, j)]` at `AB[(j, lower + upper + i - j)]` for entries inside the
 /// original band. The first `lower` slots of each row are workspace for
 /// fill, so their incoming values are ignored. Matrix row padding is
 /// allowed. The n output pivots contain zero-based row indices.

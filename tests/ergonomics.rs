@@ -161,24 +161,24 @@ fn workspace_reports_backend_and_handles_padded_views() {
 
     let mut padded = [0., 0., 77., 0., 0., 88.];
     let backend = workspace
-        .multiply_into(a, b, MatrixMut::with_stride(&mut padded, 2, 2, 3).unwrap())
+        .mul_mat_into(a, b, MatrixMut::with_stride(&mut padded, 2, 2, 3).unwrap())
         .unwrap();
     assert_eq!(backend, GemmBackend::Portable);
     assert_eq!(padded, [4., 5., 77., 10., 11., 88.]);
     assert_eq!(
-        workspace.multiply_into(a, b, MatrixMut::new(&mut c, 1, 4).unwrap()),
+        workspace.mul_mat_into(a, b, MatrixMut::new(&mut c, 1, 4).unwrap()),
         Err(OperationError::OutputShape {
             expected: (2, 2),
             actual: (1, 4)
         })
     );
     assert_eq!(c, [4., 5., 10., 11., 83.]);
-    let small_a = MatrixRef::new(&[2., 3.], 1, 2).unwrap();
+    let small_a = MatrixRef::new(&[2.0_f32, 3.], 1, 2).unwrap();
     let small_b = MatrixRef::new(&[4., 5.], 2, 1).unwrap();
     let mut small_c = [0.];
     assert_eq!(
         workspace
-            .multiply_into(
+            .mul_mat_into(
                 small_a,
                 small_b,
                 MatrixMut::new(&mut small_c, 1, 1).unwrap()
@@ -194,8 +194,8 @@ fn zero_inner_dimension_has_explicit_semantics() {
     let a = MatrixRef::new(&[] as &[f32], 2, 0).unwrap();
     let b = MatrixRef::new(&[], 0, 3).unwrap();
     let mut c = [42.; 6];
-    let backend = GemmWorkspace::prefer_sme()
-        .multiply_into(a, b, MatrixMut::new(&mut c, 2, 3).unwrap())
+    let backend = GemmWorkspace::new()
+        .mul_mat_into(a, b, MatrixMut::new(&mut c, 2, 3).unwrap())
         .unwrap();
     assert_eq!(backend, GemmBackend::Portable);
     assert_eq!(c, [0.; 6]);

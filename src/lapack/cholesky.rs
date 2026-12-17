@@ -1,4 +1,4 @@
-//! Blocked Cholesky factorization.
+//! Cholesky factorization and solves for positive-definite matrices.
 
 use std::mem::size_of;
 
@@ -9,13 +9,144 @@ use crate::{
 };
 
 use super::{
-    check_positive_pivot, gemm_or_default, potrf_unblocked, report_block_backend, resize_workspace,
-    LapackError, LapackScalar,
+    check_solve_shapes, gemm_or_default, report_block_backend, resize_workspace,
+    solve_triangle_with_workspace, LapackError, LapackScalar,
 };
 
 const BLOCK: usize = 64;
 
-pub(super) fn try_potrf<T: LapackScalar>(
+/// Computes an in-place Cholesky factorization of a symmetric or Hermitian
+/// positive-definite matrix.
+///
+/// Only the selected triangle is accessed. It is overwritten with L
+/// for `A = L × Lᴴ` or U for `A = Uᴴ × U`. Only the real part of each
+/// input diagonal entry is read. On failure the leading part may already
+/// contain factors.
+pub fn potrf<T: LapackScalar>(triangle: Triangle, a: MatrixMut<'_, T>) -> Result<(), LapackError> {
+    potrf_with_workspace(triangle, a, &mut Vec::new(), None)
+}
+
+pub(crate) fn potrf_with_workspace<T: LapackScalar>(
+    triangle: Triangle,
+    mut a: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_solve_shapes(a.shape(), a.rows())?;
+    if let Some(result) = try_potrf(triangle, &mut a, panel, gemm) {
+        return result;
+    }
+    potrf_unblocked(triangle, a)
+}
+
+fn potrf_unblocked<T: LapackScalar>(
+    triangle: Triangle,
+    mut a: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    match triangle {
+        Triangle::Lower => {
+            for i in 0..a.rows() {
+                for j in 0..i {
+                    let (row, previous) = a.row_update(i, j);
+                    row[j] = (row[j] - matrix_dot_adjoint(&row[..j], &previous[..j])) / previous[j];
+                }
+                let row = a.row_mut(i);
+                row[i] = T::from_real((row[i] - matrix_dot_adjoint(&row[..i], &row[..i])).real());
+                check_positive_pivot(i, row[i])?;
+                row[i] = row[i].root_diagonal();
+            }
+        }
+        Triangle::Upper => {
+            for k in 0..a.rows() {
+                let diagonal = a[(k, k)];
+                check_positive_pivot(k, diagonal)?;
+                let root = diagonal.root_diagonal();
+                let row = a.row_mut(k);
+                row[k] = root;
+                for entry in &mut row[k + 1..] {
+                    *entry = *entry / root;
+                }
+                for i in k + 1..a.rows() {
+                    let (row, upper) = a.row_update(i, k);
+                    let scalar = upper[i].conj();
+                    for (entry, &u) in row[i..].iter_mut().zip(&upper[i..]) {
+                        *entry = *entry - scalar * u;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Solves `A × X = B` using the selected triangle of a Cholesky factor
+/// from [`potrf`]. B is overwritten with X.
+pub fn potrs<T: LapackScalar>(
+    triangle: Triangle,
+    factor: MatrixRef<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    potrs_with_workspace(triangle, factor, b, None)
+}
+
+pub(crate) fn potrs_with_workspace<T: LapackScalar>(
+    triangle: Triangle,
+    factor: MatrixRef<'_, T>,
+    mut b: MatrixMut<'_, T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_solve_shapes(factor.shape(), b.rows())?;
+    if b.rows() == 0 || b.cols() == 0 {
+        return Ok(());
+    }
+    for index in 0..factor.rows() {
+        check_positive_pivot(index, factor[(index, index)])?;
+    }
+    let (first, second) = match triangle {
+        Triangle::Lower => (Transpose::None, Transpose::ConjugateTranspose),
+        Triangle::Upper => (Transpose::ConjugateTranspose, Transpose::None),
+    };
+    solve_triangle_with_workspace(
+        factor,
+        first,
+        triangle,
+        Diagonal::NonUnit,
+        b.reborrow(),
+        gemm.as_deref_mut(),
+    )?;
+    solve_triangle_with_workspace(factor, second, triangle, Diagonal::NonUnit, b, gemm)
+}
+
+/// Factors the selected triangle of A with [`potrf`] and solves
+/// `A × X = B`. B is overwritten with X only if factorization succeeds.
+pub fn posv<T: LapackScalar>(
+    triangle: Triangle,
+    a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    posv_with_workspace(triangle, a, b, &mut Vec::new(), None)
+}
+
+pub(crate) fn posv_with_workspace<T: LapackScalar>(
+    triangle: Triangle,
+    mut a: MatrixMut<'_, T>,
+    b: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_solve_shapes(a.shape(), b.rows())?;
+    potrf_with_workspace(triangle, a.reborrow(), panel, gemm.as_deref_mut())?;
+    potrs_with_workspace(triangle, a.as_ref(), b, gemm)
+}
+
+fn check_positive_pivot<T: LapackScalar>(index: usize, pivot: T) -> Result<(), LapackError> {
+    if !pivot.positive_diagonal() {
+        return Err(LapackError::NotPositiveDefinite { index });
+    }
+    Ok(())
+}
+
+fn try_potrf<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
     panel: &mut Vec<T>,

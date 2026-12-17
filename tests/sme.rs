@@ -26,7 +26,7 @@ fn transposed_f32_overwrite_preserves_padded_output() {
         .mul_mat_into_with(a, b, expected_out, options)
         .unwrap();
 
-    let mut native = GemmWorkspace::prefer_sme();
+    let mut native = GemmWorkspace::new();
     for mut result in [seed.clone(), seed] {
         let out = MatrixMut::with_stride(&mut result, m, n, stride).unwrap();
         assert_eq!(
@@ -163,10 +163,10 @@ fn grouped_sme_matches_original_with_reused_scratch() {
         .unwrap();
     assert_eq!(output[1..m * n + 1], original);
     use blas_rust::{GemmBackend, GemmWorkspace, MatrixMut, MatrixRef};
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     for _ in 0..2 {
         let backend = workspace
-            .multiply_into(
+            .mul_mat_into(
                 MatrixRef::new(&a, m, k).unwrap(),
                 MatrixRef::new(&b, k, n).unwrap(),
                 MatrixMut::new(&mut output[1..m * n + 1], m, n).unwrap(),
@@ -209,7 +209,7 @@ fn f32_workspace_handles_mixed_transposes_and_scaled_padded_output() {
         return;
     }
     let (m, n, k) = (129, 131, 133);
-    let mut workspace = GemmWorkspace::prefer_sme();
+    let mut workspace = GemmWorkspace::new();
     for (op_a, op_b) in [
         (Transpose::Transpose, Transpose::None),
         (Transpose::None, Transpose::Transpose),

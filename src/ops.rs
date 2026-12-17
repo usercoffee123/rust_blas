@@ -149,9 +149,34 @@ impl GemmSize {
         op_a: Transpose,
         op_b: Transpose,
     ) -> (Self, usize) {
-        let (m, k) = a.op_shape(op_a);
-        let (b_rows, n) = b.op_shape(op_b);
+        Self::from_shapes(a.op_shape(op_a), b.op_shape(op_b))
+    }
+
+    #[inline]
+    pub(crate) fn from_shapes(
+        (m, k): (usize, usize),
+        (b_rows, n): (usize, usize),
+    ) -> (Self, usize) {
         (Self { m, n, k }, b_rows)
+    }
+
+    #[inline]
+    pub(crate) fn check_output(
+        self,
+        b_rows: usize,
+        actual: (usize, usize),
+    ) -> Result<(), OperationError> {
+        if self.k != b_rows {
+            return Err(OperationError::InnerDimension {
+                a_cols: self.k,
+                b_rows,
+            });
+        }
+        let expected = (self.m, self.n);
+        if expected != actual {
+            return Err(OperationError::OutputShape { expected, actual });
+        }
+        Ok(())
     }
 
     #[cfg(any(feature = "threading", feature = "sme2-gemm"))]
@@ -169,18 +194,8 @@ pub(crate) fn prepare_gemm<'out, T>(
     options: &GemmOptions<T>,
 ) -> Result<(GemmSize, MatrixMut<'out, T>), OperationError> {
     let (size, b_rows) = GemmSize::from_inputs(a, b, options.op_a, options.op_b);
-    let expected = (size.m, size.n);
     let out = out.into_view(size.m, size.n)?;
-    if size.k != b_rows {
-        return Err(OperationError::InnerDimension {
-            a_cols: size.k,
-            b_rows,
-        });
-    }
-    let actual = out.shape();
-    if expected != actual {
-        return Err(OperationError::OutputShape { expected, actual });
-    }
+    size.check_output(b_rows, out.shape())?;
     Ok((size, out))
 }
 

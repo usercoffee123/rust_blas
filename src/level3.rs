@@ -166,9 +166,8 @@ pub fn gemm<T: MatrixScalar>(
     c: MatrixMut<'_, T>,
 ) -> Result<(), MatrixError> {
     let (size, b_rows) = GemmSize::from_inputs(a, b, op_a, op_b);
-    if size.k != b_rows || (size.m, size.n) != c.shape() {
-        return Err(MatrixError::ShapeMismatch);
-    }
+    size.check_output(b_rows, c.shape())
+        .map_err(|_| MatrixError::ShapeMismatch)?;
     gemm_checked(
         size,
         a,

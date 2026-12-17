@@ -427,7 +427,7 @@ impl Workspaces {
         Self {
             portable: GemmWorkspace::portable(),
             #[cfg(feature = "sme")]
-            sme: GemmWorkspace::prefer_sme(),
+            sme: GemmWorkspace::new(),
             raw,
             policy,
         }

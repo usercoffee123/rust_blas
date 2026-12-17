@@ -678,7 +678,7 @@ fn adjoint_multiply<T: MatrixScalar>(
                 },
             )
             .expect("least-squares product dimensions agree");
-        super::report_qr_backend(backend);
+        super::report_gemm_backend(backend);
     } else {
         gemm(
             T::one(),

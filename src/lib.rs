@@ -1,5 +1,46 @@
 #![forbid(unsafe_code)]
-#![doc = include_str!("../README.md")]
+//! Safe Rust vector and matrix operations on slices.
+//!
+//! Matrices use checked row-major views. The element type selects the precision.
+//!
+//! | Task | Start with |
+//! | --- | --- |
+//! | Dot product or norm | [`Vector::dot`], [`Vector::norm`] |
+//! | Matrix multiplication | [`MatrixRef::mul_mat`] or [`MatrixRef::mul_mat_into`] |
+//! | Solve a square system | [`linalg::solve`] |
+//! | Solve repeatedly with the same matrix | [`linalg::lu_factor`] |
+//! | Fit a least-squares solution | [`linalg::least_squares`] |
+//! | Compute a thin SVD | [`linalg::svd`] |
+//! | Reuse GEMM buffers and select a backend | [`GemmWorkspace`] |
+//! | Reuse scratch for dense BLAS and LAPACK | [`LinearAlgebraWorkspace`] |
+//! | Work with triangular, symmetric, banded, or packed storage | [`level2`], [`level3`], [`lapack`] |
+//!
+//! Use [`MatrixRef::new`] for contiguous inputs, [`MatrixRef::with_stride`] for
+//! padded rows, and [`MatrixMut`] for explicitly shaped outputs. Use [`Strided`]
+//! for vectors with gaps or a negative stride. Enable the `ndarray` feature
+//! to use borrowed array views with `NdarrayWorkspace`.
+//!
+//! # Solve a square system
+//!
+//! ```
+//! use blas_rust::{linalg, MatrixRef};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let a = MatrixRef::new(&[2.0_f64, 1., 1., 3.], 2, 2)?;
+//! let b = MatrixRef::new(&[4., 7.], 2, 1)?;
+//! let x = linalg::solve(a, b)?;
+//! assert_eq!(x.as_slice(), [1., 2.]);
+//! # Ok(())
+//! # }
+//! ```
+#![cfg_attr(
+    feature = "ndarray",
+    doc = "See [`ndarray_adapter::NdarrayWorkspace`] for layout and copying rules."
+)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 mod gemm;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]

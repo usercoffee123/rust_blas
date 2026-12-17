@@ -1,0 +1,279 @@
+//! Dense LU factorization with partial pivoting and solves from its factors.
+
+use crate::{
+    level3::BlockGemm, Diagonal, GemmWorkspace, MatrixMut, MatrixRef, Transpose, Triangle,
+};
+
+use super::{
+    check_pivot_length, check_solve_shapes, gemm_or_default, report_block_backend,
+    resize_workspace, solve_triangle, solve_triangle_with_workspace, swap_rows, LapackError,
+    LapackScalar,
+};
+
+/// Factors a general `m × n` matrix in place using partial row pivoting.
+///
+/// The strict lower part stores the multipliers of unit-diagonal L. The
+/// upper part stores U. Apply the `min(m, n)` row swaps in order to the
+/// original matrix to obtain L × U. The first zero pivot is reported after
+/// completing the factorization. Invalid pivot storage leaves A unchanged.
+pub fn getrf<T: LapackScalar>(
+    a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+) -> Result<(), LapackError> {
+    getrf_with_workspace(a, pivots, &mut Vec::new(), None)
+}
+
+pub(crate) fn getrf_with_workspace<T: LapackScalar>(
+    mut a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    panel: &mut Vec<T>,
+    gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_pivot_length(a.rows().min(a.cols()), pivots.len())?;
+    const BLOCK: usize = 64;
+    let depth = pivots.len();
+    if depth < 3 * BLOCK {
+        let cols = a.cols();
+        return factor_lu_panel(&mut a, pivots, 0, cols);
+    }
+    let mut fallback = None;
+    let gemm = gemm_or_default(gemm, &mut fallback);
+    let block = if depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme() {
+        32
+    } else {
+        BLOCK
+    };
+    let count = a.rows().checked_mul(block).unwrap_or(0);
+    if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
+        let cols = a.cols();
+        return factor_lu_panel(&mut a, pivots, 0, cols);
+    }
+    let mut blocks = BlockGemm::new(Some(gemm));
+    let mut first_zero = None;
+    for (group, swaps) in pivots.chunks_mut(block).enumerate() {
+        let start = group * block;
+        let end = start + swaps.len();
+        let result = if end == depth {
+            let cols = a.cols();
+            factor_lu_panel(&mut a, swaps, start, cols)
+        } else {
+            let result = factor_packed_lu_panel(&mut a, swaps, panel, start, end);
+            update_lu_trailing(&mut a, panel, start, end, &mut blocks)?;
+            result
+        };
+        if let Err(error) = result {
+            first_zero.get_or_insert(error);
+        }
+    }
+    report_block_backend(&blocks);
+    first_zero.map_or(Ok(()), Err)
+}
+
+// Pivot searches scan one column repeatedly. A compact panel keeps successive
+// candidates close together even when the full matrix has a large row stride.
+fn factor_packed_lu_panel<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    panel: &mut [T],
+    start: usize,
+    end: usize,
+) -> Result<(), LapackError> {
+    let width = end - start;
+    let rows = a.rows() - start;
+    let panel = &mut panel[..rows * width];
+    for (row, packed) in panel.chunks_exact_mut(width).enumerate() {
+        packed.copy_from_slice(&a.row(start + row)[start..end]);
+    }
+    let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
+    let result = factor_lu_panel(&mut view, pivots, 0, width);
+    for (offset, pivot) in pivots.iter_mut().enumerate() {
+        *pivot += start;
+        swap_rows(a, start + offset, *pivot);
+    }
+    for (row, packed) in panel.chunks_exact(width).enumerate() {
+        a.row_mut(start + row)[start..end].copy_from_slice(packed);
+    }
+    result.map_err(|error| match error {
+        LapackError::Singular { index } => LapackError::Singular {
+            index: start + index,
+        },
+        other => other,
+    })
+}
+
+fn factor_lu_panel<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    start: usize,
+    update_end: usize,
+) -> Result<(), LapackError> {
+    let mut first_zero = None;
+    for (offset, pivot) in pivots.iter_mut().enumerate() {
+        let k = start + offset;
+        let mut row = k;
+        let mut largest = a[(k, k)].pivot_magnitude();
+        for candidate in k + 1..a.rows() {
+            let value = a[(candidate, k)].pivot_magnitude();
+            if value > largest {
+                row = candidate;
+                largest = value;
+            }
+        }
+        *pivot = row;
+        swap_rows(a, k, row);
+
+        let diagonal = a[(k, k)];
+        if diagonal == T::zero() {
+            first_zero.get_or_insert(k);
+            continue;
+        }
+        for i in k + 1..a.rows() {
+            let (row, upper) = a.row_update(i, k);
+            // Divide directly so subnormal pivots do not require a reciprocal.
+            let multiplier = row[k] / diagonal;
+            row[k] = multiplier;
+            for (entry, &u) in row[k + 1..update_end]
+                .iter_mut()
+                .zip(&upper[k + 1..update_end])
+            {
+                *entry = *entry - multiplier * u;
+            }
+        }
+    }
+    match first_zero {
+        Some(index) => Err(LapackError::Singular { index }),
+        None => Ok(()),
+    }
+}
+
+fn update_lu_trailing<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    panel: &mut [T],
+    start: usize,
+    end: usize,
+    blocks: &mut BlockGemm<'_>,
+) -> Result<(), LapackError> {
+    let width = end - start;
+    let (rows, cols) = a.shape();
+    let stride = a.row_stride();
+    let trailing_cols = cols - end;
+    let panel = &mut panel[..(rows - start) * width];
+    let (diagonal, left) = panel.split_at(width * width);
+    let diagonal = MatrixRef::new(diagonal, width, width).expect("square LU diagonal");
+    let left = MatrixRef::new(left, rows - end, width).expect("packed LU panel");
+    let (mut before, mut after) = a.split_rows(end);
+    let upper = MatrixMut::with_stride(
+        &mut before.backing_slice_mut()[start * stride + end..],
+        width,
+        trailing_cols,
+        stride,
+    )
+    .expect("LU upper panel within the matrix");
+    solve_triangle(
+        diagonal,
+        Transpose::None,
+        Triangle::Lower,
+        Diagonal::Unit,
+        upper,
+    )?;
+    let upper = before.as_ref().submatrix(start..end, end..cols);
+    let trailing = MatrixMut::with_stride(
+        &mut after.backing_slice_mut()[end..],
+        rows - end,
+        trailing_cols,
+        stride,
+    )
+    .expect("LU trailing block within the matrix");
+    blocks.multiply(-T::one(), left, upper, Transpose::None, T::one(), trailing);
+    Ok(())
+}
+
+/// Solves `op(A) × X = B` using LU factors and pivots from [`getrf`].
+///
+/// B is overwritten with X. For real scalars, conjugate transpose is the
+/// same as transpose. Invalid inputs leave B unchanged.
+pub fn getrs<T: LapackScalar>(
+    op: Transpose,
+    lu: MatrixRef<'_, T>,
+    pivots: &[usize],
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    getrs_with_workspace(op, lu, pivots, b, None)
+}
+
+pub(crate) fn getrs_with_workspace<T: LapackScalar>(
+    op: Transpose,
+    lu: MatrixRef<'_, T>,
+    pivots: &[usize],
+    mut b: MatrixMut<'_, T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_solve_shapes(lu.shape(), b.rows())?;
+    let n = lu.rows();
+    check_pivot_length(n, pivots.len())?;
+    if n == 0 || b.cols() == 0 {
+        return Ok(());
+    }
+    for (index, &pivot) in pivots.iter().enumerate() {
+        if !(index..n).contains(&pivot) {
+            return Err(LapackError::InvalidPivot { index, pivot });
+        }
+    }
+    for index in 0..n {
+        if lu[(index, index)] == T::zero() {
+            return Err(LapackError::Singular { index });
+        }
+    }
+    if op == Transpose::None {
+        for (index, &pivot) in pivots.iter().enumerate() {
+            swap_rows(&mut b, index, pivot);
+        }
+        solve_triangle_with_workspace(
+            lu,
+            op,
+            Triangle::Lower,
+            Diagonal::Unit,
+            b.reborrow(),
+            gemm.as_deref_mut(),
+        )?;
+        solve_triangle_with_workspace(lu, op, Triangle::Upper, Diagonal::NonUnit, b, gemm)?;
+    } else {
+        solve_triangle_with_workspace(
+            lu,
+            op,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            b.reborrow(),
+            gemm.as_deref_mut(),
+        )?;
+        solve_triangle_with_workspace(lu, op, Triangle::Lower, Diagonal::Unit, b.reborrow(), gemm)?;
+        for (index, &pivot) in pivots.iter().enumerate().rev() {
+            swap_rows(&mut b, index, pivot);
+        }
+    }
+    Ok(())
+}
+
+/// Factors a square A with [`getrf`] and solves `A × X = B`.
+///
+/// A and the pivot buffer retain the factorization. B is overwritten with X
+/// only if factorization succeeds.
+pub fn gesv<T: LapackScalar>(
+    a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    b: MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
+    gesv_with_workspace(a, pivots, b, &mut Vec::new(), None)
+}
+
+pub(crate) fn gesv_with_workspace<T: LapackScalar>(
+    mut a: MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    b: MatrixMut<'_, T>,
+    panel: &mut Vec<T>,
+    mut gemm: Option<&mut GemmWorkspace>,
+) -> Result<(), LapackError> {
+    check_solve_shapes(a.shape(), b.rows())?;
+    getrf_with_workspace(a.reborrow(), pivots, panel, gemm.as_deref_mut())?;
+    getrs_with_workspace(Transpose::None, a.as_ref(), pivots, b, gemm)
+}

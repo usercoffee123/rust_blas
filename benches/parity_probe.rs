@@ -328,7 +328,7 @@ fn dgemm(run: &Run, m: usize, n: usize, k: usize, ldb: usize, trans: bool, scale
     };
     let abi = if trans { TR } else { NO };
     let (alpha, beta) = if scaled { (0.75, -0.25) } else { (1., 0.) };
-    let mut ws = GemmWorkspace::prefer_sme();
+    let mut ws = GemmWorkspace::new();
     let mut rust = |c: &mut [f64]| {
         let out = MatrixMut::with_stride(c, m, n, ldc).unwrap();
         assert_eq!(

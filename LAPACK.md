@@ -5,6 +5,9 @@ eigenvalue decompositions using checked row-major matrix views.
 The real precisions are `f32` and `f64`, and their complex counterparts
 are `Complex32` and `Complex64`.
 
+For common operations that return owned results, start with
+[`linalg::solve`, `lu_factor`, `least_squares`, or `svd`](README.md#solve-a-square-system).
+
 | Routine | Operation |
 | --- | --- |
 | `getrf` | Rectangular LU factorization with partial row pivoting |

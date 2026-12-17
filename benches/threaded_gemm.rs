@@ -86,7 +86,7 @@ macro_rules! cases {
                         .unwrap();
                     let rows = m.div_ceil(threads.get()).div_ceil(32) * 32;
                     let mut workers: Vec<_> = (0..m.div_ceil(rows))
-                        .map(|_| GemmWorkspace::prefer_sme())
+                        .map(|_| GemmWorkspace::new())
                         .collect();
                     let mut run = |c: &mut [$ty]| {
                         pool.install(|| {
@@ -167,7 +167,7 @@ fn fp64_block_sweep() {
         let b: Vec<_> = (0..k * n).map(|i| (i % 19) as f64 - 9.).collect();
         let mut c = vec![0.; m * n];
         let b = MatrixRef::new(&b, k, n).unwrap();
-        let mut ws = GemmWorkspace::prefer_sme();
+        let mut ws = GemmWorkspace::new();
         let iterations = (120_000_000usize / m / n / k).clamp(2, 512);
         let mut sizes = vec![64, 96, 128, 192, 256, 384, 512, 768, m];
         sizes.sort_unstable();
@@ -183,7 +183,7 @@ fn fp64_block_sweep() {
                         let a = MatrixRef::new(black_box(a), rows, k).unwrap();
                         let c = MatrixMut::new(black_box(c), rows, n).unwrap();
                         assert_eq!(
-                            ws.multiply_f64_into_with(a, b, c, GemmOptions::default())
+                            ws.mul_mat_into_with(a, b, c, GemmOptions::default())
                                 .unwrap(),
                             GemmBackend::Sme
                         );

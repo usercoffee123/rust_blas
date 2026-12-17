@@ -786,7 +786,7 @@ fn main() {
     );
     let case_count = fixtures.len() + lapack.len() + application.len();
     let start = Instant::now();
-    let (portable, native) = (GemmWorkspace::portable(), GemmWorkspace::prefer_sme());
+    let (portable, native) = (GemmWorkspace::portable(), GemmWorkspace::new());
     #[cfg(feature = "threading")]
     let (portable, native) = {
         let (mut portable, mut native) = (portable, native);
