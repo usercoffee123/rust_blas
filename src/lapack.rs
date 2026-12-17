@@ -336,20 +336,26 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     check_pivot_length(a.rows().min(a.cols()), pivots.len())?;
     const BLOCK: usize = 64;
     let depth = pivots.len();
-    let count = if depth >= 3 * BLOCK {
-        a.rows().checked_mul(BLOCK).unwrap_or(0)
-    } else {
-        0
-    };
-    if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
+    if depth < 3 * BLOCK {
         let cols = a.cols();
         return factor_lu_panel(&mut a, pivots, 0, cols);
     }
     let mut fallback = None;
-    let mut blocks = BlockGemm::new(Some(gemm_or_default(gemm, &mut fallback)));
+    let gemm = gemm_or_default(gemm, &mut fallback);
+    let block = if depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme() {
+        32
+    } else {
+        BLOCK
+    };
+    let count = a.rows().checked_mul(block).unwrap_or(0);
+    if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
+        let cols = a.cols();
+        return factor_lu_panel(&mut a, pivots, 0, cols);
+    }
+    let mut blocks = BlockGemm::new(Some(gemm));
     let mut first_zero = None;
-    for (group, swaps) in pivots.chunks_mut(BLOCK).enumerate() {
-        let start = group * BLOCK;
+    for (group, swaps) in pivots.chunks_mut(block).enumerate() {
+        let start = group * block;
         let end = start + swaps.len();
         let result = if end == depth {
             let cols = a.cols();
