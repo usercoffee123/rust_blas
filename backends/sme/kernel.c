@@ -17,15 +17,15 @@ enum { A_PANEL_ROWS = 32 };
 // Pack each up-to-32-row panel depth first. No padding is needed, so the
 // public scratch requirement remains exactly m*k elements.
 static inline __attribute__((always_inline))
-void pack_a_panel(size_t width, size_t k, const float *a, float *panel) {
+void pack_a_panel(size_t width, size_t k, size_t lda, const float *a, float *panel) {
     const size_t width4 = width / 4 * 4;
     const size_t k4 = k / 4 * 4;
     for (size_t q = 0; q < k4; q += 4) {
         for (size_t r = 0; r < width4; r += 4) {
-            const float32x4_t a0 = vld1q_f32(a + r*k + q);
-            const float32x4_t a1 = vld1q_f32(a + (r+1)*k + q);
-            const float32x4_t a2 = vld1q_f32(a + (r+2)*k + q);
-            const float32x4_t a3 = vld1q_f32(a + (r+3)*k + q);
+            const float32x4_t a0 = vld1q_f32(a + r*lda + q);
+            const float32x4_t a1 = vld1q_f32(a + (r+1)*lda + q);
+            const float32x4_t a2 = vld1q_f32(a + (r+2)*lda + q);
+            const float32x4_t a3 = vld1q_f32(a + (r+3)*lda + q);
             const float64x2_t e01 = vreinterpretq_f64_f32(vtrn1q_f32(a0, a1));
             const float64x2_t o01 = vreinterpretq_f64_f32(vtrn2q_f32(a0, a1));
             const float64x2_t e23 = vreinterpretq_f64_f32(vtrn1q_f32(a2, a3));
@@ -38,18 +38,32 @@ void pack_a_panel(size_t width, size_t k, const float *a, float *panel) {
     }
     for (size_t q = 0; q < k4; ++q)
         for (size_t r = width4; r < width; ++r)
-            panel[q*width + r] = a[r*k + q];
+            panel[q*width + r] = a[r*lda + q];
     for (size_t q = k4; q < k; ++q)
         for (size_t r = 0; r < width; ++r)
-            panel[q*width + r] = a[r*k + q];
+            panel[q*width + r] = a[r*lda + q];
 }
 
 void blas_rust_sme_pack_a(size_t m, size_t k, const float *a, float *packed) {
     const size_t full = m / A_PANEL_ROWS * A_PANEL_ROWS;
     for (size_t i = 0; i < full; i += A_PANEL_ROWS)
-        pack_a_panel(A_PANEL_ROWS, k, a + i*k, packed + i*k);
+        pack_a_panel(A_PANEL_ROWS, k, k, a + i*k, packed + i*k);
     if (full < m)
-        pack_a_panel(m - full, k, a + full*k, packed + full*k);
+        pack_a_panel(m - full, k, k, a + full*k, packed + full*k);
+}
+
+void blas_rust_sme_pack_a_strided(size_t m, size_t k, size_t lda,
+                                  const float *a, float *packed, int transpose) {
+    for (size_t i = 0; i < m; i += A_PANEL_ROWS) {
+        const size_t width = m - i < A_PANEL_ROWS ? m - i : A_PANEL_ROWS;
+        float *panel = packed + i*k;
+        if (transpose) {
+            for (size_t p = 0; p < k; ++p)
+                memcpy(panel + p*width, a + p*lda + i, width*sizeof(float));
+        } else {
+            pack_a_panel(width, k, lda, a + i*lda, panel);
+        }
+    }
 }
 
 // A uses the panel layout above. B and C are row-major.
@@ -436,8 +450,9 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
     // Reuse packed RHS tiles across the wider products that can amortize
     // the first strided load over several row panels.
-    const int use_sme2 = m <= 1024 && n >= 4096 && k >= 1536 &&
-                         (m < 256 || k < 3072) && blas_rust_sme2_f32_available();
+    const int wide = m <= 1024 && n >= 4096 && k >= 1536 && (m < 256 || k < 3072);
+    const int short_rows = m >= 64 && m <= 256 && n >= 1024 && k >= 1024;
+    const int use_sme2 = (wide || short_rows) && blas_rust_sme2_f32_available();
     for (size_t start = 0; start < full_n; start += group) {
         const size_t width = full_n - start < group ? full_n - start : group;
         if (use_sme2) {
@@ -454,4 +469,15 @@ void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
     }
     if (full_m != m || full_n != n)
         sme_sgemm(m, n, k, a, b, c, 1);
+}
+
+int blas_rust_sme_sgemm_packed_rhs(size_t m, size_t n, size_t k, const float *a,
+                                   const float *b, float *c) {
+    if (!sme_grouped_available()) return 0;
+    const size_t group = 256;
+    for (size_t start = 0; start < n; start += group) {
+        const size_t end = n - start < group ? n : start + group;
+        sme2_sgemm_full_tiles(m, n, k, a, b + start*k, c, start, end, 1);
+    }
+    return 1;
 }

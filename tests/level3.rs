@@ -1124,6 +1124,62 @@ fn check_left_f64_triangular_tiles(rows: usize, cols: usize, stride: usize) {
 }
 
 #[test]
+fn workspace_32_rhs_triangular_solve_handles_odd_order_and_padding() {
+    let (n, rhs, stride) = (197, 32, 35);
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        for diagonal in [Diagonal::Unit, Diagonal::NonUnit] {
+            let mut a = vec![f64::NAN; n * (n + 3)];
+            for i in 0..n {
+                let row = &mut a[i * (n + 3)..][..n];
+                if diagonal == Diagonal::NonUnit {
+                    row[i] = 2.;
+                }
+                let range = if triangle == Triangle::Upper {
+                    i + 1..n
+                } else {
+                    0..i
+                };
+                for j in range {
+                    row[j] = ((i + j + 1) % 7) as f64 / 1024.;
+                }
+            }
+            let view = MatrixRef::with_stride(&a, n, n, n + 3).unwrap();
+            let mut expected = vec![123.; n * stride];
+            for (i, row) in expected.chunks_exact_mut(stride).enumerate() {
+                for (j, entry) in row[..rhs].iter_mut().enumerate() {
+                    *entry = ((i * rhs + j) % 37) as f64 / 8.;
+                }
+            }
+            let mut output = expected.clone();
+            trmm(
+                0.5,
+                view,
+                Transpose::None,
+                Side::Left,
+                triangle,
+                diagonal,
+                MatrixMut::with_stride(&mut output, n, rhs, stride).unwrap(),
+            )
+            .unwrap();
+            blas_rust::GemmWorkspace::new()
+                .trsm(
+                    2.,
+                    view,
+                    Transpose::None,
+                    Side::Left,
+                    triangle,
+                    diagonal,
+                    MatrixMut::with_stride(&mut output, n, rhs, stride).unwrap(),
+                )
+                .unwrap();
+            for (actual, expected) in output.iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
 fn right_f64_triangular_rhs_transpose_handles_partial_panel() {
     let (rows, n, stride) = (35, 33, 36);
     for triangle in [Triangle::Upper, Triangle::Lower] {

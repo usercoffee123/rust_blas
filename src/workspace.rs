@@ -173,6 +173,16 @@ fn operand_rows<T>(
 }
 
 impl GemmWorkspace {
+    pub(crate) fn has_f64_sme(&self) -> bool {
+        #[cfg(feature = "sme2-gemm")]
+        return self
+            .apple
+            .as_ref()
+            .is_some_and(apple::AppleGemm::has_f64_sme);
+        #[cfg(not(feature = "sme2-gemm"))]
+        false
+    }
+
     #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_s_rank_k(
         &mut self,
@@ -389,6 +399,10 @@ impl GemmWorkspace {
         let out = {
             let mut out = out;
             if let Some(apple) = &mut self.apple {
+                #[cfg(feature = "sme2-gemv")]
+                if apple.try_f32_row_product(size, a, b, &mut out, options) {
+                    return GemmBackend::Sme;
+                }
                 if apple.try_f32(
                     size,
                     a,
@@ -417,6 +431,10 @@ impl GemmWorkspace {
         options: GemmOptions<f32>,
     ) -> GemmBackend {
         if self.apple.as_mut().is_some_and(|apple| {
+            #[cfg(feature = "sme2-gemv")]
+            if apple.try_f32_row_product(size, a, b, &mut out, options) {
+                return true;
+            }
             (options.alpha == 1.
                 && options.beta == 0.
                 && options.op_a != crate::Transpose::None

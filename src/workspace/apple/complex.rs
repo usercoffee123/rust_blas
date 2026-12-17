@@ -267,8 +267,49 @@ impl AppleGemm {
         16,
         16
     );
+    // Depth panels reduce the packed working set when both output dimensions
+    // are large. Keep scaled and transposed products on the single-pass path.
+    pub(in crate::workspace) fn try_zgemm(
+        &mut self,
+        a: MatrixRef<'_, Complex64>,
+        b: MatrixRef<'_, Complex64>,
+        out: &mut MatrixMut<'_, Complex64>,
+        options: GemmOptions<Complex64>,
+    ) -> bool {
+        let (m, n) = out.shape();
+        let k = a.cols();
+        if m.min(n).min(k) >= 768 && options == GemmOptions::default() {
+            const DEPTH: usize = 512;
+            let mut start = 0;
+            while start < k {
+                let end = if k - start < DEPTH + 32 {
+                    k
+                } else {
+                    start + DEPTH
+                };
+                let panel_options = GemmOptions {
+                    beta: Complex64::new(f64::from(start != 0), 0.),
+                    ..options
+                };
+                if !self.try_zgemm_panel(
+                    a.submatrix(0..m, start..end),
+                    b.submatrix(start..end, 0..n),
+                    out,
+                    panel_options,
+                ) {
+                    break;
+                }
+                start = end;
+            }
+            if start == k {
+                return true;
+            }
+        }
+        self.try_zgemm_panel(a, b, out, options)
+    }
+
     complex_product!(
-        try_zgemm,
+        try_zgemm_panel,
         try_z_rank_k,
         Complex64,
         f64,

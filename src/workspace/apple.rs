@@ -93,6 +93,40 @@ impl AppleGemm {
         min_dim(size) >= 128 && a.row_stride() == a.cols() && b.row_stride() == b.cols()
     }
 
+    #[cfg(feature = "sme2-gemv")]
+    pub(super) fn try_f32_row_product(
+        &self,
+        size: GemmSize,
+        a: MatrixRef<'_, f32>,
+        b: MatrixRef<'_, f32>,
+        out: &mut MatrixMut<'_, f32>,
+        options: GemmOptions<f32>,
+    ) -> bool {
+        if size.m != 1 || size.k == 0 || size.n == 0 || options.alpha == 0. {
+            return false;
+        }
+        let x = if options.op_a == Transpose::None {
+            a.row(0)
+        } else if let Some(x) = a.contiguous_data() {
+            x
+        } else {
+            return false;
+        };
+        self.sme
+            .try_gemv_f32(
+                b.rows(),
+                b.cols(),
+                b.row_stride(),
+                options.alpha,
+                b.backing_slice(),
+                x,
+                options.beta,
+                out.row_mut(0),
+                options.op_b == Transpose::None,
+            )
+            .unwrap_or(false)
+    }
+
     /// Returns false without writing output when the SME kernel cannot run.
     #[inline]
     pub(super) fn try_f32(
@@ -193,7 +227,8 @@ impl AppleGemm {
     pub(super) fn supports_f32_staging(size: GemmSize, options: GemmOptions<f32>) -> bool {
         const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
         let GemmSize { m, n, k } = size;
-        min_dim(size) >= 128
+        (min_dim(size) >= 128
+            || (m.min(n) >= 128 && k == 64 && options.alpha == -1. && options.beta == 1.))
             && m.saturating_mul(k)
                 .max(n.saturating_mul(k))
                 .max(m.saturating_mul(n))
@@ -215,29 +250,74 @@ impl AppleGemm {
             return false;
         }
         let GemmSize { m, n, k } = size;
-        let Some(a) = stage_f32(a, options.op_a, &mut self.input_a_f32) else {
-            return false;
+        let pack_rhs = options.op_b != Transpose::None
+            && n > 256
+            && m % 32 == 0
+            && n % 32 == 0
+            && m.min(k) >= 256
+            && self.sme.supports_f32_packed_rhs();
+        let b_len = if pack_rhs {
+            n * k
+        } else {
+            self.sme.recommended_b_scratch_len(m, n, k)
         };
-        let Some(b) = stage_f32(b, options.op_b, &mut self.input_b_f32) else {
-            return false;
-        };
-        let b_len = self.sme.recommended_b_scratch_len(m, n, k);
         if !grow(&mut self.a_f32, m * k) || !grow(&mut self.b_f32, b_len) {
             return false;
         }
+        let staged_rhs = if pack_rhs {
+            None
+        } else {
+            let Some(b) = stage_f32(b, options.op_b, &mut self.input_b_f32) else {
+                return false;
+            };
+            Some(b)
+        };
         let mut multiply = |c| {
-            self.sme
-                .mul_into_with_b_scratch(
-                    m,
-                    n,
-                    k,
-                    a,
-                    b,
-                    c,
-                    &mut self.a_f32[..m * k],
-                    &mut self.b_f32[..b_len],
-                )
-                .is_ok()
+            // Keep the compact and narrow kernels available for small outputs.
+            if n <= 256 {
+                let Some(a) = stage_f32(a, options.op_a, &mut self.input_a_f32) else {
+                    return false;
+                };
+                return self
+                    .sme
+                    .mul_into_with_b_scratch(
+                        m,
+                        n,
+                        k,
+                        a,
+                        staged_rhs.expect("narrow RHS is staged"),
+                        c,
+                        &mut self.a_f32[..m * k],
+                        &mut self.b_f32[..b_len],
+                    )
+                    .is_ok();
+            }
+            let Ok(packed) = self.sme.pack_a_strided(
+                m,
+                k,
+                a.row_stride(),
+                a.backing_slice(),
+                options.op_a != Transpose::None,
+                &mut self.a_f32[..m * k],
+            ) else {
+                return false;
+            };
+            if let Some(rhs) = staged_rhs {
+                self.sme
+                    .mul_packed_into_with_b_scratch(n, &packed, rhs, c, &mut self.b_f32[..b_len])
+                    .is_ok()
+            } else {
+                self.sme
+                    .pack_a_strided(
+                        n,
+                        k,
+                        b.row_stride(),
+                        b.backing_slice(),
+                        false,
+                        &mut self.b_f32[..b_len],
+                    )
+                    .is_ok_and(|rhs| self.sme.try_mul_f32_packed_rhs(&packed, &rhs, c))
+            }
         };
         if options.alpha == 1. && options.beta == 0. {
             if let Some(c) = out.contiguous_data_mut() {
@@ -375,8 +455,13 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(super) fn has_f64_sme(&self) -> bool {
+        self.sme.supports_f64_gemm()
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     fn supports_f64(&self, size: GemmSize) -> bool {
-        self.sme.supports_f64_gemm() && min_dim(size) >= 32
+        self.has_f64_sme() && min_dim(size) >= 32
     }
 
     #[cfg(all(feature = "sme2-gemm", feature = "threading"))]

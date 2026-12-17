@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     level2::{gemv, ger},
+    level3::trmm,
     matrix::{four_row_dot, matrix_dot},
     Diagonal, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
@@ -133,7 +134,20 @@ pub(crate) fn apply_q_with_workspace<T: LapackReal>(
     }
     scratch.reflector.prepare(order, other)?;
     let ReflectorWork { vector, work } = &mut scratch.reflector;
-    apply(side, op, factors, tau, &mut c, vector, work);
+    if side != Side::Left
+        || !apply_left_optimized(
+            op,
+            factors,
+            tau,
+            &mut c,
+            vector,
+            work,
+            &mut scratch.panels,
+            None,
+        )
+    {
+        apply(side, op, factors, tau, &mut c, vector, work);
+    }
     Ok(())
 }
 
@@ -192,7 +206,17 @@ pub(crate) fn gels_with_workspace<T: LapackReal>(
             &mut scratch.panels,
             gemm.as_deref_mut(),
         );
-        let result = least_squares(direct, a.as_ref(), tau, scale, b, v, work, gemm);
+        let result = least_squares(
+            direct,
+            a.as_ref(),
+            tau,
+            scale,
+            b,
+            v,
+            work,
+            &mut scratch.panels,
+            gemm,
+        );
         restore_r(&mut a, depth, scale);
         result
     } else {
@@ -214,7 +238,17 @@ pub(crate) fn gels_with_workspace<T: LapackReal>(
             &mut scratch.panels,
             gemm.as_deref_mut(),
         );
-        let result = least_squares(direct, qr.as_ref(), tau, scale, b, v, work, gemm);
+        let result = least_squares(
+            direct,
+            qr.as_ref(),
+            tau,
+            scale,
+            b,
+            v,
+            work,
+            &mut scratch.panels,
+            gemm,
+        );
         restore_r(&mut qr, depth, scale);
         for i in 0..n {
             for (j, &value) in qr.row(i).iter().enumerate() {
@@ -233,7 +267,8 @@ fn least_squares<T: LapackReal>(
     mut b: MatrixMut<'_, T>,
     v: &mut [T],
     work: &mut [T],
-    gemm: Option<&mut GemmWorkspace>,
+    panels: &mut [Vec<T>; 3],
+    mut gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     let k = tau.len();
     let nrhs = b.cols();
@@ -246,14 +281,25 @@ fn least_squares<T: LapackReal>(
     }
     let rhs_scale = scale_for_solve(subview(&mut b, 0, 0, rhs_rows, nrhs));
     if direct {
-        apply(Side::Left, Transpose::Transpose, qr, tau, &mut b, v, work);
+        if !apply_left_optimized(
+            Transpose::Transpose,
+            qr,
+            tau,
+            &mut b,
+            v,
+            work,
+            panels,
+            gemm.as_deref_mut(),
+        ) {
+            apply(Side::Left, Transpose::Transpose, qr, tau, &mut b, v, work);
+        }
         solve_triangle_with_workspace(
             r,
             Transpose::None,
             Triangle::Upper,
             Diagonal::NonUnit,
             subview(&mut b, 0, 0, k, nrhs),
-            gemm,
+            gemm.as_deref_mut(),
         )?;
     } else {
         solve_triangle_with_workspace(
@@ -262,12 +308,14 @@ fn least_squares<T: LapackReal>(
             Triangle::Upper,
             Diagonal::NonUnit,
             subview(&mut b, 0, 0, k, nrhs),
-            gemm,
+            gemm.as_deref_mut(),
         )?;
         for i in k..b.rows() {
             b.row_mut(i).fill(T::zero());
         }
-        apply(Side::Left, Transpose::None, qr, tau, &mut b, v, work);
+        if !apply_left_optimized(Transpose::None, qr, tau, &mut b, v, work, panels, gemm) {
+            apply(Side::Left, Transpose::None, qr, tau, &mut b, v, work);
+        }
     }
     rescale_solution(&mut b, result_rows, coefficient_scale, rhs_scale);
     Ok(())
@@ -393,7 +441,7 @@ fn factor_with_workspace<T: LapackReal>(
     }
     // On the M4, FP32 tall panels are faster with rank-one updates.
     let fp32_tall = std::mem::size_of::<T>() == 4 && m > n;
-    if fp32_tall || tau.len() < 2 * BLOCK || n < 3 * BLOCK {
+    if fp32_tall || tau.len() < 2 * BLOCK || (n < 3 * BLOCK && m / 2 < n) {
         factor_panel(a, tau, 0, n, v, work);
         return;
     }
@@ -611,6 +659,125 @@ fn factor_column<T: LapackReal>(columns: &mut MatrixMut<'_, T>, k: usize, scratc
     }
     reflector[0] = beta;
     scalar
+}
+
+fn apply_left_optimized<T: LapackReal>(
+    op: Transpose,
+    factors: MatrixRef<'_, T>,
+    tau: &[T],
+    c: &mut MatrixMut<'_, T>,
+    v: &mut [T],
+    work: &mut [T],
+    panels: &mut [Vec<T>; 3],
+    gemm: Option<&mut GemmWorkspace>,
+) -> bool {
+    let (m, n) = c.shape();
+    if m < 256 || n < 4 || tau.len() < 64 {
+        return false;
+    }
+    if n < 32 {
+        let Some(mut columns) = pack_columns(c, &mut panels[0]) else {
+            return false;
+        };
+        let forward = op != Transpose::None;
+        for index in 0..tau.len() {
+            let k = if forward {
+                index
+            } else {
+                tau.len() - 1 - index
+            };
+            if tau[k] == T::zero() {
+                continue;
+            }
+            let active = &mut v[..m - k];
+            read_reflector(factors, k, active);
+            for j in 0..n {
+                let column = &mut columns.row_mut(j)[k..];
+                let scale = -tau[k] * matrix_dot(active, column);
+                T::add_scaled_row(scale, active, column);
+            }
+        }
+        unpack_columns(c, columns.as_ref());
+        return true;
+    }
+    let block = 32;
+    if work.len() < block {
+        return false;
+    }
+    let [vectors, weights, product] = panels;
+    let Some((vector_len, product_len)) = m.checked_mul(block).zip(n.checked_mul(block)) else {
+        return false;
+    };
+    if resize_workspace(vectors, vector_len, T::zero()).is_err()
+        || resize_workspace(weights, block * block, T::zero()).is_err()
+        || resize_workspace(product, product_len, T::zero()).is_err()
+    {
+        return false;
+    }
+    let mut fallback = None;
+    let gemm = gemm_or_default(gemm, &mut fallback);
+    let transposed = op != Transpose::None;
+    let blocks = tau.len().div_ceil(block);
+    for index in 0..blocks {
+        let start = (if transposed {
+            index
+        } else {
+            blocks - 1 - index
+        }) * block;
+        let tail = &tau[start..(start + block).min(tau.len())];
+        let height = m - start;
+        let width = tail.len();
+        let mut panel = MatrixMut::new(&mut vectors[..height * width], width, height).unwrap();
+        let mut transform = MatrixMut::new(&mut weights[..width * width], width, width).unwrap();
+        for (j, &tau) in tail.iter().enumerate() {
+            let row = panel.row_mut(j);
+            row[..j].fill(T::zero());
+            if tau == T::zero() {
+                row[j..].fill(T::zero());
+            } else {
+                read_reflector(factors, start + j, &mut row[j..]);
+            }
+            transform[(j, j)] = tau;
+            for i in 0..j {
+                work[i] = -tau * matrix_dot(&panel.row(i)[j..], &panel.row(j)[j..]);
+            }
+            for i in 0..j {
+                transform[(i, j)] = matrix_dot(&transform.row(i)[i..j], &work[i..j]);
+            }
+        }
+        // The forward product of these reflectors is I - V T Vᵀ.
+        let output = subview(c, start, 0, height, n);
+        let mut projection = MatrixMut::new(&mut product[..width * n], width, n).unwrap();
+        super::report_qr_backend(
+            gemm.mul_mat_into(panel.as_ref(), output.as_ref(), projection.reborrow())
+                .expect("QR block projection shapes agree"),
+        );
+        trmm(
+            T::one(),
+            transform.as_ref(),
+            op,
+            Side::Left,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            projection.reborrow(),
+        )
+        .expect("QR block transform shapes agree");
+        super::report_qr_backend(
+            gemm.mul_mat_into_with(
+                panel.as_ref(),
+                projection.as_ref(),
+                output,
+                GemmOptions {
+                    alpha: -T::one(),
+                    beta: T::one(),
+                    op_a: Transpose::Transpose,
+                    ..Default::default()
+                },
+            )
+            .expect("QR block update shapes agree"),
+        );
+    }
+    true
 }
 
 fn apply<T: LapackReal>(

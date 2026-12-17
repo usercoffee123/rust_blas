@@ -381,6 +381,48 @@ fn reflected<T: MatrixScalar>(
     }
 }
 
+// Copy the stored part of each row and reflect the rest in cache-sized tiles.
+fn copy_structured_panel<T: MatrixScalar>(
+    a: MatrixRef<'_, T>,
+    triangle: Triangle,
+    hermitian: bool,
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    storage: &mut [T],
+) {
+    const TILE: usize = 32;
+    let width = cols.len();
+    let stored_end = |i: usize| match triangle {
+        Triangle::Upper => i.clamp(cols.start, cols.end),
+        Triangle::Lower => (i + 1).clamp(cols.start, cols.end),
+    };
+    for (i, out) in rows.clone().zip(storage.chunks_exact_mut(width)) {
+        let split = stored_end(i);
+        let stored = match triangle {
+            Triangle::Upper => split..cols.end,
+            Triangle::Lower => cols.start..split,
+        };
+        out[stored.start - cols.start..stored.end - cols.start].copy_from_slice(&a.row(i)[stored]);
+        if hermitian && cols.contains(&i) {
+            out[i - cols.start] = T::from_real(out[i - cols.start].real());
+        }
+    }
+    for first in (cols.start..cols.end).step_by(TILE) {
+        let end = (first + TILE).min(cols.end);
+        for (i, out) in rows.clone().zip(storage.chunks_exact_mut(width)) {
+            let split = stored_end(i);
+            let reflected = match triangle {
+                Triangle::Upper => first..end.min(split),
+                Triangle::Lower => first.max(split)..end,
+            };
+            for j in reflected {
+                let value = a.row(j)[i];
+                out[j - cols.start] = if hermitian { value.conj() } else { value };
+            }
+        }
+    }
+}
+
 // Resolve symmetry once, instead of looking up the stored triangle for every
 // multiply. Keep the common small square case on the stack and cap the
 // workspace for larger cases. The packed f64 SYMM path needs no dense copy.
@@ -398,22 +440,7 @@ fn materialized_product<T: MatrixScalar>(
     blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let dim = a.rows();
-    for i in 0..dim {
-        let row = a.row(i);
-        for j in triangle_columns(triangle, i, dim) {
-            let value = row[j];
-            if i == j {
-                storage[i * dim + i] = if hermitian {
-                    T::from_real(value.real())
-                } else {
-                    value
-                };
-            } else {
-                storage[i * dim + j] = value;
-                storage[j * dim + i] = if hermitian { value.conj() } else { value };
-            }
-        }
-    }
+    copy_structured_panel(a, triangle, hermitian, 0..dim, 0..dim, storage);
     let dense = MatrixRef::new(storage, dim, dim)?;
     let (left, right) = match side {
         Side::Left => (dense, b),
@@ -506,22 +533,28 @@ fn structured_product<T: MatrixScalar>(
                 let width = end - start;
                 match side {
                     Side::Left => {
-                        for (i, row) in storage[..width * dim].chunks_exact_mut(dim).enumerate() {
-                            for (j, value) in row.iter_mut().enumerate() {
-                                *value = reflected(&a, triangle, hermitian, start + i, j);
-                            }
-                        }
+                        copy_structured_panel(
+                            a,
+                            triangle,
+                            hermitian,
+                            start..end,
+                            0..dim,
+                            &mut storage[..width * dim],
+                        );
                         let packed = MatrixRef::new(&storage[..width * dim], width, dim)?;
                         let (_, mut tail) = c.split_rows(start);
                         let (out, _) = tail.split_rows(width);
                         blocks.multiply(alpha, packed, b, Transpose::None, beta, out);
                     }
                     Side::Right => {
-                        for (i, row) in storage[..dim * width].chunks_exact_mut(width).enumerate() {
-                            for (j, value) in row.iter_mut().enumerate() {
-                                *value = reflected(&a, triangle, hermitian, i, start + j);
-                            }
-                        }
+                        copy_structured_panel(
+                            a,
+                            triangle,
+                            hermitian,
+                            0..dim,
+                            start..end,
+                            &mut storage[..dim * width],
+                        );
                         let packed = MatrixRef::new(&storage[..dim * width], dim, width)?;
                         let stride = c.row_stride();
                         let out = MatrixMut::with_stride(
@@ -776,8 +809,10 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     // Combine a short trailing tile with its neighbor so it can still use
     // the native kernel. Only the diagonal scratch needs the larger size.
     let max_tile = tile + n % tile;
-    let tile_diagonal =
-        tiled && native && k >= 128 && diagonal.try_reserve_exact(max_tile * max_tile).is_ok();
+    let tile_diagonal = tiled
+        && native
+        && (k >= 128 || (b.is_none() && k == 64 && n >= 256))
+        && diagonal.try_reserve_exact(max_tile * max_tile).is_ok();
     if tiled {
         let right = if hermitian {
             Transpose::ConjugateTranspose

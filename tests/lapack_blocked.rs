@@ -1,6 +1,6 @@
 use blas_rust::{
-    lapack::{posv, potrf, LapackError},
-    MatrixMut, Triangle,
+    lapack::{getrf, getrs, posv, potrf, LapackError},
+    MatrixMut, MatrixRef, Transpose, Triangle,
 };
 
 #[test]
@@ -72,6 +72,43 @@ fn cholesky_reports_global_failure_index_and_preserves_rhs() {
                 assert_eq!(a[i * n + i], 2.);
             }
             assert!(b.iter().all(|&entry| entry == 3.));
+        }
+    }
+}
+
+#[test]
+fn packed_lu_panel_handles_odd_order_padding_and_pivots() {
+    for n in [1000, 1024, 1025] {
+        for padding in [0, 7] {
+            let stride = n + padding;
+            let mut data = vec![123.; n * stride];
+            let solution: Vec<_> = (0..n).map(|i| (i % 7) as f64 - 3.).collect();
+            let mut rhs = vec![0.; n];
+            for (i, row) in data.chunks_exact_mut(stride).enumerate() {
+                row[..n].fill(0.);
+                let j = n - i - 1;
+                row[j] = 4.;
+                row[(j + 1) % n] = 0.125;
+                rhs[i] = 4. * solution[j] + 0.125 * solution[(j + 1) % n];
+            }
+            let mut pivots = vec![0; n];
+            getrf(
+                MatrixMut::with_stride(&mut data, n, n, stride).unwrap(),
+                &mut pivots,
+            )
+            .unwrap();
+            assert_eq!(pivots[0], n - 1);
+            getrs(
+                Transpose::None,
+                MatrixRef::with_stride(&data, n, n, stride).unwrap(),
+                &pivots,
+                MatrixMut::new(&mut rhs, n, 1).unwrap(),
+            )
+            .unwrap();
+            assert!(rhs.iter().zip(solution).all(|(a, b)| (a - b).abs() < 1e-12));
+            assert!(data
+                .chunks_exact(stride)
+                .all(|row| row[n..].iter().all(|&value| value == 123.)));
         }
     }
 }

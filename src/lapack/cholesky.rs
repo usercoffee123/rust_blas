@@ -3,9 +3,9 @@
 use std::mem::size_of;
 
 use crate::{
-    level3::{rank_update, BlockGemm},
+    level3::{rank_update, trsm, BlockGemm},
     matrix::matrix_dot_adjoint,
-    GemmWorkspace, MatrixMut, MatrixRef, Transpose, Triangle,
+    Diagonal, GemmWorkspace, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
 
 use super::{
@@ -124,6 +124,10 @@ fn factor<T: LapackScalar>(
     blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let (n, stride) = (a.rows(), a.row_stride());
+    let mut rhs = Vec::new();
+    let batched = size_of::<T>() == size_of::<f64>()
+        && size_of::<T>() == size_of::<T::Real>()
+        && resize_workspace(&mut rhs, panel.len(), T::zero()).is_ok();
     for first in (0..n).step_by(BLOCK) {
         let end = (first + BLOCK).min(n);
         let width = end - first;
@@ -146,31 +150,74 @@ fn factor<T: LapackScalar>(
 
         let trailing = n - end;
         let panel = &mut panel[..trailing * width];
-        match triangle {
-            Triangle::Lower => {
-                for (i, row) in panel.chunks_exact_mut(width).enumerate() {
-                    row.copy_from_slice(&a.row(end + i)[first..end]);
-                    for j in 0..width {
-                        let diag = &a.row(first + j)[first..end];
-                        row[j] = (row[j] - matrix_dot_adjoint(&row[..j], &diag[..j])) / diag[j];
+        if batched && trailing >= 64 {
+            let mut rhs = MatrixMut::new(&mut rhs[..trailing * width], width, trailing)
+                .expect("factor RHS fits scratch");
+            for p in 0..width {
+                let row = rhs.row_mut(p);
+                match triangle {
+                    Triangle::Lower => {
+                        for (i, entry) in row.iter_mut().enumerate() {
+                            *entry = a[(end + i, first + p)];
+                        }
                     }
+                    Triangle::Upper => row.copy_from_slice(&a.row(first + p)[end..]),
+                }
+            }
+            trsm(
+                T::one(),
+                a.as_ref().submatrix(first..end, first..end),
+                if triangle == Triangle::Lower {
+                    Transpose::None
+                } else {
+                    Transpose::Transpose
+                },
+                Side::Left,
+                triangle,
+                Diagonal::NonUnit,
+                rhs.reborrow(),
+            )
+            .expect("the factored diagonal panel is nonsingular");
+            for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+                for (p, entry) in row.iter_mut().enumerate() {
+                    *entry = rhs[(p, i)];
+                }
+                if triangle == Triangle::Lower {
                     a.row_mut(end + i)[first..end].copy_from_slice(row);
                 }
             }
-            Triangle::Upper => {
-                let mut transposed = [[T::zero(); BLOCK]; BLOCK];
-                for j in 0..width {
-                    for (k, row) in transposed[j..width].iter_mut().enumerate() {
-                        row[j] = a[(first + j, first + j + k)].conj();
+            if triangle == Triangle::Upper {
+                for p in 0..width {
+                    a.row_mut(first + p)[end..].copy_from_slice(rhs.row(p));
+                }
+            }
+        } else {
+            match triangle {
+                Triangle::Lower => {
+                    for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+                        row.copy_from_slice(&a.row(end + i)[first..end]);
+                        for j in 0..width {
+                            let diag = &a.row(first + j)[first..end];
+                            row[j] = (row[j] - matrix_dot_adjoint(&row[..j], &diag[..j])) / diag[j];
+                        }
+                        a.row_mut(end + i)[first..end].copy_from_slice(row);
                     }
                 }
-                for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+                Triangle::Upper => {
+                    let mut transposed = [[T::zero(); BLOCK]; BLOCK];
                     for j in 0..width {
-                        let diag = &transposed[j];
-                        row[j] = (a[(first + j, end + i)].conj()
-                            - matrix_dot_adjoint(&row[..j], &diag[..j]))
-                            / diag[j];
-                        a[(first + j, end + i)] = row[j].conj();
+                        for (k, row) in transposed[j..width].iter_mut().enumerate() {
+                            row[j] = a[(first + j, first + j + k)].conj();
+                        }
+                    }
+                    for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+                        for j in 0..width {
+                            let diag = &transposed[j];
+                            row[j] = (a[(first + j, end + i)].conj()
+                                - matrix_dot_adjoint(&row[..j], &diag[..j]))
+                                / diag[j];
+                            a[(first + j, end + i)] = row[j].conj();
+                        }
                     }
                 }
             }

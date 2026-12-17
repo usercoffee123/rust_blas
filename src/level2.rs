@@ -894,6 +894,20 @@ fn ger_impl<T: MatrixScalar>(
 ) -> Result<()> {
     lengths(x.len(), y.len(), a.rows(), a.cols())?;
     if alpha != T::zero() {
+        if conjugate
+            && std::mem::size_of::<T>() != std::mem::size_of::<T::Real>()
+            && x.len() >= 32
+            && y.len() >= 64
+        {
+            let mut rhs = Vec::new();
+            if rhs.try_reserve_exact(y.len()).is_ok() {
+                rhs.extend(y.iter().map(|value| value.conj()));
+                for (i, &xi) in x.iter().enumerate() {
+                    T::add_scaled_row(alpha * xi, &rhs, a.row_mut(i));
+                }
+                return Ok(());
+            }
+        }
         for (i, &xi) in x.iter().enumerate() {
             let ax = alpha * xi;
             for (aij, &yj) in a.row_mut(i).iter_mut().zip(y) {

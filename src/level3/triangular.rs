@@ -430,8 +430,17 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     }
     let upper = logical_triangle(triangle, op) == Triangle::Upper;
     let tiled = crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None;
+    let block_cols = if blocks
+        .workspace
+        .as_deref()
+        .is_some_and(GemmWorkspace::has_f64_sme)
+    {
+        32
+    } else {
+        64
+    };
     match side {
-        Side::Left if tiled && dim >= 128 && b.cols() >= 64 => {
+        Side::Left if tiled && dim >= 128 && b.cols() >= block_cols => {
             triangular_left_blocked::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b, blocks);
         }
         Side::Left => triangular_left::<T, SOLVE>(alpha, &a, op, upper, diagonal, &mut b),

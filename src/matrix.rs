@@ -482,6 +482,14 @@ mod private {
         }
 
         fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
+        fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self])
+        where
+            Self: MatrixScalar,
+        {
+            for (out, &value) in y.iter_mut().zip(x) {
+                *out = *out + alpha * value;
+            }
+        }
         #[cfg(feature = "sme2-gemm")]
         fn workspace_rank_k(
             _workspace: &mut GemmWorkspace,
@@ -545,6 +553,10 @@ mod private {
     }
 
     impl Scalar for f32 {
+        fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
+            simd::axpy_f32(alpha, x, y);
+        }
+
         #[cfg(feature = "sme2-gemm")]
         fn workspace_rank_k(
             workspace: &mut GemmWorkspace,
@@ -629,6 +641,10 @@ mod private {
     }
 
     impl Scalar for f64 {
+        fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
+            simd::axpy_f64(alpha, x, y);
+        }
+
         #[cfg(feature = "sme2-gemm")]
         fn workspace_rank_k(
             workspace: &mut GemmWorkspace,
@@ -724,6 +740,10 @@ mod private {
     }
 
     impl Scalar for Complex32 {
+        fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
+            simd::complex_axpy_f32(alpha, x, y);
+        }
+
         #[cfg(feature = "sme2-gemm")]
         fn workspace_rank_k(
             workspace: &mut GemmWorkspace,
@@ -778,6 +798,10 @@ mod private {
     }
 
     impl Scalar for Complex64 {
+        fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
+            simd::complex_axpy_f64(alpha, x, y);
+        }
+
         #[cfg(feature = "sme2-gemm")]
         fn workspace_rank_k(
             workspace: &mut GemmWorkspace,

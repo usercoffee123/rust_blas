@@ -4,6 +4,14 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_rust_sme_pack_a(m: usize, k: usize, a: *const f32, packed: *mut f32);
+    fn blas_rust_sme_pack_a_strided(
+        m: usize,
+        k: usize,
+        lda: usize,
+        a: *const f32,
+        packed: *mut f32,
+        transpose: std::ffi::c_int,
+    );
     fn sme_f32_available() -> std::ffi::c_int;
     fn sme_grouped_available() -> std::ffi::c_int;
     fn blas_rust_sme2_f32_available() -> std::ffi::c_int;
@@ -44,6 +52,14 @@ extern "C" {
         width: usize,
         panel: *mut f32,
     );
+    fn blas_rust_sme_sgemm_packed_rhs(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+    ) -> std::ffi::c_int;
     #[cfg(feature = "threading")]
     fn sme_sgemm_run_group(
         m: usize,
@@ -765,6 +781,48 @@ impl Sme {
         self.group_columns(m, n, k, DEFAULT_B_SCRATCH).min(target) * k
     }
 
+    /// Whether fixed-width packed FP32 GEMM can run.
+    pub fn supports_f32_packed_rhs(&self) -> bool {
+        self.f32_sme2
+    }
+
+    /// Overwrites a dense FP32 product from packed A and packed Bᵀ.
+    pub fn try_mul_f32_packed_rhs(
+        &self,
+        a: &PackedA<'_>,
+        b_transposed: &PackedA<'_>,
+        c: &mut [f32],
+    ) -> bool {
+        let (m, k) = (a.m, a.k);
+        let n = b_transposed.m;
+        if !self.f32_sme2
+            || m == 0
+            || n == 0
+            || k == 0
+            || m % TILE != 0
+            || n % TILE != 0
+            || b_transposed.k != k
+            || m.checked_mul(n) != Some(c.len())
+        {
+            return false;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The packed layout, dense lengths and full tiles are checked.
+        // The exclusive output cannot overlap either input.
+        return unsafe {
+            blas_rust_sme_sgemm_packed_rhs(
+                m,
+                n,
+                k,
+                a.data.as_ptr(),
+                b_transposed.data.as_ptr(),
+                c.as_mut_ptr(),
+            ) != 0
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        false
+    }
+
     fn group_columns(&self, m: usize, n: usize, k: usize, scratch_len: usize) -> usize {
         if !self.grouped {
             return 0;
@@ -775,12 +833,17 @@ impl Sme {
             && n >= 4096
             && k >= 1536
             && (m < 256 || k < 3072);
-        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !wide {
+        let short = self.f32_sme2 && (64..=256).contains(&m) && n >= 1024 && k >= 1024;
+        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !wide && !short {
             return 0;
         }
         // The packed A and B working set stays within a few MiB even when
         // the row-major RHS spans many more pages.
-        let max_columns = if wide { 256 } else { MAX_GROUP_COLUMNS };
+        let max_columns = if wide || short {
+            256
+        } else {
+            MAX_GROUP_COLUMNS
+        };
         (scratch_len / k).min(n).min(max_columns) / TILE * TILE
     }
 
@@ -1095,6 +1158,50 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         Ok(self.pack_a_checked(m, k, a, scratch))
+    }
+
+    /// Packs op(A) directly from padded or transposed row-major storage.
+    pub fn pack_a_strided<'a>(
+        &self,
+        m: usize,
+        k: usize,
+        lda: usize,
+        a: &[f32],
+        transpose: bool,
+        scratch: &'a mut [f32],
+    ) -> Result<PackedA<'a>, ShapeMismatch> {
+        let (rows, cols) = if transpose { (k, m) } else { (m, k) };
+        if m.checked_mul(k) != Some(scratch.len()) {
+            return Err(ShapeMismatch);
+        }
+        if m != 0 && k != 0 {
+            if lda < cols
+                || (rows - 1)
+                    .checked_mul(lda)
+                    .and_then(|start| start.checked_add(cols))
+                    .is_none_or(|end| end > a.len())
+            {
+                return Err(ShapeMismatch);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            // SAFETY: The checked stride and span cover each input row and
+            // the exact scratch length covers all disjoint output panels.
+            unsafe {
+                blas_rust_sme_pack_a_strided(
+                    m,
+                    k,
+                    lda,
+                    a.as_ptr(),
+                    scratch.as_mut_ptr(),
+                    transpose.into(),
+                );
+            }
+        }
+        Ok(PackedA {
+            m,
+            k,
+            data: scratch,
+        })
     }
 
     fn pack_a_checked<'a>(

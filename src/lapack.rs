@@ -351,17 +351,52 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     for (group, swaps) in pivots.chunks_mut(BLOCK).enumerate() {
         let start = group * BLOCK;
         let end = start + swaps.len();
-        let last_panel = end == depth;
-        let update_end = if last_panel { a.cols() } else { end };
-        if let Err(error) = factor_lu_panel(&mut a, swaps, start, update_end) {
-            first_zero.get_or_insert(error);
-        }
-        if !last_panel {
+        let result = if end == depth {
+            let cols = a.cols();
+            factor_lu_panel(&mut a, swaps, start, cols)
+        } else {
+            let result = factor_packed_lu_panel(&mut a, swaps, panel, start, end);
             update_lu_trailing(&mut a, panel, start, end, &mut blocks)?;
+            result
+        };
+        if let Err(error) = result {
+            first_zero.get_or_insert(error);
         }
     }
     report_block_backend(&blocks);
     first_zero.map_or(Ok(()), Err)
+}
+
+// Pivot searches scan one column repeatedly. A compact panel keeps successive
+// candidates close together even when the full matrix has a large row stride.
+fn factor_packed_lu_panel<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    panel: &mut [T],
+    start: usize,
+    end: usize,
+) -> Result<(), LapackError> {
+    let width = end - start;
+    let rows = a.rows() - start;
+    let panel = &mut panel[..rows * width];
+    for (row, packed) in panel.chunks_exact_mut(width).enumerate() {
+        packed.copy_from_slice(&a.row(start + row)[start..end]);
+    }
+    let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
+    let result = factor_lu_panel(&mut view, pivots, 0, width);
+    for (offset, pivot) in pivots.iter_mut().enumerate() {
+        *pivot += start;
+        swap_rows(a, start + offset, *pivot);
+    }
+    for (row, packed) in panel.chunks_exact(width).enumerate() {
+        a.row_mut(start + row)[start..end].copy_from_slice(packed);
+    }
+    result.map_err(|error| match error {
+        LapackError::Singular { index } => LapackError::Singular {
+            index: start + index,
+        },
+        other => other,
+    })
 }
 
 fn factor_lu_panel<T: LapackScalar>(
@@ -421,10 +456,6 @@ fn update_lu_trailing<T: LapackScalar>(
     let stride = a.row_stride();
     let trailing_cols = cols - end;
     let panel = &mut panel[..(rows - start) * width];
-    // Pack the two pieces of L so the output can borrow disjoint row views.
-    for (row, packed) in panel.chunks_exact_mut(width).enumerate() {
-        packed.copy_from_slice(&a.row(start + row)[start..end]);
-    }
     let (diagonal, left) = panel.split_at(width * width);
     let diagonal = MatrixRef::new(diagonal, width, width).expect("square LU diagonal");
     let left = MatrixRef::new(left, rows - end, width).expect("packed LU panel");
