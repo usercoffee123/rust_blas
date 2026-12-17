@@ -188,6 +188,55 @@ fn column_major_complex_cholesky_borrows_storage_and_preserves_other_triangle() 
 }
 
 #[test]
+fn column_major_complex_cholesky_factors_solve_without_packing() {
+    let c = Complex64::new;
+    let a = arr2(&[[c(4., 0.), c(2., -2.)], [c(2., 2.), c(6., 0.)]]);
+    let expected = arr2(&[[c(1., 1.), c(2., 0.)], [c(2., -1.), c(0., 1.)]]);
+    let rhs = arr2(&[[c(6., -2.), c(10., 2.)], [c(12., -2.), c(4., 10.)]]);
+    let mut work = NdarrayWorkspace::portable();
+    for triangle in [Triangle::Lower, Triangle::Upper] {
+        let mut factor = layout(&a, true);
+        work.potrf(triangle, factor.view_mut()).unwrap();
+        for column_major in [false, true] {
+            let mut b = layout(&rhs, column_major);
+            work.potrs(triangle, factor.view(), b.view_mut()).unwrap();
+            for (&actual, &expected) in b.iter().zip(expected.iter()) {
+                let error = actual - expected;
+                assert!(error.re.hypot(error.im) < 1e-12);
+            }
+        }
+        factor[(0, 0)] = c(0., 0.);
+        let mut b = rhs.clone();
+        assert_eq!(
+            work.potrs(triangle, factor.view(), b.view_mut()),
+            Err(NdarrayError::Lapack(
+                blas_rust::lapack::LapackError::NotPositiveDefinite { index: 0 }
+            ))
+        );
+        assert_eq!(b, rhs);
+    }
+}
+
+#[test]
+fn array_products_and_owned_solves_can_be_composed() {
+    let a = layout(&arr2(&[[2.0_f64, 0.], [1., 3.]]), true);
+    let x = arr2(&[[1., 2.], [3., 4.]]);
+    let mut work = NdarrayWorkspace::portable();
+    let b = work.matmul(a.view(), x.view()).unwrap();
+    let x_reversed = work.solve(a.view(), b.slice(s![.., ..;-1])).unwrap();
+    assert_eq!(x_reversed, x.slice(s![.., ..;-1]));
+    assert_eq!(
+        work.solve(a.view(), b.slice(s![..1, ..])),
+        Err(NdarrayError::Lapack(
+            blas_rust::lapack::LapackError::RhsRowMismatch {
+                expected: 2,
+                actual: 1,
+            }
+        ))
+    );
+}
+
+#[test]
 fn qr_and_least_squares_work_on_borrowed_view_outputs() {
     let mut workspace = NdarrayWorkspace::portable().with_copy_policy(CopyPolicy::Allow);
     let matrix = arr2(&[[1., 0.], [0., 1.], [1., 1.]]);

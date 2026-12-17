@@ -1,7 +1,10 @@
 //! Checked row-major matrix views and shared matrix-operation options.
 
+mod banded;
 mod kernels;
 
+pub use banded::BandedMatrixRef;
+pub(crate) use banded::{band_bounds, band_index};
 pub(crate) use kernels::{
     four_row_dot, matrix_dot, matrix_dot_adjoint, try_gemv_transposed, try_packed_gemm,
     try_packed_symm, use_tiled_triangular_left,

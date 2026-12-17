@@ -244,6 +244,20 @@ impl<T: MatrixScalar> ReflectorWork<T> {
 pub enum LapackError {
     /// The operand shapes are incompatible.
     ShapeMismatch,
+    /// A coefficient matrix for a square solve is rectangular.
+    NonSquare {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The right-hand-side matrix has the wrong number of rows.
+    RhsRowMismatch {
+        /// Rows required by the coefficient matrix.
+        expected: usize,
+        /// Supplied rows.
+        actual: usize,
+    },
     /// The pivot buffer does not have the required length.
     PivotLengthMismatch {
         /// Number of pivots required by the matrix shape.
@@ -299,6 +313,10 @@ impl fmt::Display for LapackError {
                 f.write_str("rank tolerance must be finite and between zero and one")
             }
             Self::ShapeMismatch => f.write_str("matrix shapes are incompatible"),
+            Self::NonSquare { rows, cols } => write!(f, "A must be square, got {rows} × {cols}"),
+            Self::RhsRowMismatch { expected, actual } => {
+                write!(f, "B must have {expected} rows to match A, got {actual}")
+            }
             Self::PivotLengthMismatch { expected, actual } => {
                 write!(f, "expected {expected} pivots, got {actual}")
             }
@@ -325,10 +343,7 @@ fn check_pivot_length(expected: usize, actual: usize) -> Result<(), LapackError>
     Ok(())
 }
 
-pub(crate) fn check_solve_shapes(
-    (rows, cols): (usize, usize),
-    rhs_rows: usize,
-) -> Result<(), LapackError> {
+fn check_solve_shapes((rows, cols): (usize, usize), rhs_rows: usize) -> Result<(), LapackError> {
     if rows != cols || rows != rhs_rows {
         return Err(LapackError::ShapeMismatch);
     }

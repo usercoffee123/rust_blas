@@ -31,5 +31,7 @@ blas-rust-metal = { path = "../sources/${metal_archive[0]##*/}" }
 blas-rust-sme = { path = "../sources/${sme_archive[0]##*/}" }
 MANIFEST
 
+# Resolve the extracted sources before checking that the consumer builds locked.
+cargo metadata --format-version 1 --manifest-path "$scratch/consumer/Cargo.toml" >/dev/null
 cargo run --locked --release --target-dir "$scratch/target" \
   --manifest-path "$scratch/consumer/Cargo.toml" "$@"

@@ -30,11 +30,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | To do this | Use this |
 | --- | --- |
 | Compute a dot product or norm | `x.dot(&y)?` or `x.norm()` with the `Vector` trait |
-| Multiply into a new vector or matrix | `a.mul_vec(&x)?` or `a.mul_mat(b)?` |
+| Multiply into a new vector or matrix | `a.mul_vec(&x)?` or `linalg::matmul(a, b)?` |
 | Multiply into a buffer you already have | `a.mul_vec_into(&x, &mut y)?` or `a.mul_mat_into(b, &mut c)?` |
 | Multiply with transpose or scaling | `mul_vec_into_with` and `GemvOptions`, or `mul_mat_into_with` and `GemmOptions` |
 | Solve a square system | [`linalg::solve(a, b)?`](#solve-a-square-system) |
 | Solve repeatedly with the same A | [`linalg::lu_factor(a)?` and `lu.solve(b)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
+| Multiply and solve with the same banded matrix | [`BandedMatrixRef` and `linalg::banded_lu_factor(a)?`](LAPACK.md#structured-and-expert-solves) |
 | Fit least squares or compute a thin SVD | [`linalg::least_squares(a, b)?` or `linalg::svd(a)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
 | Reuse GEMM scratch or select acceleration | [`GemmWorkspace`](#reuse-a-workspace-for-gemm) |
 | Use `ndarray` views | [`NdarrayWorkspace`](#use-blas-and-lapack-with-ndarray) |
@@ -85,6 +86,9 @@ output under BLAS GEMV rules.
 Pass a square `n × n` coefficient matrix and an `n × nrhs` matrix with one
 right-hand side per column. The returned matrix has shape `(n, nrhs)` and
 owns its row-major elements. Both inputs are borrowed read-only.
+Pass an owned result to another operation with `as_ref()` or borrow it as
+an output with `as_mut()`. `linalg::Matrix::from_vec` takes ownership of an
+existing row-major buffer and checks its length against the shape.
 
 ```rust
 use blas_rust::{linalg, MatrixRef};
@@ -98,6 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Use `LinearAlgebraWorkspace::solve(a, b)` to reuse factorization scratch
+and share the workspace's CPU backend across solves.
 
 ## Reuse a factor, fit least squares, or compute an SVD
 
@@ -231,30 +238,27 @@ solve systems, and compute least-squares solutions and decompositions.
 # fn main() {}
 # #[cfg(feature = "ndarray")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use blas_rust::{ndarray_adapter::NdarrayWorkspace, Transpose};
+    use blas_rust::ndarray_adapter::NdarrayWorkspace;
     use ndarray::array;
 
     let mut work = NdarrayWorkspace::portable();
-    let a = array![[4.0_f64, 1.0], [1.0, 3.0]];
-    let mut product = ndarray::Array2::zeros((2, 2));
-    work.mul_mat_into(a.view(), a.view(), product.view_mut())?;
-
-    let mut factors = a;
-    let mut pivots = [0; 2];
-    work.getrf(factors.view_mut(), &mut pivots)?;
-    for mut rhs in [array![[6.0], [7.0]], array![[9.0], [5.0]]] {
-        work.getrs(Transpose::None, factors.view(), &pivots, rhs.view_mut())?;
-    }
+    let a = array![[2.0_f64, 1.0], [1.0, 3.0]];
+    let b = work.matmul(a.view(), array![[1.0], [2.0]].view())?;
+    let x = work.solve(a.view(), b.view())?;
+    assert_eq!(x, array![[1.0], [2.0]]);
     Ok(())
 }
 ```
 
-The default `CopyPolicy::Reject` requires a layout the adapter can borrow directly.
+The owned `solve` copies A into its factors and B into its result in any
+array layout. For the buffer-based routines and matrix multiplication,
+the default `CopyPolicy::Reject` requires a layout the adapter can borrow directly.
 Compact row-major matrices are borrowed for both BLAS and LAPACK. GEMM
 also borrows compact column-major and transposed views when it can express
 the requested operation using the underlying matrix views. `potrf` can
-borrow compact column-major inputs, and `getrs` and `potrs` can borrow
-compact column-major right-hand sides column by column. For layouts that
+borrow compact column-major inputs, and `potrs` can reuse those factors
+for real and complex matrices. `getrs` and `potrs` can borrow compact
+column-major right-hand sides column by column. For layouts that
 require packing, such as many sliced views and column-major inputs to
 `getrf`, `geqrf`, and `gesvd`, use
 `work.with_copy_policy(CopyPolicy::Allow)`. The workspace reuses its
@@ -296,6 +300,7 @@ cargo bench --bench level3
 | Vector operations and strides | [Vector traits](src/vector.rs), [strided views](src/strided.rs) | [Level 1](tests/level1.rs) |
 | Matrix views and shape checks | [Views](src/matrix.rs), [checked options](src/ops.rs) | [Matrix views](tests/matrix.rs), [convenience methods](tests/ergonomics.rs) |
 | Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [SME](backends/sme), [Metal](backends/metal) | [Level 3](tests/level3.rs) |
+| Structured matrices | [Level 2 symmetric](src/level2/symmetric.rs), [Level 2 triangular](src/level2/triangular.rs), [Level 3 symmetric](src/level3/symmetric.rs), [rank updates](src/level3/rank_update.rs) | [Level 2](tests/level2.rs), [Level 3](tests/level3.rs) |
 | Solves and decompositions | [Dense API](src/linalg/dense.rs), [LU](src/lapack/lu.rs), [Cholesky](src/lapack/cholesky.rs), [LAPACK index](src/lapack.rs) | [Dense API](tests/linalg.rs), [LAPACK](tests/lapack.rs) |
 | Array layouts and packing | [ndarray adapter](src/ndarray_adapter.rs) | [Adapter tests](tests/ndarray_adapter.rs) |
 

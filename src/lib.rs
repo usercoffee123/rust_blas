@@ -6,9 +6,10 @@
 //! | Task | Start with |
 //! | --- | --- |
 //! | Dot product or norm | [`Vector::dot`], [`Vector::norm`] |
-//! | Matrix multiplication | [`MatrixRef::mul_mat`] or [`MatrixRef::mul_mat_into`] |
+//! | Matrix multiplication | [`linalg::matmul`] or [`MatrixRef::mul_mat_into`] |
 //! | Solve a square system | [`linalg::solve`] |
 //! | Solve repeatedly with the same matrix | [`linalg::lu_factor`] |
+//! | Multiply and solve a banded system | [`BandedMatrixRef`], [`linalg::banded_lu_factor`] |
 //! | Fit a least-squares solution | [`linalg::least_squares`] |
 //! | Compute a thin SVD | [`linalg::svd`] |
 //! | Reuse GEMM buffers and select a backend | [`GemmWorkspace`] |
@@ -67,8 +68,8 @@ use complex::{c, z};
 pub use complex::{Complex32, Complex64};
 pub use linalg::LinearAlgebraWorkspace;
 pub use matrix::{
-    Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side, Transpose,
-    Triangle,
+    BandedMatrixRef, Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side,
+    Transpose, Triangle,
 };
 #[cfg(feature = "metal")]
 pub use metal::{MetalGemmBackend, MetalRhs, MetalWorkspace};

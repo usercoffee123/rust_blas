@@ -34,6 +34,9 @@ jobs:
       - run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
       - if: runner.os == 'macOS'
         run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml --features native
+      - run: scripts/check-packaged-ndarray.sh
+      - if: runner.os == 'macOS'
+        run: scripts/check-packaged-ndarray.sh --features native
       - run: cargo bench --locked --features ndarray --bench ndarray_workflow --no-run
 
   reference-blas:

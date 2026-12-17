@@ -1,15 +1,20 @@
 //! Dense solves, decompositions, and reusable workspaces.
 //!
-//! Use [`solve`] for a square system and [`lu_factor`] to solve several
+//! Use [`matmul`] for a matrix product that retains its shape. Use [`solve`]
+//! for a square system and [`lu_factor`] to solve several
 //! systems with the same coefficient matrix. Use [`least_squares`] for
 //! a rectangular or rank-deficient system and [`svd`] for a thin singular
 //! value decomposition. These functions borrow the inputs and return owned
 //! results. [`LinearAlgebraWorkspace`] reuses scratch and accepts output
 //! buffers for the underlying [`crate::lapack`] routines.
 
+mod banded;
 mod dense;
 
-pub use dense::{least_squares, lu_factor, solve, svd, LeastSquares, Lu, Matrix, Svd};
+pub use banded::{banded_lu_factor, BandedLu};
+pub use dense::{least_squares, lu_factor, matmul, solve, svd, LeastSquares, Lu, Matrix, Svd};
+#[cfg(feature = "ndarray")]
+pub(crate) use dense::{check_solve_inputs, solve_owned};
 
 use std::any::Any;
 

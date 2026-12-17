@@ -4,8 +4,8 @@
 
 Status as of December 13, 2026. The `ndarray` adapter, reusable workspace,
 downstream example, and first workflow benchmark are committed and pushed in
-`2364bd6` on `optimize/m4-fp32-gemm`. The comparison and Cargo packaging changes
-below are local and uncommitted. No benchmark or profiling jobs are running.
+`2364bd6` on `optimize/m4-fp32-gemm`. The figures below record the first
+workflow comparison on Apple M4.
 
 ### Completed locally
 
@@ -57,12 +57,9 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
 
 ### Remaining work
 
-- [ ] Finish the [packaged consumer check](scripts/check-packaged-ndarray.sh).
-  Cargo creates all three archives. The extracted consumer currently fails
-  under `--locked` because its copied lockfile describes the checkout
-  dependencies and Cargo needs to resolve the temporary archive patches.
-  Resolve the temporary manifest, then verify portable and native builds from
-  the archives and wire the check into macOS and Linux CI.
+- [x] Resolve the extracted sources before the locked
+  [packaged consumer check](scripts/check-packaged-ndarray.sh). CI runs the
+  portable check on macOS and Linux and the native check on macOS.
 - [ ] Run the paired benchmark repeatedly on the Mac with both preferred and
   portable Rust policies. Add `--portable` after `--compare` to force portable
   Rust. Only the first preferred-CPU comparison has run so far.

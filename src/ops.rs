@@ -161,17 +161,23 @@ impl GemmSize {
     }
 
     #[inline]
-    pub(crate) fn check_output(
-        self,
-        b_rows: usize,
-        actual: (usize, usize),
-    ) -> Result<(), OperationError> {
+    pub(crate) fn check_inner(self, b_rows: usize) -> Result<(), OperationError> {
         if self.k != b_rows {
             return Err(OperationError::InnerDimension {
                 a_cols: self.k,
                 b_rows,
             });
         }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn check_output(
+        self,
+        b_rows: usize,
+        actual: (usize, usize),
+    ) -> Result<(), OperationError> {
+        self.check_inner(b_rows)?;
         let expected = (self.m, self.n);
         if expected != actual {
             return Err(OperationError::OutputShape { expected, actual });

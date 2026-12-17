@@ -136,7 +136,11 @@ regular. Singular pencils and failed reductions return an error.
 
 Tridiagonal LU accepts the two off-diagonals and the diagonal as separate
 slices. Reusable factors include a second superdiagonal and zero-based
-row pivots. Expanded band storage uses one Rust row per original matrix
+row pivots. Use `BandedMatrixRef` for a band stored by logical row. You
+can multiply with the view and pass it to `linalg::banded_lu_factor` to
+convert its layout and retain the factors for multiple solves.
+
+The low-level expanded band storage uses one Rust row per original matrix
 column, with `2 * lower + upper + 1` slots and the diagonal in slot
 `lower + upper`. The extra slots store fill from pivoting.
 
