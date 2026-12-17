@@ -35,7 +35,7 @@ fn pack_symmetric_row<T: Copy>(
 }
 
 macro_rules! packed_gemm {
-    ($gemm:ident, $packed:ident, $kernel:ident, $madd:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
+    ($(#[$attr:meta])* $gemm:ident, $packed:ident, $kernel:ident, $madd:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
         #[inline(always)]
         fn $madd(a: $scalar, b: $vec, sum: $vec) -> $vec {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -72,6 +72,7 @@ macro_rules! packed_gemm {
             *acc = sums;
         }
 
+        $(#[$attr])*
         pub(crate) fn $gemm(
             alpha: $scalar,
             a: MatrixRef<'_, $scalar>,
@@ -264,7 +265,97 @@ macro_rules! packed_gemm {
 // Keep the larger FP32 transpose cutoff for targets without the AArch64
 // fused microkernel, where lower setup cost can offset slower compute.
 packed_gemm!(gemm_f32, packed_f32, kernel_f32, madd_f32, f32, f32x4, 4, 128);
-packed_gemm!(gemm_f64, packed_f64, kernel_f64, madd_f64, f64, f64x2, 2, 64);
+// Keep the packed scratch frame out of the tiny-product fast path.
+packed_gemm!(
+    #[cfg_attr(all(target_arch = "aarch64", target_feature = "neon"), inline(never))]
+    packed_gemm_f64,
+    packed_f64,
+    kernel_f64,
+    madd_f64,
+    f64,
+    f64x2,
+    2,
+    64
+);
+
+pub(crate) fn gemm_f64(
+    alpha: f64,
+    a: MatrixRef<'_, f64>,
+    ta: Transpose,
+    b: MatrixRef<'_, f64>,
+    tb: Transpose,
+    beta: f64,
+    c: &mut MatrixMut<'_, f64>,
+) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if ta == Transpose::None && tb == Transpose::None && direct_gemm_f64(alpha, a, b, beta, c) {
+        return true;
+    }
+    packed_gemm_f64(alpha, a, ta, b, tb, beta, c)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn direct_gemm_f64(
+    alpha: f64,
+    a: MatrixRef<'_, f64>,
+    b: MatrixRef<'_, f64>,
+    beta: f64,
+    c: &mut MatrixMut<'_, f64>,
+) -> bool {
+    const MR: usize = 4;
+    const NR: usize = 8;
+    let (m, n) = c.shape();
+    let k = a.cols();
+    if !(MR..=32).contains(&m) || !(NR..=32).contains(&n) || k > 32 || m % MR != 0 || n % NR != 0 {
+        return false;
+    }
+    let Some(b) = b.contiguous_data() else {
+        return false;
+    };
+    // Stream B straight from its rows. Keeping a complete tile in registers
+    // avoids both operand packing and writes to product scratch.
+    for i in (0..m).step_by(MR) {
+        let a = [a.row(i), a.row(i + 1), a.row(i + 2), a.row(i + 3)];
+        for j in (0..n).step_by(NR) {
+            let mut tile = [[f64x2::ZERO; 4]; MR];
+            for (p, row) in b.chunks_exact(n).enumerate() {
+                let (pairs, _) = row[j..j + NR].as_chunks::<2>();
+                let rhs = [
+                    f64x2::new(pairs[0]),
+                    f64x2::new(pairs[1]),
+                    f64x2::new(pairs[2]),
+                    f64x2::new(pairs[3]),
+                ];
+                for (lhs, sums) in a.iter().zip(&mut tile) {
+                    let x = lhs[p];
+                    for (sum, y) in sums.iter_mut().zip(rhs) {
+                        *sum = madd_f64(x, y, *sum);
+                    }
+                }
+            }
+            for (r, sums) in tile.iter().enumerate() {
+                let (out, _) = c.row_mut(i + r)[j..j + NR].as_chunks_mut::<2>();
+                if alpha == 1.0 && beta == 0.0 {
+                    for (dst, &sum) in out.iter_mut().zip(sums) {
+                        *dst = sum.to_array();
+                    }
+                } else {
+                    let alpha = f64x2::splat(alpha);
+                    let scale = f64x2::splat(beta);
+                    for (dst, &sum) in out.iter_mut().zip(sums) {
+                        let product = alpha * sum;
+                        *dst = if beta == 0.0 {
+                            product.to_array()
+                        } else {
+                            (product + scale * f64x2::new(*dst)).to_array()
+                        };
+                    }
+                }
+            }
+        }
+    }
+    true
+}
 
 pub(crate) fn symm_f64(
     alpha: f64,
@@ -314,7 +405,41 @@ fn transpose_complex<T: MatrixScalar>(input: MatrixRef<'_, T>, conj: bool) -> Op
 // Complex GEMM. Pack a short RHS panel into separate
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
-    ($name:ident, $madd:ident, $complex:ident, $vec:ident, $lanes:literal) => {
+    ($name:ident, $kernel:ident, $madd:ident, $complex:ident, $real:ty, $vec:ident, $lanes:literal) => {
+        #[inline(always)]
+        fn $kernel<const MR: usize, const FUSE_SUM: bool>(
+            a: &[[crate::$complex; MR]],
+            b: &[[$vec; 4]],
+            sums: &mut [[$vec; 4]; MR],
+        ) {
+            let mut tile = *sums;
+            for (left, &[br0, bi0, br1, bi1]) in a.iter().zip(b) {
+                for (&left, [re0, im0, re1, im1]) in left.iter().zip(&mut tile) {
+                    let ar = $vec::splat(left.re);
+                    if FUSE_SUM {
+                        *re0 = $madd(-left.im, bi0, $madd(left.re, br0, *re0));
+                        *im0 = $madd(left.im, br0, $madd(left.re, bi0, *im0));
+                        *re1 = $madd(-left.im, bi1, $madd(left.re, br1, *re1));
+                        *im1 = $madd(left.im, br1, $madd(left.re, bi1, *im1));
+                    } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+                        // Fuse within each product so its two terms can cancel
+                        // before they reach the running sum.
+                        *re0 += $madd(-left.im, bi0, ar * br0);
+                        *im0 += $madd(left.im, br0, ar * bi0);
+                        *re1 += $madd(-left.im, bi1, ar * br1);
+                        *im1 += $madd(left.im, br1, ar * bi1);
+                    } else {
+                        let ai = $vec::splat(left.im);
+                        *re0 += ar * br0 - ai * bi0;
+                        *im0 += ar * bi0 + ai * br0;
+                        *re1 += ar * br1 - ai * bi1;
+                        *im1 += ar * bi1 + ai * br1;
+                    }
+                }
+            }
+            *sums = tile;
+        }
+
         pub(crate) fn $name<const KC: usize>(
             alpha: crate::$complex,
             a: MatrixRef<'_, crate::$complex>,
@@ -325,7 +450,8 @@ macro_rules! packed_complex_gemm {
             c: &mut MatrixMut<'_, crate::$complex>,
         ) -> bool {
             use crate::$complex;
-            const MR: usize = 32;
+            const MR: usize = 4;
+            const ROW_TILES: usize = 8;
             const NR: usize = 2 * $lanes;
             let (m, n) = (c.rows(), c.cols());
             let k = if ta == Transpose::None {
@@ -334,8 +460,9 @@ macro_rules! packed_complex_gemm {
                 a.rows()
             };
             let fused = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
-            let min_rows = if fused { 32 } else { 64 };
-            if m < min_rows || k < 32 || n < 32 {
+            let min_rows = if fused { 16 } else { 64 };
+            let min_cols = if fused { 16 } else { 32 };
+            if m < min_rows || k < min_cols || n < min_cols {
                 return false;
             }
             // The fused kernel can cover the cost of packing smaller products.
@@ -354,9 +481,40 @@ macro_rules! packed_complex_gemm {
                 MatrixRef::new(&a_storage, m, k).expect("transposed shape")
             };
             let zero = $complex::new(0.0, 0.0);
+            // A finite component bound leaves room to accumulate both
+            // terms directly. Allow cancellation within each product for
+            // extreme or non-finite operands.
+            let bound = (<$real>::MAX / (8. * k as $real)).sqrt();
+            let within_bound = |view: MatrixRef<'_, $complex>| {
+                (0..view.rows()).all(|r| {
+                    view.row(r).iter().fold(true, |within, z| {
+                        within & (z.re.abs() <= bound) & (z.im.abs() <= bound)
+                    })
+                })
+            };
+            let min_fused_depth = if $lanes == 4 { 64 } else { 32 };
+            let fuse_sum = fused && k >= min_fused_depth && within_bound(a) && within_bound(b);
+            let pack_left = |r: usize, p: usize, panel: &mut [[$complex; MR]]| {
+                let depth = panel.len();
+                for i in 0..(m - r).min(MR) {
+                    for (values, &value) in panel.iter_mut().zip(&a.row(r + i)[p..p + depth]) {
+                        values[i] = value;
+                    }
+                }
+            };
+            let mut left = Vec::new();
+            let left_elements = m.div_ceil(MR).saturating_mul(k);
+            if left_elements <= 16 * 1024 * 1024 / size_of::<[$complex; MR]>()
+                && left.try_reserve_exact(left_elements).is_ok()
+            {
+                left.resize(left_elements, [zero; MR]);
+                for (r, panel) in left.chunks_exact_mut(k).enumerate() {
+                    pack_left(r * MR, 0, panel);
+                }
+            }
             let mut packed = [[$vec::ZERO; 4]; KC];
             let mut cached = Vec::new();
-            if k > KC && m >= 2 * MR && k <= 16 * KC {
+            if k > KC && m >= 2 * MR * ROW_TILES && k <= 16 * KC {
                 let panels = k.div_ceil(KC);
                 if cached.try_reserve_exact(panels).is_ok() {
                     cached.resize(panels, packed);
@@ -364,9 +522,10 @@ macro_rules! packed_complex_gemm {
             }
             for j in (0..n).step_by(NR) {
                 let cols = (n - j).min(NR);
-                for i in (0..m).step_by(MR) {
-                    let rows = (m - i).min(MR);
-                    let mut tile = [[$vec::ZERO; 4]; MR];
+                for i in (0..m).step_by(MR * ROW_TILES) {
+                    let rows = (m - i).min(MR * ROW_TILES);
+                    let mut tile = [[[$vec::ZERO; 4]; MR]; ROW_TILES];
+                    let tile = &mut tile[..rows.div_ceil(MR)];
                     for p in (0..k).step_by(KC) {
                         let depth = (k - p).min(KC);
                         let reuse = !cached.is_empty();
@@ -420,31 +579,26 @@ macro_rules! packed_complex_gemm {
                                 ];
                             }
                         }
-                        for (r, acc) in tile[..rows].iter_mut().enumerate() {
-                            let lhs = &a.row(i + r)[p..p + depth];
-                            let [mut re0, mut im0, mut re1, mut im1] = *acc;
-                            for (&left, &[br0, bi0, br1, bi1]) in lhs.iter().zip(panel.iter()) {
-                                let ar = $vec::splat(left.re);
-                                if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
-                                    // Fuse within each complex product, not
-                                    // across the running sum. Its two terms
-                                    // can cancel before reaching the sum.
-                                    re0 += $madd(-left.im, bi0, ar * br0);
-                                    im0 += $madd(left.im, br0, ar * bi0);
-                                    re1 += $madd(-left.im, bi1, ar * br1);
-                                    im1 += $madd(left.im, br1, ar * bi1);
-                                } else {
-                                    let ai = $vec::splat(left.im);
-                                    re0 += ar * br0 - ai * bi0;
-                                    im0 += ar * bi0 + ai * br0;
-                                    re1 += ar * br1 - ai * bi1;
-                                    im1 += ar * bi1 + ai * br1;
-                                }
+                        for (r, acc) in tile.iter_mut().enumerate() {
+                            let row = i + r * MR;
+                            let scratch;
+                            let lhs = if left.is_empty() {
+                                let mut data = [[zero; MR]; KC];
+                                pack_left(row, p, &mut data[..depth]);
+                                scratch = data;
+                                &scratch[..depth]
+                            } else {
+                                let offset = row / MR * k + p;
+                                &left[offset..offset + depth]
+                            };
+                            if fuse_sum {
+                                $kernel::<MR, true>(lhs, panel, acc);
+                            } else {
+                                $kernel::<MR, false>(lhs, panel, acc);
                             }
-                            *acc = [re0, im0, re1, im1];
                         }
                     }
-                    for (r, &[re0, im0, re1, im1]) in tile[..rows].iter().enumerate() {
+                    for (r, &[re0, im0, re1, im1]) in tile.iter().flatten().take(rows).enumerate() {
                         let re = [re0.to_array(), re1.to_array()];
                         let im = [im0.to_array(), im1.to_array()];
                         let product = |s: usize| {
@@ -472,5 +626,5 @@ macro_rules! packed_complex_gemm {
     };
 }
 
-packed_complex_gemm!(gemm_c32, madd_f32, Complex32, f32x4, 4);
-packed_complex_gemm!(gemm_c64, madd_f64, Complex64, f64x2, 2);
+packed_complex_gemm!(gemm_c32, kernel_c32, madd_f32, Complex32, f32, f32x4, 4);
+packed_complex_gemm!(gemm_c64, kernel_c64, madd_f64, Complex64, f64, f64x2, 2);

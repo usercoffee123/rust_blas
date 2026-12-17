@@ -263,6 +263,118 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(super) fn try_s_rank_k(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        out: &mut MatrixMut<'_, f32>,
+        options: crate::ops::RankKOptions<f32>,
+    ) -> bool {
+        let (n, k) = a.op_shape(options.op);
+        if n < 64
+            || k < 48
+            || options.alpha == 0.
+            || !options.alpha.is_finite()
+            || !options.beta.is_finite()
+            || !self.sme.supports_cgemm()
+        {
+            return false;
+        }
+        let Some(padded) = n.checked_next_multiple_of(32) else {
+            return false;
+        };
+        const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        let (Some(packed_len), Some(product_len)) = (
+            padded.checked_mul(k).filter(|&len| len <= MAX_ELEMENTS),
+            padded
+                .checked_mul(padded)
+                .filter(|&len| len <= MAX_ELEMENTS),
+        ) else {
+            return false;
+        };
+        let Some(a) = stage_f32(a, options.op, &mut self.input_a_f32) else {
+            return false;
+        };
+        let bound = (f32::MAX / (2. * k as f32)).sqrt();
+        if !a.iter().fold(true, |within, x| within & (x.abs() <= bound))
+            || !grow(&mut self.a_f32, packed_len)
+            || !grow(&mut self.product_f32, product_len)
+        {
+            return false;
+        }
+        let product = &mut self.product_f32[..product_len];
+        if !self
+            .sme
+            .try_ssyrk(
+                n,
+                k,
+                a,
+                &mut self.a_f32[..packed_len],
+                product,
+                options.triangle == crate::Triangle::Upper,
+            )
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        copy_rank_triangle(out, product, padded, options);
+        true
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(super) fn try_d_rank_k(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        out: &mut MatrixMut<'_, f64>,
+        options: crate::ops::RankKOptions<f64>,
+    ) -> bool {
+        let (n, k) = a.op_shape(options.op);
+        let size = GemmSize { m: n, n, k };
+        if n >= 128
+            || k > 1024
+            || !self.supports_f64(size)
+            || options.alpha == 0.
+            || !options.alpha.is_finite()
+            || !options.beta.is_finite()
+        {
+            return false;
+        }
+        let bound = (f64::MAX / (2. * k as f64)).sqrt();
+        if (0..a.rows()).any(|i| {
+            !a.row(i)
+                .iter()
+                .fold(true, |within, x| within & (x.abs() <= bound))
+        }) || !grow(&mut self.product_f64, n * n)
+        {
+            return false;
+        }
+        let (op_a, op_b) = if options.op == Transpose::None {
+            (Transpose::None, Transpose::Transpose)
+        } else {
+            (Transpose::Transpose, Transpose::None)
+        };
+        // An unscaled overwrite does not use the GEMM epilogue scratch.
+        let mut product = std::mem::take(&mut self.product_f64);
+        let mut temporary =
+            MatrixMut::new(&mut product[..n * n], n, n).expect("rank product shape");
+        let used = self.try_f64(
+            size,
+            a,
+            a,
+            &mut temporary,
+            GemmOptions {
+                op_a,
+                op_b,
+                ..GemmOptions::default()
+            },
+        );
+        if used {
+            copy_rank_triangle(out, &product[..n * n], n, options);
+        }
+        self.product_f64 = product;
+        used
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     fn supports_f64(&self, size: GemmSize) -> bool {
         self.sme.supports_f64_gemm() && min_dim(size) >= 32
     }
@@ -388,6 +500,30 @@ impl AppleGemm {
             }
         }
         run(alpha, beta, out.backing_slice_mut(), ldc)
+    }
+}
+
+#[cfg(feature = "sme2-gemm")]
+fn copy_rank_triangle<T: crate::MatrixScalar>(
+    out: &mut MatrixMut<'_, T>,
+    product: &[T],
+    stride: usize,
+    options: crate::ops::RankKOptions<T>,
+) {
+    let n = out.rows();
+    for (i, source) in product.chunks_exact(stride).take(n).enumerate() {
+        let range = crate::level3::triangle_columns(options.triangle, i, n);
+        let source = &source[range.clone()];
+        let target = &mut out.row_mut(i)[range];
+        if options.beta == T::zero() {
+            for (dst, &value) in target.iter_mut().zip(source) {
+                *dst = options.alpha * value;
+            }
+        } else {
+            for (dst, &value) in target.iter_mut().zip(source) {
+                *dst = options.alpha * value + options.beta * *dst;
+            }
+        }
     }
 }
 

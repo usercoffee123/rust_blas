@@ -259,6 +259,42 @@ void sme2_sgemm_tile(size_t k, size_t ldb, size_t ldc, const float *a,
     }
 }
 
+// Small dense products can pack A and compute in one streaming region.
+// Retain the established depth-major panel layout for the masked edges.
+__attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
+int blas_rust_sme_compact_f32(size_t m, size_t n, size_t k, const float *a,
+                             const float *b, float *c, float *packed) {
+    const size_t lanes = 16;
+    if (svcntsw() != lanes)
+        return 0;
+    const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
+    for (size_t i = 0; i < m; i += A_PANEL_ROWS) {
+        const size_t rows = m - i < A_PANEL_ROWS ? m - i : A_PANEL_ROWS;
+        float *panel = packed + i*k;
+        const svbool_t top = svwhilelt_b32_u64(0, rows);
+        const svbool_t bottom = svwhilelt_b32_u64(lanes, rows);
+        for (size_t p = 0; p < k; p += lanes) {
+            const svbool_t depth = svwhilelt_b32_u64(p, k);
+            for (size_t r = 0; r < rows && r < lanes; ++r)
+                svld1_hor_za32(0, r, depth, a + (i+r)*k + p);
+            for (size_t r = lanes; r < rows; ++r)
+                svld1_hor_za32(1, r - lanes, depth, a + (i+r)*k + p);
+            for (size_t q = 0; q < lanes && p + q < k; ++q) {
+                float *out = panel + (p+q)*rows;
+                svst1_ver_za32(0, q, top, out);
+                if (rows > lanes)
+                    svst1_ver_za32(1, q, bottom, out + lanes);
+            }
+        }
+        if (rows == A_PANEL_ROWS)
+            for (size_t j = 0; j < full_n; j += A_PANEL_ROWS)
+                sme2_sgemm_tile(k, n, n, panel, b + j, c + i*n + j, 0, NULL);
+    }
+    if (m % A_PANEL_ROWS || n % A_PANEL_ROWS)
+        sme_sgemm_impl(m, n, k, packed, b, c, 1, n, 0);
+    return 1;
+}
+
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
 static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
                                  const float *b, float *c, size_t start,
@@ -273,6 +309,41 @@ static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
             }
         }
     }
+}
+
+__attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
+static void sme2_ssyrk_tiles(size_t padded, size_t k, const float *a, float *c,
+                             int upper) {
+    for (size_t i = 0; i < padded; i += A_PANEL_ROWS) {
+        const size_t start = upper ? i : 0;
+        const size_t end = upper ? padded : i + A_PANEL_ROWS;
+        for (size_t j = start; j < end; j += A_PANEL_ROWS)
+            sme2_sgemm_tile(k, A_PANEL_ROWS, padded, a + i*k, a + j*k,
+                           c + i*padded + j, 1, NULL);
+    }
+}
+
+// A^T uses the same panel layout as B. Pack A once and visit only the
+// selected triangular tiles. Pad the final panel so the full-tile kernel
+// can also handle orders that are not multiples of the panel width.
+int blas_rust_ssyrk(size_t n, size_t k, const float *a, float *packed,
+                    float *product, int upper) {
+    if (!sme_grouped_available())
+        return 0;
+    const size_t full = n / A_PANEL_ROWS * A_PANEL_ROWS;
+    blas_rust_sme_pack_a(full, k, a, packed);
+    if (full < n) {
+        for (size_t p = 0; p < k; ++p) {
+            float *panel_row = packed + full*k + p*A_PANEL_ROWS;
+            for (size_t i = 0; i < n - full; ++i)
+                panel_row[i] = a[(full + i)*k + p];
+            for (size_t i = n - full; i < A_PANEL_ROWS; ++i)
+                panel_row[i] = 0.0f;
+        }
+    }
+    const size_t padded = full == n ? n : full + A_PANEL_ROWS;
+    sme2_ssyrk_tiles(padded, k, packed, product, upper);
+    return 1;
 }
 
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming

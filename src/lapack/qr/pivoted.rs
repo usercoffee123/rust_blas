@@ -1,9 +1,9 @@
 //! Column-pivoted QR and minimum-norm least squares.
 
 use super::{
-    apply, block_workspace, factor, factor_step, fill_zero, rescale_solution, restore_r,
-    scale_for_solve, solve_triangle, subview, workspace, LapackError, LapackReal, MatrixMut,
-    MatrixRef, Side, Transpose, Triangle,
+    apply, block_workspace, factor, factor_column, factor_step, fill_zero, pack_columns,
+    rescale_solution, restore_r, scale_for_solve, solve_triangle, subview, unpack_columns,
+    workspace, LapackError, LapackReal, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
 use crate::{
     lapack::{qr_views::identity_permutation, swap_rows},
@@ -128,11 +128,19 @@ fn pivot_factor<T: LapackReal>(
     norms: &mut [f64],
 ) {
     let (m, n) = a.shape();
+    let mut storage = Vec::new();
+    let mut packed = (m >= 64 && n >= 8 && m.checked_mul(n).is_some_and(|len| len <= 1 << 20))
+        .then(|| pack_columns(a, &mut storage))
+        .flatten();
     let (current, original) = norms.split_at_mut(n);
     let threshold = T::epsilon().into().sqrt();
     identity_permutation(permutation);
     for (j, norm) in current.iter_mut().enumerate() {
-        *norm = column_norm(a.as_ref(), 0, j, v);
+        *norm = if let Some(columns) = &packed {
+            T::vector_norm(columns.row(j)).into()
+        } else {
+            column_norm(a.as_ref(), 0, j, v)
+        };
     }
     original.copy_from_slice(current);
 
@@ -145,14 +153,22 @@ fn pivot_factor<T: LapackReal>(
             }
         }
         if pivot != k {
-            for i in 0..m {
-                a.row_mut(i).swap(k, pivot);
+            if let Some(columns) = &mut packed {
+                swap_rows(columns, k, pivot);
+            } else {
+                for i in 0..m {
+                    a.row_mut(i).swap(k, pivot);
+                }
             }
             permutation.swap(k, pivot);
             original.swap(k, pivot);
             current.swap(k, pivot);
         }
-        *t = factor_step(a, k, n, v, work);
+        *t = if let Some(columns) = &mut packed {
+            factor_column(columns, k, v)
+        } else {
+            factor_step(a, k, n, v, work)
+        };
         if k + 1 == depth {
             break;
         }
@@ -160,17 +176,25 @@ fn pivot_factor<T: LapackReal>(
             if current[j] == 0. {
                 continue;
             }
-            let removed = a[(k, j)].abs().into() / current[j];
+            let entry = packed.as_ref().map_or_else(|| a[(k, j)], |p| p[(j, k)]);
+            let removed = entry.abs().into() / current[j];
             let remainder = ((1. - removed) * (1. + removed)).max(0.);
             // Recover norms from the live tail when the downdate loses
             // significant digits relative to the last exact norm.
             if remainder * (current[j] / original[j]).powi(2) <= threshold {
-                current[j] = column_norm(a.as_ref(), k + 1, j, v);
+                current[j] = if let Some(columns) = &packed {
+                    T::vector_norm(&columns.row(j)[k + 1..]).into()
+                } else {
+                    column_norm(a.as_ref(), k + 1, j, v)
+                };
                 original[j] = current[j];
             } else {
                 current[j] *= remainder.sqrt();
             }
         }
+    }
+    if let Some(columns) = packed {
+        unpack_columns(a, columns.as_ref());
     }
 }
 

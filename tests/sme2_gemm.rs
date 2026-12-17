@@ -80,7 +80,7 @@ fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
 fn dgemm_all_transposes_and_strides_preserve_padding() {
     let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
     let mut workspace = GemmWorkspace::prefer_sme();
-    for (m, n, k) in [(35, 43, 37), (73, 131, 67), (128, 137, 64)] {
+    for (m, n, k) in [(35, 43, 37), (73, 131, 67), (101, 100, 103), (128, 137, 64)] {
         for op_a in [Transpose::None, Transpose::Transpose] {
             for op_b in [Transpose::None, Transpose::ConjugateTranspose] {
                 let (ar, ac) = if op_a == Transpose::None {
@@ -320,6 +320,31 @@ fn wide_sgemm_reuses_packed_rhs_with_partial_tiles() {
     for (i, row) in out.chunks_exact(n).enumerate() {
         for (j, &value) in row.iter().enumerate() {
             assert_eq!(value, ((i % 5 + 1) * (j % 7 + 1) * k) as f32);
+        }
+    }
+}
+
+#[test]
+fn narrow_sgemm_reloads_full_tiles_across_depth_blocks() {
+    let Some(sme) = Sme::detect().filter(Sme::supports_cgemm) else {
+        return;
+    };
+    let (m, n, k) = (512, 64, 1088);
+    let a: Vec<_> = (0..m)
+        .flat_map(|i| (0..k).map(move |p| ((p + i) % 7) as f32 - 3.))
+        .collect();
+    let b: Vec<_> = (0..k)
+        .flat_map(|p| (0..n).map(move |j| ((p + j) % 11) as f32 - 5.))
+        .collect();
+    let mut scratch = vec![0.; m * k];
+    let mut out = vec![f32::NAN; m * n];
+    sme.mul_into_with_b_scratch(m, n, k, &a, &b, &mut out, &mut scratch, &mut [])
+        .unwrap();
+
+    for (i, row) in out.chunks_exact(n).enumerate() {
+        for (j, &value) in row.iter().enumerate() {
+            let expected: f32 = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
+            assert_eq!(value, expected);
         }
     }
 }

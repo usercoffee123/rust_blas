@@ -700,6 +700,50 @@ fn triangular_transposed_dense<T: MatrixScalar>(
     }
 }
 
+fn triangular_solve_blocked<T: MatrixScalar>(
+    triangle: Triangle,
+    unit: bool,
+    a: MatrixRef<'_, T>,
+    x: &mut [T],
+) {
+    const BLOCK: usize = 32;
+    let n = x.len();
+    let is_upper = upper(triangle);
+    for offset in (0..n).step_by(BLOCK) {
+        let width = (n - offset).min(BLOCK);
+        let start = if is_upper { n - offset - width } else { offset };
+        let end = start + width;
+        // Apply the already solved part as a rectangular matrix-vector
+        // update. The remaining dependencies are within this diagonal block.
+        if offset != 0 {
+            let columns = if is_upper { end..n } else { 0..start };
+            let (pending, known) = if is_upper {
+                let (pending, known) = x.split_at_mut(end);
+                (&mut pending[start..], known)
+            } else {
+                let (known, pending) = x.split_at_mut(start);
+                (&mut pending[..width], known)
+            };
+            gemv_checked(
+                Transpose::None,
+                -T::one(),
+                a.submatrix(start..end, columns),
+                known,
+                T::one(),
+                pending,
+            );
+        }
+        triangular_rows(
+            triangle,
+            Transpose::None,
+            unit,
+            |i| (&a.row(start + i)[start..end], 0, i),
+            &mut x[start..end],
+            true,
+        );
+    }
+}
+
 fn triangular<T: MatrixScalar>(
     triangle: Triangle,
     trans: Transpose,
@@ -724,6 +768,8 @@ fn triangular<T: MatrixScalar>(
         Stored::Dense(data) => {
             if transposed(trans) && n >= 64 {
                 triangular_transposed_dense(triangle, trans, unit, data, x, solve);
+            } else if solve && T::TILED_TRIANGULAR_LEFT && n >= 512 {
+                triangular_solve_blocked(triangle, unit, data, x);
             } else {
                 triangular_rows(triangle, trans, unit, |i| (data.row(i), 0, i), x, solve);
             }

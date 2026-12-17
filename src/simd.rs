@@ -440,19 +440,18 @@ macro_rules! iamax_blocks {
                 } else {
                     first
                 };
-                let top = if cfg!(all(target_arch = "aarch64", target_feature = "neon"))
-                    && lanes.is_nan().any()
-                {
+                // Magnitudes are nonnegative, so the largest bit pattern
+                // identifies the maximum and detects NaNs in one reduction.
+                let bits = lanes.to_array().map(<$real>::to_bits);
+                let bits = bits.into_iter().max().unwrap();
+                let top = if bits > <$real>::INFINITY.to_bits() {
                     chunk
                         .iter()
                         .step_by(STEP)
                         .map(magnitude)
                         .fold(0.0 as $real, <$real>::max)
                 } else {
-                    lanes
-                        .to_array()
-                        .into_iter()
-                        .fold(0.0 as $real, <$real>::max)
+                    <$real>::from_bits(bits)
                 };
                 if top > best {
                     best = top;
@@ -709,6 +708,64 @@ complex_reductions!(
 );
 
 #[inline]
+pub(crate) fn complex_vector_dot_f64(
+    x: &[Complex64],
+    y: &[Complex64],
+    conjugate: bool,
+) -> Complex64 {
+    if x.len() < 64 {
+        complex_dot_f64(x, y, conjugate)
+    } else {
+        complex_dot_f64_interleaved(x, y, conjugate)
+    }
+}
+
+#[inline(never)]
+fn complex_dot_f64_interleaved(x: &[Complex64], y: &[Complex64], conjugate: bool) -> Complex64 {
+    let mut straight = [f64x2::ZERO; 8];
+    let mut crossed = [f64x2::ZERO; 8];
+    let (x_blocks, x_tail) = x.as_chunks::<8>();
+    let (y_blocks, y_tail) = y.as_chunks::<8>();
+    for (x, y) in x_blocks.iter().zip(y_blocks) {
+        for j in 0..8 {
+            let a = f64x2::new([x[j].re, x[j].im]);
+            straight[j] += a * f64x2::new([y[j].re, y[j].im]);
+            crossed[j] += a * f64x2::new([y[j].im, y[j].re]);
+        }
+    }
+    let sum = |v: [f64x2; 8]| {
+        let [a, b, c, d, e, f, g, h] = v;
+        (((a + b) + (c + d)) + ((e + f) + (g + h))).to_array()
+    };
+    let [sr, si] = sum(straight);
+    let [cr, ci] = sum(crossed);
+    let (mut r, mut i) = if conjugate {
+        (sr + si, cr - ci)
+    } else {
+        (sr - si, cr + ci)
+    };
+    // With opposite large terms, combine products per complex value before
+    // accumulation to avoid premature overflow or cancellation.
+    if !r.is_finite()
+        || !i.is_finite()
+        || r.abs() < 0.0001 * sr.abs().max(si.abs())
+        || i.abs() < 0.0001 * cr.abs().max(ci.abs())
+    {
+        return complex_dot_f64(x, y, conjugate);
+    }
+    for (x, y) in x_tail.iter().zip(y_tail) {
+        if conjugate {
+            r += x.re * y.re + x.im * y.im;
+            i += x.re * y.im - x.im * y.re;
+        } else {
+            r += x.re * y.re - x.im * y.im;
+            i += x.re * y.im + x.im * y.re;
+        }
+    }
+    Complex64::new(r, i)
+}
+
+#[inline]
 pub(crate) fn mixed_dot(initial: f64, x: &[f32], y: &[f32]) -> f64 {
     let mut sums = [f64x2::ZERO; 4];
     let end = x.len() / 8 * 8;
@@ -737,33 +794,37 @@ macro_rules! four_row_dot {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             if x.len() >= 64 {
                 // Explicit fused operations let LLVM vectorize the independent lanes.
+                // Four accumulators per row keep the fused pipes occupied while
+                // four rows share each loaded group of x coefficients.
+                const TILE: usize = 2 * $width;
                 let [a, b, c, d] = rows;
-                let mut sums = [[0.0 as $t; $width]; 4];
+                let mut sums = [[0.0 as $t; TILE]; 4];
                 for ((((x, a), b), c), d) in x
-                    .as_chunks::<$width>()
+                    .as_chunks::<TILE>()
                     .0
                     .iter()
-                    .zip(a.as_chunks::<$width>().0)
-                    .zip(b.as_chunks::<$width>().0)
-                    .zip(c.as_chunks::<$width>().0)
-                    .zip(d.as_chunks::<$width>().0)
+                    .zip(a.as_chunks::<TILE>().0)
+                    .zip(b.as_chunks::<TILE>().0)
+                    .zip(c.as_chunks::<TILE>().0)
+                    .zip(d.as_chunks::<TILE>().0)
                 {
-                    for lane in 0..$width {
+                    for lane in 0..TILE {
                         sums[0][lane] = a[lane].mul_add(x[lane], sums[0][lane]);
                         sums[1][lane] = b[lane].mul_add(x[lane], sums[1][lane]);
                         sums[2][lane] = c[lane].mul_add(x[lane], sums[2][lane]);
                         sums[3][lane] = d[lane].mul_add(x[lane], sums[3][lane]);
                     }
                 }
-                let end = x.len() / $width * $width;
+                let end = x.len() / TILE * TILE;
                 return std::array::from_fn(|r| {
-                    let (lo, hi) = sums[r].split_at($lanes);
-                    let lo = $v::new(lo.try_into().unwrap());
-                    let hi = $v::new(hi.try_into().unwrap());
+                    let [a, b, c, d] = sums[r].as_chunks::<$lanes>().0 else {
+                        unreachable!()
+                    };
+                    let sum = ($v::new(*a) + $v::new(*b)) + ($v::new(*c) + $v::new(*d));
                     rows[r][end..]
                         .iter()
                         .zip(&x[end..])
-                        .fold((lo + hi).reduce_add(), |sum, (&a, &b)| sum + a * b)
+                        .fold(sum.reduce_add(), |sum, (&a, &b)| sum + a * b)
                 });
             }
             let mut lo = [$v::ZERO; 4];

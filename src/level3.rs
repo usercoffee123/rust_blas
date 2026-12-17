@@ -614,16 +614,78 @@ fn rank_rows<T: MatrixScalar>(a: MatrixRef<'_, T>, op: Transpose) -> Option<Vec<
     storage.try_reserve_exact(count).ok()?;
     storage.resize(count, T::zero());
     const TILE: usize = 32;
+    let conjugate = op == Transpose::ConjugateTranspose;
     for first in (0..n).step_by(TILE) {
         for p in (0..k).step_by(TILE) {
-            for i in first..(first + TILE).min(n) {
-                for j in p..(p + TILE).min(k) {
-                    storage[i * k + j] = read(&a, op, i, j);
+            let end = (first + TILE).min(n);
+            for j in p..(p + TILE).min(k) {
+                for (i, &value) in a.row(j)[first..end].iter().enumerate() {
+                    storage[(first + i) * k + j] = if conjugate { value.conj() } else { value };
                 }
             }
         }
     }
     Some(storage)
+}
+
+/// The second rank-2k product is the adjoint of the first. Compute one
+/// full product in scratch, then update only the selected triangle.
+#[allow(clippy::too_many_arguments)]
+fn native_rank_2k<T: MatrixScalar>(
+    blocks: &mut BlockGemm<'_>,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    alpha: T,
+    beta: T,
+    triangle: Triangle,
+    hermitian: bool,
+    c: &mut MatrixMut<'_, T>,
+) -> Result<bool, MatrixError> {
+    let (n, k) = a.shape();
+    let zero = T::zero();
+    if !(64..=256).contains(&n)
+        || !(64..=256).contains(&k)
+        || alpha * zero != zero
+        || beta * zero != zero
+    {
+        return Ok(false);
+    }
+    let right = if hermitian {
+        Transpose::ConjugateTranspose
+    } else {
+        Transpose::Transpose
+    };
+    let mut product = Vec::new();
+    if product.try_reserve_exact(n * n).is_err() {
+        return Ok(false);
+    }
+    product.resize(n * n, T::zero());
+    let workspace = blocks.workspace.as_deref_mut().expect("native workspace");
+    let backend = workspace.mul_mat_checked(
+        GemmSize { m: n, n, k },
+        a,
+        b,
+        MatrixMut::new(&mut product, n, n)?,
+        GemmOptions {
+            op_b: right,
+            ..GemmOptions::default()
+        },
+    );
+    if backend != GemmBackend::Sme {
+        return Ok(false);
+    }
+    blocks.used_sme = true;
+    let alpha_adjoint = if hermitian { alpha.conj() } else { alpha };
+    for (i, products) in product.chunks_exact(n).enumerate() {
+        let row = c.row_mut(i);
+        for j in triangle_columns(triangle, i, n) {
+            let other = product[j * n + i];
+            let value =
+                alpha * products[j] + alpha_adjoint * if hermitian { other.conj() } else { other };
+            combine_rank(value, &mut row[j], beta, hermitian && i == j);
+        }
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -666,12 +728,14 @@ pub(crate) fn rank_update<T: MatrixScalar>(
         return Ok(());
     }
     let adjoint = |v: T| if hermitian { v.conj() } else { v };
-    let row_dot = if hermitian {
-        matrix_dot_adjoint::<T>
-    } else {
-        matrix_dot::<T>
+    let row_dot = |x: &[T], y: &[T]| {
+        if hermitian {
+            matrix_dot_adjoint::<T>(x, y)
+        } else {
+            matrix_dot::<T>(x, y)
+        }
     };
-    let staged_a = (op != Transpose::None && alpha != T::zero() && n >= 64 && k >= 64)
+    let staged_a = (op != Transpose::None && alpha != T::zero() && n >= 24 && k >= 48)
         .then(|| rank_rows(a, op))
         .flatten();
     let staged_b = if staged_a.is_some() {
@@ -694,32 +758,55 @@ pub(crate) fn rank_update<T: MatrixScalar>(
         (a, b, op)
     };
     let contiguous = op == Transpose::None;
-    let tile = if blocks.native() && n >= 256 && k >= 128 {
+    let native = blocks.native();
+    if native && contiguous && alpha != T::zero() {
+        if let Some(b) = b {
+            if native_rank_2k(blocks, a, b, alpha, beta, triangle, hermitian, &mut c)? {
+                return Ok(());
+            }
+        }
+    }
+    let tile = if native && n >= 256 && k >= 128 {
         128
     } else {
         64
     };
     let tiled = contiguous && n >= 2 * tile && k >= 64 && alpha != T::zero();
     let mut diagonal = Vec::new();
+    // Combine a short trailing tile with its neighbor so it can still use
+    // the native kernel. Only the diagonal scratch needs the larger size.
+    let max_tile = tile + n % tile;
     let tile_diagonal =
-        tiled && blocks.native() && k >= 128 && diagonal.try_reserve_exact(tile * tile).is_ok();
+        tiled && native && k >= 128 && diagonal.try_reserve_exact(max_tile * max_tile).is_ok();
     if tiled {
         let right = if hermitian {
             Transpose::ConjugateTranspose
         } else {
             Transpose::Transpose
         };
-        diagonal.resize(if tile_diagonal { tile * tile } else { 0 }, T::zero());
+        diagonal.resize(
+            if tile_diagonal {
+                max_tile * max_tile
+            } else {
+                0
+            },
+            T::zero(),
+        );
         let stride = c.row_stride();
-        for row in (0..n).step_by(tile) {
-            let row_end = (row + tile).min(n);
+        let mut row = 0;
+        while row < n {
+            let row_end = if tile_diagonal && n - row < 2 * tile {
+                n
+            } else {
+                (row + tile).min(n)
+            };
             let left = a.submatrix(row..row_end, 0..k);
             let columns = match triangle {
                 Triangle::Upper => row_end..n,
                 Triangle::Lower => 0..row,
             };
             let column_end = columns.end;
-            let width = if blocks.native() {
+            let width = if native {
                 columns.len().max(tile)
             } else {
                 tile
@@ -762,8 +849,9 @@ pub(crate) fn rank_update<T: MatrixScalar>(
                     );
                 }
             }
-            if tile_diagonal && row_end - row == tile {
-                let mut out = MatrixMut::new(&mut diagonal, tile, tile)?;
+            if tile_diagonal {
+                let width = row_end - row;
+                let mut out = MatrixMut::new(&mut diagonal[..width * width], width, width)?;
                 if let Some(b) = b {
                     let partner = b.submatrix(row..row_end, 0..k);
                     blocks.multiply(alpha, left, partner, right, T::zero(), out.reborrow());
@@ -771,35 +859,48 @@ pub(crate) fn rank_update<T: MatrixScalar>(
                 } else {
                     blocks.multiply(alpha, left, left, right, T::zero(), out);
                 }
-                for i in 0..tile {
-                    for j in triangle_columns(triangle, i, tile) {
-                        let dst = &mut c[(row + i, row + j)];
-                        combine_rank(diagonal[i * tile + j], dst, beta, hermitian && i == j);
+                for i in 0..width {
+                    let out = c.row_mut(row + i);
+                    for j in triangle_columns(triangle, i, width) {
+                        combine_rank(
+                            diagonal[i * width + j],
+                            &mut out[row + j],
+                            beta,
+                            hermitian && i == j,
+                        );
                     }
                 }
             }
+            row = row_end;
         }
+    }
+    if tile_diagonal {
+        return Ok(());
     }
     for i in 0..n {
         let mut columns = triangle_columns(triangle, i, n);
         if tiled {
             let first = i / tile * tile;
-            if tile_diagonal && first + tile <= n {
-                continue;
-            }
             columns.start = columns.start.max(first);
             columns.end = columns.end.min(first + tile);
         }
+        let out = c.row_mut(i);
+        if k != 0 && alpha != T::zero() && contiguous {
+            let left = a.row(i);
+            for j in columns {
+                let right = a.row(j);
+                let value = if let Some(b) = b {
+                    alpha * row_dot(left, b.row(j)) + adjoint(alpha) * row_dot(b.row(i), right)
+                } else {
+                    alpha * row_dot(left, right)
+                };
+                combine_rank(value, &mut out[j], beta, hermitian && i == j);
+            }
+            continue;
+        }
         for j in columns {
             let mut value = T::zero();
-            if k != 0 && alpha != T::zero() && contiguous {
-                value = if let Some(ref b) = b {
-                    alpha * row_dot(a.row(i), b.row(j))
-                        + adjoint(alpha) * row_dot(b.row(i), a.row(j))
-                } else {
-                    alpha * row_dot(a.row(i), a.row(j))
-                };
-            } else if k != 0 && alpha != T::zero() {
+            if k != 0 && alpha != T::zero() {
                 let mut ab = T::zero();
                 if let Some(ref b) = b {
                     let mut ba = T::zero();
@@ -815,8 +916,7 @@ pub(crate) fn rank_update<T: MatrixScalar>(
                     value = alpha * ab;
                 }
             }
-            let out = &mut c[(i, j)];
-            combine_rank(value, out, beta, hermitian && i == j);
+            combine_rank(value, &mut out[j], beta, hermitian && i == j);
         }
     }
     Ok(())

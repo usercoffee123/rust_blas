@@ -434,6 +434,6 @@ complex_level1!(
     complex_iamax_f64,
     crate::simd::strided_complex_iamax_f64,
     crate::simd::complex_asum_f64,
-    crate::simd::complex_dot_f64,
+    crate::simd::complex_vector_dot_f64,
     crate::simd::complex_axpy_f64
 );

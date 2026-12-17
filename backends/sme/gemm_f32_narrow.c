@@ -11,10 +11,64 @@ int blas_rust_sme2_f32_available(void) {
                         &supported, &size, NULL, 0) == 0 && supported;
 }
 
+static inline __attribute__((always_inline))
+void mul_narrow_full_tiles(size_t n, size_t depth, size_t p,
+                           const float *b, float *c, const float *packed)
+    __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b32();
+    const svcount_t four = svptrue_c32();
+    for (size_t i = 0; i < ROWS; i += 2 * LANES) {
+        const float *packed_top = packed + i * depth;
+        const float *packed_bottom = packed_top + LANES * depth;
+        for (size_t j = 0; j < n; j += 2 * LANES) {
+            if (p == 0) {
+                svzero_za();
+            } else {
+                for (size_t r = 0; r < LANES; ++r) {
+                    const float *top = c + (i + r) * n + j;
+                    const float *bottom = top + LANES * n;
+                    svld1_hor_za32(0, r, all, top);
+                    svld1_hor_za32(1, r, all, top + LANES);
+                    svld1_hor_za32(2, r, all, bottom);
+                    svld1_hor_za32(3, r, all, bottom + LANES);
+                }
+            }
+            for (size_t q = 0; q < depth; q += 4) {
+                const svfloat32x4_t a0 = svld1_f32_x4(four, packed_top + q * LANES);
+                const svfloat32x4_t a1 = svld1_f32_x4(four, packed_bottom + q * LANES);
+#define MOPA_STEP(t) do {                                                     \
+                const float *rhs = b + (p + q + t) * n + j;                   \
+                const svfloat32x2_t bv = svld1_f32_x2(four, rhs);             \
+                const svfloat32_t b0 = svget2_f32(bv, 0);                    \
+                const svfloat32_t b1 = svget2_f32(bv, 1);                    \
+                svmopa_za32_f32_m(0, all, all, svget4_f32(a0, t), b0);       \
+                svmopa_za32_f32_m(1, all, all, svget4_f32(a0, t), b1);       \
+                svmopa_za32_f32_m(2, all, all, svget4_f32(a1, t), b0);       \
+                svmopa_za32_f32_m(3, all, all, svget4_f32(a1, t), b1);       \
+            } while (0)
+                MOPA_STEP(0);
+                MOPA_STEP(1);
+                MOPA_STEP(2);
+                MOPA_STEP(3);
+#undef MOPA_STEP
+            }
+            for (size_t r = 0; r < LANES; ++r) {
+                float *top = c + (i + r) * n + j;
+                float *bottom = top + LANES * n;
+                svst1_hor_za32(0, r, all, top);
+                svst1_hor_za32(1, r, all, top + LANES);
+                svst1_hor_za32(2, r, all, bottom);
+                svst1_hor_za32(3, r, all, bottom + LANES);
+            }
+        }
+    }
+}
+
 // The checked caller guarantees a 512-bit streaming vector length,
-// 1 <= n <= 16, and m and k divisible by 64. Pack only the current
-// depth block into the caller's A scratch. Each of its four 16-row
-// panels is stored depth-first for grouped transfers between ZA and scratch.
+// 1 <= n <= 16 or n divisible by 32, and m and k divisible by 64.
+// Pack only the current depth block into the caller's A scratch. Each of its
+// four 16-row panels is stored depth-first for grouped transfers between ZA
+// and scratch.
 __arm_new("za") __arm_locally_streaming
 void blas_rust_sme_narrow_f32(size_t m, size_t n, size_t k,
                               const float *a, const float *b, float *c,
@@ -49,6 +103,10 @@ void blas_rust_sme_narrow_f32(size_t m, size_t n, size_t k,
             }
             // Reload the exact FP32 accumulators between blocks, so the
             // FMA sequence matches the unblocked overwrite kernel.
+            if (n > LANES) {
+                mul_narrow_full_tiles(n, depth, p, b, c + i * n, packed);
+                continue;
+            }
             if (p == 0) {
                 svzero_za();
             } else {

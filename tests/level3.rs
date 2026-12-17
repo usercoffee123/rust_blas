@@ -62,6 +62,48 @@ fn gemm_tiles_with_tails_match_a_direct_product() {
 }
 
 #[test]
+fn small_f64_gemm_preserves_padding_and_overwrites_nan_output() {
+    for (m, n, k) in [(12, 24, 17), (13, 23, 17)] {
+        let lda = k + 3;
+        let ldc = n + 2;
+        let a: Vec<_> = (0..m * lda).map(|i| (i % 11) as f64 - 5.0).collect();
+        let b: Vec<_> = (0..k * n).map(|i| (i % 7) as f64 - 3.0).collect();
+        let a = MatrixRef::with_stride(&a, m, k, lda).unwrap();
+        let b = matrix(&b, k, n);
+
+        for (alpha, beta, initial) in [
+            (1.0, 0.0, f64::NAN),
+            (1.25, 0.0, f64::NAN),
+            (1.25, -0.5, 3.0),
+        ] {
+            let mut c = vec![123.0; m * ldc];
+            for row in c.chunks_exact_mut(ldc) {
+                row[..n].fill(initial);
+            }
+            gemm(
+                alpha,
+                a,
+                N,
+                b,
+                N,
+                beta,
+                MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+            )
+            .unwrap();
+
+            for (i, row) in c.chunks_exact(ldc).enumerate() {
+                for (j, &actual) in row[..n].iter().enumerate() {
+                    let dot: f64 = (0..k).map(|p| a[(i, p)] * b[(p, j)]).sum();
+                    let expected = alpha * dot + if beta == 0.0 { 0.0 } else { beta * initial };
+                    assert_eq!(actual, expected);
+                }
+                assert_eq!(&row[n..], &[123.0; 2]);
+            }
+        }
+    }
+}
+
+#[test]
 fn gemm_handles_complex_adjoint_and_single_precision() {
     let a = [Complex32::new(1.0, 2.0), Complex32::new(3.0, -1.0)];
     let b = [Complex32::new(2.0, 1.0), Complex32::new(-1.0, 2.0)];
@@ -1010,13 +1052,12 @@ fn left_triangular_adjoint_preserves_rhs_padding_and_ignores_unit_diagonal() {
 
 #[test]
 fn left_f64_triangular_tiles_preserve_rhs_padding_and_peer_order() {
-    for (rows, cols) in [(7, 35), (131, 73)] {
-        check_left_f64_triangular_tiles(rows, cols);
+    for (rows, cols, row_padding) in [(7, 35, 3), (131, 73, 3), (129, 8, 0), (129, 8, 3)] {
+        check_left_f64_triangular_tiles(rows, cols, cols + row_padding);
     }
 }
 
-fn check_left_f64_triangular_tiles(rows: usize, cols: usize) {
-    let stride = cols + 3;
+fn check_left_f64_triangular_tiles(rows: usize, cols: usize, stride: usize) {
     let pad = 123.0;
     for triangle in [Triangle::Upper, Triangle::Lower] {
         for diagonal in [Diagonal::Unit, Diagonal::NonUnit] {
@@ -1216,6 +1257,139 @@ fn workspace_syrk_preserves_the_other_triangle_and_padding() {
                 } else {
                     assert!(value.is_nan());
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_transposed_syrk_preserves_padding_and_applies_beta() {
+    let (n, k, lda, ldc) = (32, 81, 35, 37);
+    let mut input = vec![f64::NAN; k * lda];
+    for (p, row) in input.chunks_exact_mut(lda).enumerate() {
+        for (i, value) in row[..n].iter_mut().enumerate() {
+            *value = ((3 * p + 5 * i) % 11) as f64 - 5.;
+        }
+    }
+    let a = MatrixRef::with_stride(&input, k, n, lda).unwrap();
+    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        let mut output = vec![17.; n * ldc];
+        workspace
+            .syrk(
+                0.5,
+                a,
+                T,
+                triangle,
+                -0.25,
+                MatrixMut::with_stride(&mut output, n, n, ldc).unwrap(),
+            )
+            .unwrap();
+        for (i, row) in output.chunks_exact(ldc).enumerate() {
+            for (j, &actual) in row.iter().enumerate() {
+                let selected = j < n
+                    && match triangle {
+                        Triangle::Upper => i <= j,
+                        Triangle::Lower => j <= i,
+                    };
+                let expected = if selected {
+                    let product: f64 = (0..k).map(|p| a[(p, i)] * a[(p, j)]).sum();
+                    0.5 * product - 0.25 * 17.
+                } else {
+                    17.
+                };
+                assert_eq!(actual, expected, "{triangle:?} ({i}, {j})");
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_single_precision_syrk_handles_partial_tiles() {
+    let (n, k, ldc) = (99, 53, 103);
+    let a: Vec<_> = (0..k * n).map(|i| (i % 13) as f32 - 6.).collect();
+    let a = matrix(&a, k, n);
+    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        let mut output = vec![f32::NAN; n * ldc];
+        let used = workspace
+            .syrk(
+                0.25,
+                a,
+                T,
+                triangle,
+                0.,
+                MatrixMut::with_stride(&mut output, n, n, ldc).unwrap(),
+            )
+            .unwrap();
+        #[cfg(feature = "sme2-gemm")]
+        assert_eq!(
+            used,
+            blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_cgemm())
+        );
+        #[cfg(not(feature = "sme2-gemm"))]
+        assert!(!used);
+        for (i, row) in output.chunks_exact(ldc).enumerate() {
+            for (j, &actual) in row.iter().enumerate() {
+                let selected = j < n
+                    && match triangle {
+                        Triangle::Upper => i <= j,
+                        Triangle::Lower => j <= i,
+                    };
+                if selected {
+                    let expected: f32 = (0..k).map(|p| a[(p, i)] * a[(p, j)]).sum();
+                    assert_eq!(actual, 0.25 * expected);
+                } else {
+                    assert!(actual.is_nan());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_rank_2k_combines_conjugate_products_and_preserves_padding() {
+    let (n, k, ldc) = (65, 67, 68);
+    let inputs = |f, g| {
+        (0..k * n)
+            .map(|i| Complex64::new((i % f) as f64 - 3., (i % g) as f64 - 2.))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (inputs(7, 5), inputs(11, 3));
+    let (a, b) = (matrix(&a, k, n), matrix(&b, k, n));
+    let alpha = Complex64::new(0.5, -0.75);
+    let seed = Complex64::new(12., 14.);
+    let mut workspace = blas_rust::GemmWorkspace::prefer_sme();
+    for triangle in [Triangle::Lower, Triangle::Upper] {
+        let mut output = vec![seed; n * ldc];
+        workspace
+            .her2k(
+                alpha,
+                a,
+                b,
+                H,
+                triangle,
+                0.25,
+                MatrixMut::with_stride(&mut output, n, n, ldc).unwrap(),
+            )
+            .unwrap();
+        for (i, row) in output.chunks_exact(ldc).enumerate() {
+            for (j, &actual) in row.iter().enumerate() {
+                let selected = j < n
+                    && match triangle {
+                        Triangle::Upper => i <= j,
+                        Triangle::Lower => j <= i,
+                    };
+                let expected = if selected {
+                    let zero = Complex64::new(0., 0.);
+                    let ab = (0..k).fold(zero, |sum, p| sum + a[(p, i)].conj() * b[(p, j)]);
+                    let ba = (0..k).fold(zero, |sum, p| sum + b[(p, i)].conj() * a[(p, j)]);
+                    let value = alpha * ab + alpha.conj() * ba;
+                    Complex64::new(value.re + 3., if i == j { 0. } else { value.im + 3.5 })
+                } else {
+                    seed
+                };
+                assert_eq!(actual, expected, "{triangle:?} ({i}, {j})");
             }
         }
     }

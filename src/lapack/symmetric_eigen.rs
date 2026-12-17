@@ -22,6 +22,11 @@ pub trait HermitianEigenScalar: MatrixScalar<Real: LapackReal> {
     fn eigen_magnitude(self) -> f64;
     #[doc(hidden)]
     fn rotate_eigen_rows(c: Self::Real, s: Self, left: &mut [Self], right: &mut [Self]);
+    #[doc(hidden)]
+    #[inline]
+    fn scale_eigen(self, factor: Self::Real) -> Self {
+        Self::from_real(factor) * self
+    }
 }
 
 macro_rules! real_scalar {
@@ -54,7 +59,7 @@ real_scalar!(f32);
 real_scalar!(f64);
 
 macro_rules! complex_scalar {
-    ($ty:ty, $real:ty) => {
+    ($ty:ty, $real:ty, $rotate:ident) => {
         impl HermitianEigenScalar for $ty {
             #[inline]
             fn eigen_parts(self) -> (f64, f64) {
@@ -68,25 +73,65 @@ macro_rules! complex_scalar {
 
             #[inline]
             fn eigen_magnitude(self) -> f64 {
-                f64::from(self.re).hypot(f64::from(self.im))
+                finite_hypot(f64::from(self.re), f64::from(self.im))
             }
 
             #[inline]
             fn rotate_eigen_rows(c: $real, s: Self, left: &mut [Self], right: &mut [Self]) {
-                let c = Self::from_real(c);
-                let adjoint = s.conj();
-                for (x, y) in left.iter_mut().zip(right) {
-                    let (old_x, old_y) = (*x, *y);
-                    *x = c * old_x - adjoint * old_y;
-                    *y = c * old_y + s * old_x;
-                }
+                $rotate(c, s, left, right);
+            }
+
+            #[inline]
+            fn scale_eigen(self, factor: $real) -> Self {
+                Self::new(factor * self.re, factor * self.im)
             }
         }
     };
 }
 
-complex_scalar!(Complex32, f32);
-complex_scalar!(Complex64, f64);
+complex_scalar!(Complex32, f32, rotate_complex_scalar);
+complex_scalar!(Complex64, f64, rotate_complex64);
+
+fn rotate_complex_scalar<T: HermitianEigenScalar>(
+    c: T::Real,
+    s: T,
+    left: &mut [T],
+    right: &mut [T],
+) {
+    let adjoint = s.conj();
+    for (x, y) in left.iter_mut().zip(right) {
+        let (old_x, old_y) = (*x, *y);
+        *x = old_x.scale_eigen(c) - adjoint * old_y;
+        *y = old_y.scale_eigen(c) + s * old_x;
+    }
+}
+
+fn rotate_complex64(c: f64, s: Complex64, left: &mut [Complex64], right: &mut [Complex64]) {
+    use wide::f64x2;
+    let cosine = f64x2::splat(c);
+    let sine_real = f64x2::splat(s.re);
+    let cross = f64x2::new([-s.im, s.im]);
+    for (x, y) in left.iter_mut().zip(right) {
+        let old_x = f64x2::new([x.re, x.im]);
+        let old_y = f64x2::new([y.re, y.im]);
+        let swapped_x = f64x2::new([x.im, x.re]);
+        let swapped_y = f64x2::new([y.im, y.re]);
+        let new_x = cosine * old_x - (sine_real * old_y - cross * swapped_y);
+        let new_y = cosine * old_y + (sine_real * old_x + cross * swapped_x);
+        [x.re, x.im] = new_x.to_array();
+        [y.re, y.im] = new_y.to_array();
+    }
+}
+
+#[inline]
+pub(super) fn finite_hypot(x: f64, y: f64) -> f64 {
+    let squared = x * x + y * y;
+    if squared.is_normal() {
+        squared.sqrt()
+    } else {
+        x.hypot(y)
+    }
+}
 
 /// Computes the eigenvalues, and optionally eigenvectors, of a real
 /// symmetric matrix. Only the selected triangle is read.
@@ -288,6 +333,9 @@ fn jacobi<T: HermitianEigenScalar, const LOWER: bool>(
         for p in 0..n {
             for q in p + 1..n {
                 let off = if LOWER { a[(q, p)].conj() } else { a[(p, q)] };
+                if off == T::zero() {
+                    continue;
+                }
                 let radius = off.eigen_magnitude();
                 let app: f64 = a[(p, p)].real().into();
                 let aqq: f64 = a[(q, q)].real().into();
@@ -297,13 +345,21 @@ fn jacobi<T: HermitianEigenScalar, const LOWER: bool>(
                 changed = true;
 
                 let gap = (aqq - app) * 0.5;
-                let tangent = radius.copysign(gap) / (gap.abs() + gap.hypot(radius));
+                let tangent = radius.copysign(gap) / (gap.abs() + finite_hypot(gap, radius));
                 let cosine = 1. / (1. + tangent * tangent).sqrt();
                 let (re, im) = off.eigen_parts();
-                // Normalize the phase without reciprocating a tiny radius.
-                let component = re.abs().max(im.abs());
-                let (u, v) = (re / component, im / component);
-                let sine_scale = cosine * tangent / u.hypot(v);
+                // Normalize the phase at full precision when the radius
+                // is subnormal. Even then, at least one component is nonzero.
+                let (u, v) = if radius.is_normal() {
+                    let reciprocal = radius.recip();
+                    (re * reciprocal, im * reciprocal)
+                } else {
+                    let component = re.abs().max(im.abs());
+                    let (u, v) = (re / component, im / component);
+                    let norm = finite_hypot(u, v);
+                    (u / norm, v / norm)
+                };
+                let sine_scale = cosine * tangent;
                 let sine = T::from_eigen_parts(u * sine_scale, v * sine_scale);
                 let cosine = T::Real::from_f64(cosine);
 
@@ -342,7 +398,8 @@ fn rotate_matrix<T: HermitianEigenScalar, const LOWER: bool>(
     // of the two columns. The sine coefficient is conjugated accordingly.
     let range = if LOWER { 0..p } else { q + 1..n };
     let stride = a.row_stride();
-    let (left, right) = a.backing_slice_mut().split_at_mut(q * stride);
+    let len = (n - 1) * stride + n;
+    let (left, right) = a.backing_slice_mut()[..len].split_at_mut(q * stride);
     T::rotate_eigen_rows(
         c,
         s.conj(),
@@ -350,32 +407,39 @@ fn rotate_matrix<T: HermitianEigenScalar, const LOWER: bool>(
         &mut right[range],
     );
 
+    let s_h = s.conj();
+    let rotate = |x: T, y: T| (x.scale_eigen(c) - s_h * y, y.scale_eigen(c) + s * x);
     // Between the pivot indices one entry lies on each side of the
     // diagonal. The conjugate partner goes back to its stored location.
-    let c = T::from_real(c);
-    let s_h = s.conj();
-    for k in p + 1..q {
-        let (x, y) = if LOWER {
-            (a[(k, p)], a[(q, k)].conj())
-        } else {
-            (a[(p, k)].conj(), a[(k, q)])
-        };
-        let (new_x, new_y) = (c * x - s_h * y, c * y + s * x);
-        if LOWER {
-            a[(k, p)] = new_x;
-            a[(q, k)] = new_y.conj();
-        } else {
-            a[(p, k)] = new_x.conj();
-            a[(k, q)] = new_y;
+    let column_rows = if LOWER {
+        for (row, y) in left[(p + 1) * stride..]
+            .chunks_exact_mut(stride)
+            .zip(&mut right[p + 1..q])
+        {
+            let (new_x, new_y) = rotate(row[p], y.conj());
+            row[p] = new_x;
+            *y = new_y.conj();
         }
-    }
+        if q + 1 < n {
+            &mut right[stride..]
+        } else {
+            &mut []
+        }
+    } else {
+        let (leading, between) = left.split_at_mut((p + 1) * stride);
+        for (x, row) in leading[p * stride + p + 1..p * stride + q]
+            .iter_mut()
+            .zip(between.chunks_exact_mut(stride))
+        {
+            let (new_x, new_y) = rotate(x.conj(), row[q]);
+            *x = new_x.conj();
+            row[q] = new_y;
+        }
+        &mut leading[..p * stride]
+    };
 
     // The remaining entries are both stored in column order.
-    let range = if LOWER { q + 1..n } else { 0..p };
-    for k in range {
-        let row = a.row_mut(k);
-        let (x, y) = (row[p], row[q]);
-        row[p] = c * x - s_h * y;
-        row[q] = c * y + s * x;
+    for row in column_rows.chunks_mut(stride) {
+        (row[p], row[q]) = rotate(row[p], row[q]);
     }
 }

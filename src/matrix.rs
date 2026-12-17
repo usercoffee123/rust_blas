@@ -292,7 +292,6 @@ impl<'a, T> MatrixRef<'a, T> {
 }
 
 impl<'a, T> MatrixRef<'a, T> {
-    #[cfg(any(feature = "sme2-gemv", feature = "sme2-gemm", feature = "metal"))]
     pub(crate) fn backing_slice(&self) -> &'a [T] {
         self.data
     }
@@ -493,6 +492,14 @@ mod private {
             false
         }
         const TILED_TRIANGULAR_LEFT: bool = false;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[inline(always)]
+        fn triangular_madd(lhs: Self, rhs: Self, sum: Self) -> Self
+        where
+            Self: MatrixScalar,
+        {
+            sum + lhs * rhs
+        }
         fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
             None
         }
@@ -538,6 +545,16 @@ mod private {
     }
 
     impl Scalar for f32 {
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_rank_k(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            out: &mut MatrixMut<'_, Self>,
+            options: RankKOptions<Self>,
+        ) -> bool {
+            workspace.try_s_rank_k(a, out, options)
+        }
+
         #[inline]
         fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,
@@ -612,6 +629,16 @@ mod private {
     }
 
     impl Scalar for f64 {
+        #[cfg(feature = "sme2-gemm")]
+        fn workspace_rank_k(
+            workspace: &mut GemmWorkspace,
+            a: MatrixRef<'_, Self>,
+            out: &mut MatrixMut<'_, Self>,
+            options: RankKOptions<Self>,
+        ) -> bool {
+            workspace.try_d_rank_k(a, out, options)
+        }
+
         #[inline]
         fn workspace_gemm_checked(
             workspace: &mut GemmWorkspace,
@@ -635,6 +662,11 @@ mod private {
             simd::symv_off_diagonal_f64(rows, weights, x, y)
         }
         const TILED_TRIANGULAR_LEFT: bool = true;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[inline(always)]
+        fn triangular_madd(lhs: Self, rhs: Self, sum: Self) -> Self {
+            lhs.mul_add(rhs, sum)
+        }
         #[inline]
         fn matrix_dot(x: &[Self], y: &[Self], _conjugate: bool) -> Self {
             simd::dot_f64(x, y)

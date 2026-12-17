@@ -78,6 +78,32 @@ fn svd_keeps_tiny_values_and_completes_the_null_space() {
 }
 
 #[test]
+fn real_values_only_svd_keeps_tiny_independent_and_dependent_directions() {
+    let (rows, cols, stride) = (16, 8, 11);
+    let mut data = vec![f64::NAN; rows * stride];
+    for row in data.chunks_exact_mut(stride) {
+        row[..cols].fill(0.);
+    }
+    for (i, value) in [5., 4., 3., 2., 1., 1e-160].into_iter().enumerate() {
+        data[i * stride + i] = value;
+    }
+    data[6] = 5.;
+
+    let mut values = [0.; 8];
+    gesvd(
+        MatrixRef::with_stride(&data, rows, cols, stride).unwrap(),
+        &mut values,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((values[0] - 50_f64.sqrt()).abs() < 1e-13);
+    assert_eq!(&values[1..5], &[4., 3., 2., 1.]);
+    assert!((values[5] / 1e-160 - 1.).abs() < 1e-13);
+    assert_eq!(&values[6..], &[0., 0.]);
+}
+
+#[test]
 fn gelss_solves_rank_deficient_and_minimum_norm_problems() {
     let a = [1., 0., 2., 0., 1., 0., 1., 1., 2., 2., -1., 4.];
     let mut b = [6., -6., 99., 4., 0., 99., 7., -3., 99., 7., -11., 99.];

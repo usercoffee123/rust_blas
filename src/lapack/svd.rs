@@ -1,6 +1,9 @@
 //! One-sided Jacobi singular value decomposition and least squares.
 
-use super::{filled_workspace, resize_workspace, LapackError, LapackReal, LapackScalar, QrWork};
+use super::{
+    filled_workspace, resize_workspace, symmetric_eigen::finite_hypot, LapackError, LapackReal,
+    LapackScalar, QrWork,
+};
 use crate::{
     level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, GemmOptions, GemmWorkspace,
     MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Vector,
@@ -209,6 +212,20 @@ fn svd_with_magnitudes<T: SvdScalar>(
         return Err(LapackError::ShapeMismatch);
     }
 
+    if allow_tall_qr
+        && T::SVD_TALL_QR
+        && Into::<f64>::into(T::Real::epsilon()) == f64::EPSILON
+        && u.is_none()
+        && vh.is_none()
+        && magnitudes.is_empty()
+        && (16..=GRAM_LIMIT).contains(&n)
+        && m >= n
+        && m <= 4 * n
+        && try_gram_values(a, singular, &mut scratch.columns)?
+    {
+        return Ok(());
+    }
+
     if allow_tall_qr && T::SVD_TALL_QR && n >= 32 && m / 2 >= n {
         // Keep the scale-aware Jacobi path for inputs whose range would
         // compromise an unscaled QR reduction.
@@ -249,23 +266,24 @@ fn svd_with_magnitudes<T: SvdScalar>(
     } else {
         rotations.clear();
     }
-    for j in 0..k {
-        for i in 0..rows {
-            let value = if wide { a[(j, i)].conj() } else { a[(i, j)] };
-            if value.svd_component_max().is_none() {
-                return Err(LapackError::NonFiniteInput);
-            }
-            columns[j * rows + i] = value;
-        }
-        if need_rotations {
+    read_columns(a, columns, rows, wide)?;
+    if need_rotations {
+        for j in 0..k {
             rotations[j * k + j] = T::one();
         }
     }
     resize_workspace(norms, k, ColumnNorm::ZERO)?;
     resize_workspace(order, k, 0_usize)?;
-    let min_subnormal = ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
-    let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
-    diagonalize(columns, rows, rotations, norms, deflation_limit)?;
+    let ordinary_values = T::SVD_TALL_QR && !need_left && !need_rotations && (8..=64).contains(&k);
+    if !ordinary_values || !diagonalize_values(columns, rows, norms) {
+        if ordinary_values {
+            read_columns(a, columns, rows, wide)?;
+        }
+        let min_subnormal =
+            ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
+        let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
+        diagonalize(columns, rows, rotations, norms, deflation_limit)?;
+    }
     for (j, index) in order.iter_mut().enumerate() {
         *index = j;
     }
@@ -292,6 +310,180 @@ fn svd_with_magnitudes<T: SvdScalar>(
         }
     }
     Ok(())
+}
+
+fn read_columns<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    columns: &mut [T],
+    rows: usize,
+    wide: bool,
+) -> Result<(), LapackError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    for (j, column) in columns.chunks_exact_mut(rows).enumerate() {
+        for (i, entry) in column.iter_mut().enumerate() {
+            *entry = if wide { a[(j, i)].conj() } else { a[(i, j)] };
+            if entry.svd_component_max().is_none() {
+                return Err(LapackError::NonFiniteInput);
+            }
+        }
+    }
+    Ok(())
+}
+
+const GRAM_LIMIT: usize = 32;
+
+// The squared-spectrum route uses a tight condition bound before returning
+// any singular value. Jacobi handles problems with smaller directions.
+fn try_gram_values<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    singular: &mut [T::Real],
+    columns: &mut Vec<T>,
+) -> Result<bool, LapackError> {
+    let (m, n) = a.shape();
+    resize_matrix(columns, m, n)?;
+    read_columns(a, columns, m, false)?;
+
+    let mut gram = [[0.; GRAM_LIMIT]; GRAM_LIMIT];
+    let mut scale: f64 = 0.;
+    for (i, x) in columns.chunks_exact(m).enumerate() {
+        let diagonal = matrix_dot_adjoint(x, x).real().into();
+        if !f64::is_finite(diagonal) || diagonal == 0. {
+            return Ok(false);
+        }
+        gram[i][i] = diagonal;
+        scale = scale.max(diagonal);
+    }
+    if !(f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt()).contains(&scale) {
+        return Ok(false);
+    }
+    let inverse = scale.recip();
+    for (i, x) in columns.chunks_exact(m).enumerate() {
+        gram[i][i] *= inverse;
+        for (j, y) in columns.chunks_exact(m).enumerate().skip(i + 1) {
+            let dot: f64 = matrix_dot_adjoint(x, y).real().into();
+            gram[i][j] = dot * inverse;
+        }
+    }
+
+    let mut diagonal = [0.; GRAM_LIMIT];
+    let mut off = [0.; GRAM_LIMIT];
+    let diagonal = &mut diagonal[..n];
+    let off = &mut off[..n];
+    gram_tridiagonal(&mut gram[..n], diagonal, off);
+    if !tridiagonal_ql(diagonal, off) {
+        return Ok(false);
+    }
+    diagonal.sort_unstable_by(|x, y| y.total_cmp(x));
+    // Squaring the spectrum amplifies relative error at the bottom.
+    // Accept only condition numbers strictly below eight.
+    if diagonal[0] <= 0. || diagonal[n - 1] <= diagonal[0] / 64. {
+        return Ok(false);
+    }
+    let root = scale.sqrt();
+    for (value, &squared) in singular.iter_mut().zip(diagonal.iter()) {
+        *value = T::Real::from_f64(squared.sqrt() * root);
+    }
+    Ok(true)
+}
+
+// Reduce the upper triangle by Householder similarities. The vector and
+// workspace are restricted to the trailing block at each step.
+fn gram_tridiagonal(gram: &mut [[f64; GRAM_LIMIT]], diagonal: &mut [f64], off: &mut [f64]) {
+    let n = gram.len();
+    for (k, diagonal) in diagonal.iter_mut().enumerate() {
+        let (leading, trailing) = gram.split_at_mut(k + 1);
+        *diagonal = leading[k][k];
+        if k + 1 == n {
+            break;
+        }
+        let v = &mut leading[k][k + 1..n];
+        let (head, tail) = v.split_first_mut().expect("nonempty reflector");
+        let tail_squared = crate::simd::dot_f64(tail, tail);
+        if tail_squared == 0. {
+            off[k] = *head;
+            continue;
+        }
+        let beta = -(*head * *head + tail_squared).sqrt().copysign(*head);
+        let tau = 1. - *head / beta;
+        let inverse = (*head - beta).recip();
+        for value in tail {
+            *value *= inverse;
+        }
+        *head = 1.;
+        off[k] = beta;
+
+        let mut work = [0.; GRAM_LIMIT];
+        let work = &mut work[..v.len()];
+        for (i, row) in trailing.iter().enumerate() {
+            let active = &row[k + 1 + i..n];
+            work[i] += crate::simd::dot_f64(active, &v[i..]);
+            for (entry, &value) in work[i + 1..].iter_mut().zip(&active[1..]) {
+                *entry += v[i] * value;
+            }
+        }
+        let correction = -0.5 * tau * crate::simd::dot_f64(v, work);
+        for (entry, &value) in work.iter_mut().zip(v.iter()) {
+            *entry = tau * (*entry + correction * value);
+        }
+        for (i, row) in trailing.iter_mut().enumerate() {
+            for ((entry, &x), &y) in row[k + 1 + i..n].iter_mut().zip(&v[i..]).zip(&work[i..]) {
+                *entry -= v[i] * y + work[i] * x;
+            }
+        }
+    }
+}
+
+// Implicit QL with a Wilkinson shift, storing the subdiagonal entries
+// alongside the diagonal. The final subdiagonal slot is scratch.
+fn tridiagonal_ql(diagonal: &mut [f64], off: &mut [f64]) -> bool {
+    for l in 0..diagonal.len() {
+        for iteration in 0..=32 {
+            let m = (l..diagonal.len() - 1)
+                .find(|&i| {
+                    off[i].abs() <= f64::EPSILON * (diagonal[i].abs() + diagonal[i + 1].abs())
+                })
+                .unwrap_or(diagonal.len() - 1);
+            if m == l {
+                break;
+            }
+            if iteration == 32 {
+                return false;
+            }
+            let gap = (diagonal[l + 1] - diagonal[l]) / (2. * off[l]);
+            let mut g =
+                diagonal[m] - diagonal[l] + off[l] / (gap + finite_hypot(gap, 1.).copysign(gap));
+            let (mut c, mut s, mut p) = (1., 1., 0.);
+            let mut split = false;
+            for i in (l..m).rev() {
+                let f = s * off[i];
+                let b = c * off[i];
+                let radius = finite_hypot(f, g);
+                off[i + 1] = radius;
+                if radius == 0. {
+                    diagonal[i + 1] -= p;
+                    off[m] = 0.;
+                    split = true;
+                    break;
+                }
+                let rec = radius.recip();
+                s = f * rec;
+                c = g * rec;
+                g = diagonal[i + 1] - p;
+                let r = (diagonal[i] - g) * s + 2. * c * b;
+                p = s * r;
+                diagonal[i + 1] = g + p;
+                g = c * r - b;
+            }
+            if !split {
+                diagonal[l] -= p;
+                off[l] = g;
+                off[m] = 0.;
+            }
+        }
+    }
+    diagonal.iter().all(|x| x.is_finite())
 }
 
 fn svd_tall_qr<T: SvdScalar>(
@@ -681,6 +873,71 @@ fn normalize<T: SvdScalar>(column: &mut [T]) -> ColumnNorm {
     scale.multiply(ColumnNorm::new(norm.into()))
 }
 
+// Classical one-sided Jacobi applies a single plane rotation to the
+// unnormalized columns. Use it for well-scaled real values-only problems.
+// The scale-aware path retains small or dependent singular directions.
+fn diagonalize_values<T: SvdScalar>(
+    columns: &mut [T],
+    rows: usize,
+    norms: &mut [ColumnNorm],
+) -> bool {
+    let k = norms.len();
+    let mut squared = [0.; 64];
+    let squared = &mut squared[..k];
+    for (length, column) in squared.iter_mut().zip(columns.chunks_exact(rows)) {
+        *length = matrix_dot_adjoint(column, column).real().into();
+        if !length.is_finite() || (*length == 0. && column.iter().any(|&value| value != T::zero()))
+        {
+            return false;
+        }
+    }
+    let epsilon: f64 = T::Real::epsilon().into();
+    let minimum_normal: f64 = T::Real::minimum_normal().into();
+    let largest = squared.iter().copied().fold(0., f64::max);
+    let floor = ((64. * epsilon).powi(2) * largest).max(minimum_normal.sqrt());
+    let ceiling = minimum_normal.sqrt().recip();
+    if largest > ceiling || squared.iter().any(|&length| length != 0. && length < floor) {
+        return false;
+    }
+    for _ in 0..(32 + 4 * k.ilog2()) {
+        let mut changed = false;
+        for q in 1..k {
+            for p in 0..q {
+                let (np, nq) = (squared[p], squared[q]);
+                if np == 0. || nq == 0. {
+                    continue;
+                }
+                let (left, right) = pair(columns, rows, p, q);
+                let dot: f64 = matrix_dot_adjoint(left, right).real().into();
+                if dot.abs() <= 8. * epsilon * (np * nq).sqrt() {
+                    continue;
+                }
+                let gap = nq - np;
+                let coupling = 2. * dot;
+                let t = coupling * 1_f64.copysign(gap) / (gap.abs() + finite_hypot(gap, coupling));
+                let cosine = 1. / (1. + t * t).sqrt();
+                let sine = T::from_real(T::Real::from_f64(cosine * t));
+                rotate_columns(left, right, T::Real::from_f64(cosine), sine, sine);
+                squared[p] = matrix_dot_adjoint(left, left).real().into();
+                squared[q] = matrix_dot_adjoint(right, right).real().into();
+                if !(floor..=ceiling).contains(&squared[p])
+                    || !(floor..=ceiling).contains(&squared[q])
+                {
+                    return false;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            for (norm, &length) in norms.iter_mut().zip(squared.iter()) {
+                *norm = ColumnNorm::new(length.sqrt());
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn diagonalize<T: SvdScalar>(
     columns: &mut [T],
     rows: usize,
@@ -717,9 +974,9 @@ fn diagonalize<T: SvdScalar>(
                 };
                 let gap = (b - a) * (b + a);
                 let coupling = 2. * gamma * a * b;
-                let denom = gap.abs() + gap.hypot(coupling);
+                let denom = gap.abs() + finite_hypot(gap, coupling);
                 let t = (coupling / denom).copysign(gap);
-                let cosine = t.hypot(1.).recip();
+                let cosine = (1. + t * t).sqrt().recip();
                 let c = T::Real::from_f64(cosine);
                 let phase = correlation.svd_divide(T::Real::from_f64(gamma));
 
@@ -850,5 +1107,89 @@ fn read<T: SvdScalar>(out: MatrixRef<'_, T>, i: usize, j: usize, adjoint: bool) 
         out[(j, i)].conj()
     } else {
         out[(i, j)]
+    }
+}
+
+#[cfg(test)]
+mod gram_tests {
+    use super::{gesvd, try_gram_values, MatrixRef};
+
+    #[test]
+    fn guarded_values_path_keeps_clustered_scales_and_rank() {
+        const N: usize = 16;
+        const ROWS: usize = N * 2;
+        const STRIDE: usize = N + 3;
+        let cutoff = 0.5;
+        let step = 2_f64.powi(-12);
+        for (smallest, scale, accepted) in [
+            (cutoff + step, 1., true),
+            (cutoff - step, 1., false),
+            (0., 1., false),
+            (1., 2_f64.powi(-600), false),
+            (1., 2_f64.powi(600), false),
+        ] {
+            let mut expected = [2.; N];
+            expected[0] = 4.;
+            expected[1] += 2_f64.powi(-30);
+            expected[N - 1] = smallest;
+            let mut a = [f64::NAN; ROWS * STRIDE];
+            for (i, row) in a.chunks_exact_mut(STRIDE).enumerate() {
+                for (j, entry) in row[..N].iter_mut().enumerate() {
+                    // The normalized Hadamard similarity preserves the
+                    // known singular values and keeps the matrix dense.
+                    *entry = if i < N {
+                        let dot = expected
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &value)| {
+                                if (((i ^ j) & k).count_ones() & 1) == 0 {
+                                    value
+                                } else {
+                                    -value
+                                }
+                            })
+                            .sum::<f64>();
+                        (scale / N as f64) * dot
+                    } else {
+                        0.
+                    };
+                }
+            }
+            let a = MatrixRef::with_stride(&a, ROWS, N, STRIDE).unwrap();
+            let mut values = [-1.; N];
+            assert_eq!(
+                try_gram_values(a, &mut values, &mut Vec::new()).unwrap(),
+                accepted,
+                "smallest={smallest:e}, scale={scale:e}",
+            );
+            if !accepted {
+                assert_eq!(values, [-1.; N]);
+                gesvd(a, &mut values, None, None).unwrap();
+            }
+            for (&want, actual) in expected.iter().zip(values) {
+                assert!(
+                    (actual / scale - want).abs() < 2e-13,
+                    "expected {want:e}, got {:e} after undoing scale",
+                    actual / scale,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn values_only_preserves_a_tiny_nonzero_direction_after_gram_fallback() {
+        const N: usize = 16;
+        let mut a = [0.; 2 * N * N];
+        for i in 0..N {
+            a[i * N + i] = 1.;
+        }
+        a[1] = 1.;
+        a[N + 1] = 1e-12;
+        let a = MatrixRef::new(&a, 2 * N, N).unwrap();
+        let mut values = [-1.; N];
+        assert!(!try_gram_values(a, &mut values, &mut Vec::new()).unwrap());
+        assert_eq!(values, [-1.; N]);
+        gesvd(a, &mut values, None, None).unwrap();
+        assert!((values[N - 1] / (1e-12 / 2_f64.sqrt()) - 1.).abs() < 2e-13);
     }
 }

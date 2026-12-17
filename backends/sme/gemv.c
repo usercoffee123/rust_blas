@@ -3,6 +3,14 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 
+#define DOT_SCALAR double
+#define DOT_LANE "d"
+#define DOT_LOAD "ld1d"
+#include "gemv_dot_panel.h"
+#undef DOT_LOAD
+#undef DOT_LANE
+#undef DOT_SCALAR
+
 static int has_feature(const char *name) {
     int supported = 0;
     size_t size = sizeof(supported);
@@ -193,8 +201,68 @@ void dot_block(size_t rows, size_t n, size_t stride, const double *a,
     }
 }
 
+static inline __attribute__((always_inline))
+svfloat64_t sum_four(svfloat64x4_t terms) __arm_streaming {
+    const svbool_t all = svptrue_b64();
+    const svfloat64_t lo = svadd_f64_x(all, svget4_f64(terms, 0), svget4_f64(terms, 1));
+    const svfloat64_t hi = svadd_f64_x(all, svget4_f64(terms, 2), svget4_f64(terms, 3));
+    return svadd_f64_x(all, lo, hi);
+}
+
+static inline __attribute__((always_inline))
+void dot_store_tile(svfloat64x4_t lo, svfloat64x4_t hi, double alpha, double beta,
+                    double *y) __arm_streaming {
+    const svbool_t all = svptrue_b64();
+    svfloat64_t result = svmul_n_f64_x(all, svadd_f64_x(all, sum_four(lo), sum_four(hi)), alpha);
+    if (beta != 0.0)
+        result = svmla_n_f64_x(all, result, svld1_f64(all, y), beta);
+    svst1_f64(all, y, result);
+}
+
+static inline __attribute__((always_inline))
+void grouped_dot_block(size_t n, size_t stride, double alpha, const double *a,
+                     const double *x, double beta, double *y)
+                     __arm_streaming __arm_inout("za") {
+    svzero_za();
+    // Keep the short loop unrolled. Repeat the same compact load sequence
+    // for longer rows to avoid growing the inner loop.
+    if (n < 256) {
+        for (size_t j = 0; j < n; j += GROUP_WIDTH)
+            short_dot_panel(a + j, stride * sizeof(double), x + j, n - j);
+    } else {
+#pragma clang loop unroll(disable)
+        for (size_t j = 0; j < n; j += GROUP_WIDTH)
+            short_dot_panel(a + j, stride * sizeof(double), x + j, n - j);
+    }
+
+    // Transpose the partial sums for the 16 output rows through two ZA tiles.
+    const svfloat64x4_t r0 = svread_za64_f64_vg1x4(0);
+    const svfloat64x4_t r1 = svread_za64_f64_vg1x4(1);
+    const svfloat64x4_t r2 = svread_za64_f64_vg1x4(2);
+    const svfloat64x4_t r3 = svread_za64_f64_vg1x4(3);
+    svwrite_hor_za64_f64_vg4(0, 0, r0);
+    svwrite_hor_za64_f64_vg4(0, 4, r1);
+    svwrite_hor_za64_f64_vg4(1, 0, r2);
+    svwrite_hor_za64_f64_vg4(1, 4, r3);
+    dot_store_tile(svread_ver_za64_f64_vg4(0, 0), svread_ver_za64_f64_vg4(0, 4), alpha, beta, y);
+    dot_store_tile(svread_ver_za64_f64_vg4(1, 0), svread_ver_za64_f64_vg4(1, 4), alpha, beta, y + 8);
+}
+
 __arm_new("za") __arm_locally_streaming
-int blas_sme2_f64_gemv_notrans(size_t m, size_t n, size_t stride, double alpha,
+static int notransposed_grouped(size_t m, size_t n, size_t stride, double alpha,
+                             const double *a, const double *x, double beta, double *y) {
+    if (svcntsd() != 8)
+        return 0;
+    const size_t end = m / GROUPS * GROUPS;
+    for (size_t i = 0; i < end; i += GROUPS)
+        grouped_dot_block(n, stride, alpha, a + i * stride, x, beta, y + i);
+    if (end < m)
+        dot_block(m - end, n, stride, a + end * stride, x, alpha, beta, y + end);
+    return 1;
+}
+
+__arm_new("za") __arm_locally_streaming
+static int notransposed(size_t m, size_t n, size_t stride, double alpha,
                                const double *a, const double *x, double beta, double *y) {
     if (svcntsd() != 8)
         return 0;
@@ -204,4 +272,11 @@ int blas_sme2_f64_gemv_notrans(size_t m, size_t n, size_t stride, double alpha,
     if (end < m)
         dot_block(m - end, n, stride, a + end * stride, x, alpha, beta, y + end);
     return 1;
+}
+
+int blas_sme2_f64_gemv_notrans(size_t m, size_t n, size_t stride, double alpha,
+                            const double *a, const double *x, double beta, double *y) {
+    if (n <= 4096)
+        return notransposed_grouped(m, n, stride, alpha, a, x, beta, y);
+    return notransposed(m, n, stride, alpha, a, x, beta, y);
 }

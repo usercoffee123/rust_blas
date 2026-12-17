@@ -11,8 +11,8 @@ fn pack_left<T: Copy>(
     a: MatrixRef<'_, T>,
     op: Transpose,
     panel_rows: usize,
-    mut pack: impl FnMut(usize, T) -> bool,
-) -> bool {
+    mut pack: impl FnMut(usize, T),
+) {
     let (m, k) = a.op_shape(op);
     const TILE: usize = 32;
     for row in (0..m).step_by(panel_rows) {
@@ -23,23 +23,18 @@ fn pack_left<T: Copy>(
                 let end = (depth + TILE).min(k);
                 for i in 0..rows {
                     for (q, &z) in a.row(row + i)[depth..end].iter().enumerate() {
-                        if !pack(offset + (depth + q) * rows + i, z) {
-                            return false;
-                        }
+                        pack(offset + (depth + q) * rows + i, z);
                     }
                 }
             }
         } else {
             for p in 0..k {
                 for (i, &z) in a.row(p)[row..row + rows].iter().enumerate() {
-                    if !pack(offset + p * rows + i, z) {
-                        return false;
-                    }
+                    pack(offset + p * rows + i, z);
                 }
             }
         }
     }
-    true
 }
 
 macro_rules! complex_product {
@@ -61,7 +56,7 @@ macro_rules! complex_product {
             let zero = <$type>::new(0., 0.);
             let narrow_panel = m >= 64 && n >= 32 && k >= 512;
             if !self.sme.$available()
-                || (m.min(n).min(k) < 128 && !narrow_panel)
+                || (m.min(n).min(k) < 32 && !narrow_panel)
                 || alpha == zero
                 || !alpha.re.is_finite()
                 || !alpha.im.is_finite()
@@ -87,67 +82,70 @@ macro_rules! complex_product {
             let (a_components, rest) = scratch[..len].split_at_mut(alen);
             let (ar, ai) = a_components.split_at_mut(alen / 2);
             let (interleaved_b, interleaved_c) = rest.split_at_mut(blen);
-            let mut max_a: $real = 0.;
-            if !pack_left(a, op_a, $rows, |index, z| {
-                if !z.re.is_finite() || !z.im.is_finite() {
-                    return false;
-                }
-                max_a = max_a.max(z.re.abs()).max(z.im.abs());
+            pack_left(a, op_a, $rows, |index, z| {
                 ar[index] = z.re;
                 ai[index] = if op_a == Transpose::ConjugateTranspose {
                     -z.im
                 } else {
                     z.im
                 };
-                true
-            }) {
-                return false;
-            }
-            let mut max_b: $real = 0.;
+            });
             const TILE: usize = 32;
             const COLS: usize = $cols;
-            let mut pack_b = |index: usize, z: $type| {
-                if !z.re.is_finite() || !z.im.is_finite() {
-                    return false;
-                }
-                max_b = max_b.max(z.re.abs()).max(z.im.abs());
-                interleaved_b[index] = z.re;
-                interleaved_b[index + 1] = if op_b == Transpose::ConjugateTranspose {
-                    -z.im
-                } else {
-                    z.im
-                };
-                true
-            };
-            for col in (0..n).step_by(COLS) {
-                let cols = (n - col).min(COLS);
-                let offset = 2 * col * k;
-                if op_b == Transpose::None {
-                    for p in 0..k {
-                        for (j, &z) in b.row(p)[col..col + cols].iter().enumerate() {
-                            if !pack_b(offset + 2 * (p * cols + j), z) {
-                                return false;
-                            }
+            if op_b == Transpose::None {
+                for col in (0..n).step_by(COLS) {
+                    let cols = (n - col).min(COLS);
+                    let offset = 2 * col * k;
+                    let (panel, _) =
+                        interleaved_b[offset..offset + 2 * k * cols].as_chunks_mut::<2>();
+                    for (p, dst) in panel.chunks_exact_mut(cols).enumerate() {
+                        let source = &b.row(p)[col..col + cols];
+                        for (pair, z) in dst.iter_mut().zip(source) {
+                            *pair = [z.re, z.im];
                         }
                     }
-                } else {
+                }
+            } else {
+                let conj = op_b == Transpose::ConjugateTranspose;
+                for col in (0..n).step_by(COLS) {
+                    let cols = (n - col).min(COLS);
+                    let offset = 2 * col * k;
                     for depth in (0..k).step_by(TILE) {
                         let end = (depth + TILE).min(k);
                         for j in 0..cols {
                             for (q, &z) in b.row(col + j)[depth..end].iter().enumerate() {
-                                if !pack_b(offset + 2 * ((depth + q) * cols + j), z) {
-                                    return false;
-                                }
+                                let index = offset + 2 * ((depth + q) * cols + j);
+                                interleaved_b[index] = z.re;
+                                interleaved_b[index + 1] = if conj { -z.im } else { z.im };
                             }
                         }
                     }
                 }
             }
-            // Bound each separately accumulated component, allowing for the
-            // final sum/difference and rounding. Extreme or non-finite inputs
-            // retain the portable path's per-product cancellation behavior.
-            if max_a > <$real>::MAX / (8. * k as $real) / max_b {
-                return false;
+            // Scan the packed panels with a vectorizable fixed bound. Outliers
+            // use a second pass to retain support for asymmetric input scales.
+            let limit = <$real>::MAX / (8. * k as $real);
+            let bound = limit.sqrt();
+            let bounded = |good, v: &$real| good & (v.abs() <= bound);
+            if !ar.iter().chain(ai.iter()).fold(true, bounded)
+                || !interleaved_b.iter().fold(true, bounded)
+            {
+                let magnitude = |max: $real, v: &$real| {
+                    if v.is_finite() {
+                        Some(max.max(v.abs()))
+                    } else {
+                        None
+                    }
+                };
+                let Some(max_a) = ar.iter().chain(ai.iter()).try_fold(0., magnitude) else {
+                    return false;
+                };
+                let Some(max_b) = interleaved_b.iter().try_fold(0., magnitude) else {
+                    return false;
+                };
+                if max_a > limit / max_b {
+                    return false;
+                }
             }
             if !self
                 .sme
@@ -221,7 +219,6 @@ macro_rules! complex_product {
             pack_left(a, op, $rows, |index, z| {
                 ar[index] = z.re;
                 ai[index] = if conj { -z.im } else { z.im };
-                true
             });
             // A supplies both operands. Bound every component so the
             // independent sums and their final combination stay finite.

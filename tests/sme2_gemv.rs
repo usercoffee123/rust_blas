@@ -84,6 +84,7 @@ fn sme2_gemv_notrans_handles_row_and_depth_tails() {
         (35, 547, 551),
         (17, 513, 515),
         (129, 129, 133),
+        (99, 101, 105),
         (64, 128, 129),
     ] {
         let mut storage = vec![f64::NAN; (m - 1) * stride + n];
@@ -143,13 +144,13 @@ fn sme2_gemv_notrans_fallback_preserves_shortcuts() {
 
     let mut y = [5.; 96];
     assert_eq!(
-        MatrixRef::new(&[1.; 96 * 127], 96, 127)
+        MatrixRef::new(&[1.; 96 * 95], 96, 95)
             .unwrap()
-            .mul_vec_into_with_sme(&[1.; 127], &mut y, GemvOptions::default(), sme.as_ref())
+            .mul_vec_into_with_sme(&[1.; 95], &mut y, GemvOptions::default(), sme.as_ref())
             .unwrap(),
         GemvBackend::Portable
     );
-    assert_eq!(y, [127.; 96]);
+    assert_eq!(y, [95.; 96]);
 
     let short = MatrixRef::new(&[1.; 8], 2, 4).unwrap();
     let mut y = [5.; 2];
@@ -182,32 +183,37 @@ fn sme2_gemv_notrans_fallback_preserves_shortcuts() {
 #[test]
 fn fp32_sme2_gemv_handles_partial_vectors_and_padded_rows() {
     let sme = Sme::detect();
-    let (m, n, stride) = (67, 269, 273);
-    let mut storage = vec![f32::NAN; (m - 1) * stride + n];
-    for i in 0..m {
-        for j in 0..n {
-            storage[i * stride + j] = ((i * 5 + j * 11) % 19) as f32 - 9.;
-        }
-    }
-    let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
-    for (op, input, output) in [(Transpose::None, n, m), (Transpose::Transpose, m, n)] {
-        let x: Vec<_> = (0..input).map(|i| (i % 13) as f32 - 6.).collect();
-        for beta in [0., -0.25] {
-            let mut y = vec![if beta == 0. { f32::NAN } else { 3. }; output];
-            let mut expected = y.clone();
-            let options = GemvOptions {
-                op,
-                alpha: 0.75,
-                beta,
-            };
-            a.mul_vec_into_with(&x, &mut expected, options).unwrap();
-            let backend = a
-                .mul_vec_into_with_sme_f32(&x, &mut y, options, sme.as_ref())
-                .unwrap();
-            if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
-                assert_eq!(backend, GemvBackend::Sme2);
+    for (m, n, stride) in [(97, 101, 105), (67, 269, 273)] {
+        let mut storage = vec![f32::NAN; (m - 1) * stride + n];
+        for i in 0..m {
+            for j in 0..n {
+                storage[i * stride + j] = ((i * 5 + j * 11) % 19) as f32 - 9.;
             }
-            assert_eq!(y, expected);
+        }
+        let a = MatrixRef::with_stride(&storage, m, n, stride).unwrap();
+        for (op, input, output) in [(Transpose::None, n, m), (Transpose::Transpose, m, n)] {
+            let x: Vec<_> = (0..input).map(|i| (i % 13) as f32 - 6.).collect();
+            for beta in [0., -0.25] {
+                let initial = if beta == 0. { f32::NAN } else { 3. };
+                let mut y = vec![initial; output + 2];
+                y[0] = 51.;
+                y[output + 1] = 57.;
+                let mut expected = vec![initial; output];
+                let options = GemvOptions {
+                    op,
+                    alpha: 0.75,
+                    beta,
+                };
+                a.mul_vec_into_with(&x, &mut expected, options).unwrap();
+                let backend = a
+                    .mul_vec_into_with_sme_f32(&x, &mut y[1..=output], options, sme.as_ref())
+                    .unwrap();
+                if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
+                    assert_eq!(backend, GemvBackend::Sme2, "{m}×{n}, {op:?}");
+                }
+                assert_eq!(y[1..=output], expected, "{m}×{n}, {op:?}, beta = {beta}");
+                assert_eq!((y[0], y[output + 1]), (51., 57.));
+            }
         }
     }
 }

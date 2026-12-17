@@ -94,6 +94,10 @@ fn sme_panel_and_rectangular_edges() {
         (65, 8, 11),
         (33, 65, 35),
         (63, 65, 67),
+        (64, 64, 65),
+        (64, 65, 65),
+        (65, 64, 65),
+        (100, 113, 95),
     ] {
         let a: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 - 5.).collect();
         let b: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 - 3.).collect();

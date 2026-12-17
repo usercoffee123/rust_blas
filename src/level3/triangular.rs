@@ -63,9 +63,15 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
 ) {
-    if crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None && a.rows() >= 2 {
-        triangular_left_tiled::<T, SOLVE>(alpha, a, upper, diagonal, b);
-        return;
+    if crate::matrix::use_tiled_triangular_left::<T>() && a.rows() >= 2 {
+        if op == Transpose::None {
+            triangular_left_tiled::<T, SOLVE, false>(alpha, a, upper, diagonal, b);
+            return;
+        }
+        if SOLVE && b.cols() >= 4 {
+            triangular_left_tiled::<T, SOLVE, true>(alpha, a, upper, diagonal, b);
+            return;
+        }
     }
     let dim = a.rows();
     let unit = diagonal == Diagonal::Unit;
@@ -105,7 +111,7 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
     }
 }
 
-fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool>(
+fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool, const TRANSPOSED: bool>(
     alpha: T,
     a: &MatrixRef<'_, T>,
     upper: bool,
@@ -113,14 +119,21 @@ fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool>(
     b: &mut MatrixMut<'_, T>,
 ) {
     match b.cols() {
-        1..=3 => triangular_left_registers::<T, SOLVE, 2>(alpha, a, upper, diagonal, b),
-        4..=7 => triangular_left_registers::<T, SOLVE, 4>(alpha, a, upper, diagonal, b),
-        8..=15 => triangular_left_registers::<T, SOLVE, 8>(alpha, a, upper, diagonal, b),
-        _ => triangular_left_registers::<T, SOLVE, 16>(alpha, a, upper, diagonal, b),
+        1..=3 => triangular_left_registers::<T, SOLVE, TRANSPOSED, 2>(alpha, a, upper, diagonal, b),
+        4..=7 => triangular_left_registers::<T, SOLVE, TRANSPOSED, 4>(alpha, a, upper, diagonal, b),
+        8..=15 => {
+            triangular_left_registers::<T, SOLVE, TRANSPOSED, 8>(alpha, a, upper, diagonal, b)
+        }
+        _ => triangular_left_registers::<T, SOLVE, TRANSPOSED, 16>(alpha, a, upper, diagonal, b),
     }
 }
 
-fn triangular_left_registers<T: MatrixScalar, const SOLVE: bool, const TILE: usize>(
+fn triangular_left_registers<
+    T: MatrixScalar,
+    const SOLVE: bool,
+    const TRANSPOSED: bool,
+    const TILE: usize,
+>(
     alpha: T,
     a: &MatrixRef<'_, T>,
     upper: bool,
@@ -133,17 +146,59 @@ fn triangular_left_registers<T: MatrixScalar, const SOLVE: bool, const TILE: usi
         let unit = diagonal == Diagonal::Unit;
         let diag = if unit { T::one() } else { stored[i] };
         let factor = if SOLVE { alpha } else { diag };
-        let coefficients = if upper {
-            &stored[i + 1..]
+        let peers = if upper { i + 1..a.rows() } else { 0..i };
+        // The register path is enabled only for real FP64. For a
+        // transposed solve, borrow coefficients down the stored column.
+        let (coefficients, stride) = if TRANSPOSED && !peers.is_empty() {
+            let stride = a.row_stride();
+            let start = peers.start * stride + i;
+            let end = (peers.end - 1) * stride + i + 1;
+            (&a.backing_slice()[start..end], stride)
         } else {
-            &stored[..i]
+            (&stored[peers], 1)
         };
         let (dst, peer_rows) = b.row_with_peers(i, !upper);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if SOLVE && !TRANSPOSED && TILE == 8 && dst.len() == TILE {
+            if let Some(data) = peer_rows.contiguous_data() {
+                let (rows, _) = data.as_chunks::<TILE>();
+                let (dst, _) = dst.as_chunks_mut::<TILE>();
+                let dst = &mut dst[0];
+                let mut values = dst.map(|value| alpha * value);
+                // Four independent sums give the fused vector operations
+                // enough work while each accumulator is in flight.
+                let (weights, tail) = coefficients.as_chunks::<4>();
+                let (groups, remaining) = rows.as_chunks::<4>();
+                let mut sums = [[T::zero(); TILE]; 4];
+                for (coefficients, rows) in weights.iter().zip(groups) {
+                    for ((sum, &coefficient), row) in sums.iter_mut().zip(coefficients).zip(rows) {
+                        for (value, &rhs) in sum.iter_mut().zip(row) {
+                            *value = T::triangular_madd(coefficient, rhs, *value);
+                        }
+                    }
+                }
+                let [sum0, sum1, sum2, sum3] = sums;
+                for (lane, value) in values.iter_mut().enumerate() {
+                    *value = *value - ((sum0[lane] + sum1[lane]) + (sum2[lane] + sum3[lane]));
+                }
+                for (&coefficient, row) in tail.iter().zip(remaining) {
+                    for (value, &rhs) in values.iter_mut().zip(row) {
+                        *value = *value - coefficient * rhs;
+                    }
+                }
+                *dst = if unit {
+                    values
+                } else {
+                    values.map(|value| value / diag)
+                };
+                continue;
+            }
+        }
         let mut tiles = dst.chunks_exact_mut(TILE);
         for (tile, dst) in tiles.by_ref().enumerate() {
             let col = tile * TILE;
             let mut v: [T; TILE] = std::array::from_fn(|lane| factor * dst[lane]);
-            for (p, &coefficient) in coefficients.iter().enumerate() {
+            for (p, &coefficient) in coefficients.iter().step_by(stride).enumerate() {
                 let src = &peer_rows.row(p)[col..col + TILE];
                 for (v, &src) in v.iter_mut().zip(src) {
                     let value = coefficient * src;
@@ -165,7 +220,7 @@ fn triangular_left_registers<T: MatrixScalar, const SOLVE: bool, const TILE: usi
         let tail_start = dst.len() / TILE * TILE;
         for (j, dst) in dst[tail_start..].iter_mut().enumerate() {
             let mut v = factor * *dst;
-            for (p, &coefficient) in coefficients.iter().enumerate() {
+            for (p, &coefficient) in coefficients.iter().step_by(stride).enumerate() {
                 let value = coefficient * peer_rows.row(p)[tail_start + j];
                 v = if SOLVE { v - value } else { v + value };
             }
@@ -205,7 +260,7 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
         let diag = a.submatrix(first..end, first..end);
         let (mut before, mut tail) = b.split_rows(first);
         let (mut block, mut after) = tail.split_rows(end - first);
-        triangular_left_tiled::<T, SOLVE>(T::one(), &diag, upper, diagonal, &mut block);
+        triangular_left_tiled::<T, SOLVE, false>(T::one(), &diag, upper, diagonal, &mut block);
         let (peers, range) = if forward {
             (&mut after, end..dim)
         } else {

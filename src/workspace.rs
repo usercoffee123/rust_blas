@@ -174,6 +174,30 @@ fn operand_rows<T>(
 
 impl GemmWorkspace {
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_s_rank_k(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        out: &mut MatrixMut<'_, f32>,
+        options: crate::ops::RankKOptions<f32>,
+    ) -> bool {
+        self.apple
+            .as_mut()
+            .is_some_and(|apple| apple.try_s_rank_k(a, out, options))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_d_rank_k(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        out: &mut MatrixMut<'_, f64>,
+        options: crate::ops::RankKOptions<f64>,
+    ) -> bool {
+        self.apple
+            .as_mut()
+            .is_some_and(|apple| apple.try_d_rank_k(a, out, options))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     complex_workspace!(try_cgemm, try_c_rank_k, crate::Complex32);
     #[cfg(feature = "sme2-gemm")]
     complex_workspace!(try_zgemm, try_z_rank_k, crate::Complex64);

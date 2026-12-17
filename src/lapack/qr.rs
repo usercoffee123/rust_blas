@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     level2::{gemv, ger},
+    matrix::{four_row_dot, matrix_dot},
     Diagonal, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Side, Transpose, Triangle,
 };
 
@@ -350,8 +351,13 @@ fn make_reflector<T: LapackReal>(v: &mut [T]) -> (T, T) {
     // Normalize before computing beta and v. This avoids both overflowing
     // alpha - beta and taking the reciprocal of a subnormal denominator.
     let leading = *alpha / magnitude;
-    for entry in tail.iter_mut() {
-        *entry = *entry / magnitude;
+    let reciprocal = T::one() / magnitude;
+    if magnitude.is_finite() && reciprocal.is_finite() && reciprocal >= T::minimum_normal() {
+        T::scale_vector(tail, reciprocal);
+    } else {
+        for entry in tail.iter_mut() {
+            *entry = *entry / magnitude;
+        }
     }
     let norm = T::vector_norm(tail);
     let length = (leading * leading + norm * norm).sqrt();
@@ -376,6 +382,15 @@ fn factor_with_workspace<T: LapackReal>(
 ) {
     const BLOCK: usize = 64;
     let (m, n) = a.shape();
+    if m >= 64 && (8..=32).contains(&n) {
+        if let Some(mut columns) = pack_columns(a, &mut panels[0]) {
+            for (k, scalar) in tau.iter_mut().enumerate() {
+                *scalar = factor_column(&mut columns, k, v);
+            }
+            unpack_columns(a, columns.as_ref());
+            return;
+        }
+    }
     // On the M4, FP32 tall panels are faster with rank-one updates.
     let fp32_tall = std::mem::size_of::<T>() == 4 && m > n;
     if fp32_tall || tau.len() < 2 * BLOCK || n < 3 * BLOCK {
@@ -542,6 +557,62 @@ fn factor_step<T: LapackReal>(
     scalar
 }
 
+fn pack_columns<'a, T: LapackReal>(
+    a: &MatrixMut<'_, T>,
+    storage: &'a mut Vec<T>,
+) -> Option<MatrixMut<'a, T>> {
+    let (m, n) = a.shape();
+    resize_workspace(storage, m.checked_mul(n)?, T::zero()).ok()?;
+    let mut columns = MatrixMut::new(storage, n, m).expect("allocated packed columns");
+    for i in 0..m {
+        for (j, &value) in a.row(i).iter().enumerate() {
+            columns[(j, i)] = value;
+        }
+    }
+    Some(columns)
+}
+
+fn unpack_columns<T: LapackReal>(a: &mut MatrixMut<'_, T>, columns: MatrixRef<'_, T>) {
+    for i in 0..a.rows() {
+        for (j, value) in a.row_mut(i).iter_mut().enumerate() {
+            *value = columns[(j, i)];
+        }
+    }
+}
+
+fn factor_column<T: LapackReal>(columns: &mut MatrixMut<'_, T>, k: usize, scratch: &mut [T]) -> T {
+    let (mut leading, mut trailing) = columns.split_rows(k + 1);
+    let reflector = &mut leading.row_mut(k)[k..];
+    let (beta, scalar) = make_reflector(reflector);
+    if scalar != T::zero() {
+        let scaled = &mut scratch[..reflector.len()];
+        for (value, &v) in scaled.iter_mut().zip(reflector.iter()) {
+            *value = scalar * v;
+        }
+        let width = trailing.rows() / 4 * 4;
+        for first in (0..width).step_by(4) {
+            let rows = std::array::from_fn(|i| &trailing.row(first + i)[k..]);
+            let projected = four_row_dot(rows, reflector)
+                .unwrap_or_else(|| rows.map(|row| matrix_dot(reflector, row)));
+            for (i, projection) in projected.into_iter().enumerate() {
+                let target = &mut trailing.row_mut(first + i)[k..];
+                for (value, &v) in target.iter_mut().zip(scaled.iter()) {
+                    *value = *value - v * projection;
+                }
+            }
+        }
+        for j in width..trailing.rows() {
+            let target = &mut trailing.row_mut(j)[k..];
+            let projection = matrix_dot(reflector, target);
+            for (value, &v) in target.iter_mut().zip(scaled.iter()) {
+                *value = *value - v * projection;
+            }
+        }
+    }
+    reflector[0] = beta;
+    scalar
+}
+
 fn apply<T: LapackReal>(
     side: Side,
     op: Transpose,
@@ -572,8 +643,17 @@ fn apply<T: LapackReal>(
     }
 }
 
-fn apply_one<T: LapackReal>(side: Side, v: &[T], t: T, c: MatrixMut<'_, T>, work: &mut [T]) {
+fn apply_one<T: LapackReal>(side: Side, v: &[T], t: T, mut c: MatrixMut<'_, T>, work: &mut [T]) {
     if t == T::zero() || c.rows() == 0 || c.cols() == 0 {
+        return;
+    }
+    if side == Side::Left && c.cols() == 1 && c.row_stride() == 1 {
+        let rows = c.rows();
+        let target = &mut c.backing_slice_mut()[..rows];
+        let projection = matrix_dot(v, target);
+        for (value, &coefficient) in target.iter_mut().zip(v) {
+            *value = *value - (t * coefficient) * projection;
+        }
         return;
     }
     let (op, len) = match side {

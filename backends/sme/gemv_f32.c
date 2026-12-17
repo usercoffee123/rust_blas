@@ -1,6 +1,14 @@
 #include <arm_sme.h>
 #include <stddef.h>
 
+#define DOT_SCALAR float
+#define DOT_LANE "s"
+#define DOT_LOAD "ld1w"
+#include "gemv_dot_panel.h"
+#undef DOT_LOAD
+#undef DOT_LANE
+#undef DOT_SCALAR
+
 enum { GROUP_WIDTH = 64, GROUPS = 16, BLOCK = GROUP_WIDTH * GROUPS };
 
 static inline __attribute__((always_inline))
@@ -116,6 +124,60 @@ static void dot_block(size_t rows, size_t n, size_t stride, float alpha,
     }
 }
 
+static inline __attribute__((always_inline))
+svfloat32_t sum_four(svfloat32x4_t terms) __arm_streaming {
+    const svbool_t all = svptrue_b32();
+    const svfloat32_t lo = svadd_f32_x(all, svget4_f32(terms, 0), svget4_f32(terms, 1));
+    const svfloat32_t hi = svadd_f32_x(all, svget4_f32(terms, 2), svget4_f32(terms, 3));
+    return svadd_f32_x(all, lo, hi);
+}
+
+static inline __attribute__((always_inline))
+void grouped_dot_block(size_t n, size_t stride, float alpha, const float *a,
+                     const float *x, float beta, float *y)
+                     __arm_streaming __arm_inout("za") {
+    svzero_za();
+#pragma clang loop unroll(disable)
+    for (size_t j = 0; j < n; j += GROUP_WIDTH)
+        short_dot_panel(a + j, stride * sizeof(float), x + j, n - j);
+
+    // Read all groups before reusing the tile. Its vertical slices then
+    // line up the partial sums for an entire output vector.
+    const svfloat32x4_t r0 = svread_za32_f32_vg1x4(0);
+    const svfloat32x4_t r1 = svread_za32_f32_vg1x4(1);
+    const svfloat32x4_t r2 = svread_za32_f32_vg1x4(2);
+    const svfloat32x4_t r3 = svread_za32_f32_vg1x4(3);
+    svwrite_hor_za32_f32_vg4(0, 0, r0);
+    svwrite_hor_za32_f32_vg4(0, 4, r1);
+    svwrite_hor_za32_f32_vg4(0, 8, r2);
+    svwrite_hor_za32_f32_vg4(0, 12, r3);
+
+    const svbool_t all = svptrue_b32();
+    const svfloat32_t lo =
+        svadd_f32_x(all, sum_four(svread_ver_za32_f32_vg4(0, 0)),
+                    sum_four(svread_ver_za32_f32_vg4(0, 4)));
+    const svfloat32_t hi =
+        svadd_f32_x(all, sum_four(svread_ver_za32_f32_vg4(0, 8)),
+                    sum_four(svread_ver_za32_f32_vg4(0, 12)));
+    svfloat32_t result = svmul_n_f32_x(all, svadd_f32_x(all, lo, hi), alpha);
+    if (beta != 0.f)
+        result = svmla_n_f32_x(all, result, svld1_f32(all, y), beta);
+    svst1_f32(all, y, result);
+}
+
+__arm_new("za") __arm_locally_streaming
+static int notransposed_grouped(size_t m, size_t n, size_t stride, float alpha,
+                             const float *a, const float *x, float beta, float *y) {
+    if (svcntsw() != 16)
+        return 0;
+    const size_t end = m / GROUPS * GROUPS;
+    for (size_t i = 0; i < end; i += GROUPS)
+        grouped_dot_block(n, stride, alpha, a + i * stride, x, beta, y + i);
+    if (end < m)
+        dot_block(m - end, n, stride, alpha, a + end * stride, x, beta, y + end);
+    return 1;
+}
+
 __arm_new("za") __arm_locally_streaming
 static int notransposed(size_t m, size_t n, size_t stride, float alpha,
                           const float *a, const float *x, float beta, float *y) {
@@ -133,5 +195,7 @@ int blas_rust_sme2_gemv_f32(size_t m, size_t n, size_t stride, float alpha,
                              int transpose) {
     if (transpose)
         return transposed(m, n, stride, alpha, a, x, beta, y);
+    if (n <= 4096)
+        return notransposed_grouped(m, n, stride, alpha, a, x, beta, y);
     return notransposed(m, n, stride, alpha, a, x, beta, y);
 }

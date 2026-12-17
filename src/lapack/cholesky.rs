@@ -1,4 +1,4 @@
-//! Blocked Cholesky factorization for large matrices.
+//! Blocked Cholesky factorization.
 
 use std::mem::size_of;
 
@@ -9,11 +9,12 @@ use crate::{
 };
 
 use super::{
-    gemm_or_default, potrf_unblocked, report_block_backend, resize_workspace, LapackError,
-    LapackScalar,
+    check_positive_pivot, gemm_or_default, potrf_unblocked, report_block_backend, resize_workspace,
+    LapackError, LapackScalar,
 };
 
 const BLOCK: usize = 64;
+const SMALL_REAL_LIMIT: usize = 128;
 
 pub(super) fn try_potrf<T: LapackScalar>(
     triangle: Triangle,
@@ -22,6 +23,12 @@ pub(super) fn try_potrf<T: LapackScalar>(
     gemm: Option<&mut GemmWorkspace>,
 ) -> Option<Result<(), LapackError>> {
     let n = a.rows();
+    if triangle == Triangle::Lower
+        && (16..=SMALL_REAL_LIMIT).contains(&n)
+        && size_of::<T>() == size_of::<T::Real>()
+    {
+        return Some(factor_lower_real(a));
+    }
     // Smaller FP32 matrices benefit from the unblocked kernel's locality.
     let crossover = if size_of::<T>() == 4 { 1024 } else { 512 };
     if n < crossover {
@@ -37,6 +44,77 @@ pub(super) fn try_potrf<T: LapackScalar>(
     let result = factor(triangle, a, panel, &mut blocks);
     report_block_backend(&blocks);
     Some(result)
+}
+
+// Factor four columns at a time, then apply them together to contiguous
+// prefixes of the remaining rows. The packed panel stores each column
+// contiguously so that the trailing update can use vector loads.
+fn factor_lower_real<T: LapackScalar>(a: &mut MatrixMut<'_, T>) -> Result<(), LapackError> {
+    const PANEL: usize = 4;
+    let n = a.rows();
+    let mut packed = [[T::zero(); SMALL_REAL_LIMIT]; PANEL];
+    for first in (0..n).step_by(PANEL) {
+        let end = (first + PANEL).min(n);
+        let mut diagonal_panel = [[T::zero(); PANEL]; PANEL];
+        let mut reciprocals = [T::zero(); PANEL];
+        for k in first..end {
+            let local = k - first;
+            let row = a.row_mut(k);
+            for j in 0..local {
+                let mut entry = row[first + j];
+                for (&coefficient, &value) in diagonal_panel[j].iter().zip(&row[first..first + j]) {
+                    entry = entry - coefficient * value;
+                }
+                row[first + j] = entry * reciprocals[j];
+            }
+            let mut diagonal = row[k];
+            for &entry in &row[first..k] {
+                diagonal = diagonal - entry * entry;
+            }
+            check_positive_pivot(k, diagonal)?;
+            let root = diagonal.root_diagonal();
+            row[k] = root;
+            diagonal_panel[local][..local].copy_from_slice(&row[first..k]);
+            reciprocals[local] = T::one() / root;
+        }
+        if end == n {
+            break;
+        }
+
+        // Solve each row against the factored diagonal panel in registers.
+        let [_, [l10, ..], [l20, l21, ..], [l30, l31, l32, _]] = diagonal_panel;
+        let [inv0, inv1, inv2, inv3] = reciprocals;
+        let [p0, p1, p2, p3] = &mut packed;
+        for i in end..n {
+            let row = a.row_mut(i)[first..]
+                .first_chunk_mut::<PANEL>()
+                .expect("a full diagonal panel precedes the trailing rows");
+            let [v0, v1, v2, v3] = *row;
+            let v0 = v0 * inv0;
+            let v1 = (v1 - l10 * v0) * inv1;
+            let v2 = ((v2 - l20 * v0) - l21 * v1) * inv2;
+            let v3 = (((v3 - l30 * v0) - l31 * v1) - l32 * v2) * inv3;
+            *row = [v0, v1, v2, v3];
+            [p0[i], p1[i], p2[i], p3[i]] = *row;
+        }
+
+        let [p0, p1, p2, p3] = &packed;
+        for i in end..n {
+            let (w0, w1, w2, w3) = (p0[i], p1[i], p2[i], p3[i]);
+            let cols = end..=i;
+            let row = &mut a.row_mut(i)[cols.clone()];
+            for ((((entry, &x0), &x1), &x2), &x3) in row
+                .iter_mut()
+                .zip(&p0[cols.clone()])
+                .zip(&p1[cols.clone()])
+                .zip(&p2[cols.clone()])
+                .zip(&p3[cols])
+            {
+                *entry = *entry - ((w0 * x0 + w1 * x1) + (w2 * x2 + w3 * x3));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn factor<T: LapackScalar>(

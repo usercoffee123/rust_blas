@@ -747,6 +747,18 @@ fn complex_single_dot_cancels_large_products_before_they_overflow_the_sum() {
 }
 
 #[test]
+fn complex_double_dot_cancels_large_products_before_they_overflow_the_sum() {
+    let x = [Complex64::new(1.0e154, 1.0e154); 65];
+    let y = [Complex64::new(1.0e154, -1.0e154); 65];
+    let dot = x.dot(&y).unwrap();
+    assert_eq!(dot.re, 0.0);
+    assert_eq!(dot.im, f64::NEG_INFINITY);
+    let dot = x.dot_unconjugated(&y).unwrap();
+    assert_eq!(dot.re, f64::INFINITY);
+    assert_eq!(dot.im, 0.0);
+}
+
+#[test]
 fn real_abs_sum_handles_unaligned_vectors_tails_and_nonfinite_values() {
     for n in [0, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 16_387] {
         let mut y: Vec<_> = (0..n + 1).map(|i| (i % 15) as f64 - 7.0).collect();

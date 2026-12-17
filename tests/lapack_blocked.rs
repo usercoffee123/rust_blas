@@ -54,24 +54,24 @@ fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
 
 #[test]
 fn cholesky_reports_global_failure_index_and_preserves_rhs() {
-    let n = 517;
-    let failure = 130;
-    for triangle in [Triangle::Lower, Triangle::Upper] {
-        let mut a = vec![0.; n * n];
-        for i in 0..n {
-            a[i * n + i] = if i == failure { -1. } else { 4. };
+    for (n, failure) in [(19, 5), (517, 130)] {
+        for triangle in [Triangle::Lower, Triangle::Upper] {
+            let mut a = vec![0.; n * n];
+            for i in 0..n {
+                a[i * n + i] = if i == failure { -1. } else { 4. };
+            }
+            let mut b = vec![3.; n * 2];
+            let error = posv(
+                triangle,
+                MatrixMut::new(&mut a, n, n).unwrap(),
+                MatrixMut::new(&mut b, n, 2).unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(error, LapackError::NotPositiveDefinite { index: failure });
+            for i in 0..failure {
+                assert_eq!(a[i * n + i], 2.);
+            }
+            assert!(b.iter().all(|&entry| entry == 3.));
         }
-        let mut b = vec![3.; n * 2];
-        let error = posv(
-            triangle,
-            MatrixMut::new(&mut a, n, n).unwrap(),
-            MatrixMut::new(&mut b, n, 2).unwrap(),
-        )
-        .unwrap_err();
-        assert_eq!(error, LapackError::NotPositiveDefinite { index: failure });
-        for i in 0..failure {
-            assert_eq!(a[i * n + i], 2.);
-        }
-        assert!(b.iter().all(|&entry| entry == 3.));
     }
 }

@@ -246,3 +246,121 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
                c + mw * ldc, scratch, bpbuf, lda, ldb, ldc, ta, tb);
     return 1;
 }
+
+// Transpose complete depth groups four ZA slices at a time. A partial
+// panel uses the same depth-major layout with only its live rows.
+static void pack_eight_rows(size_t rows, size_t k, size_t lda, const double *a,
+                            double *panel) __arm_streaming __arm_inout("za") {
+    const svbool_t live = svwhilelt_b64_u64(0, rows);
+    for (size_t p = 0; p < k; p += 8) {
+        const svbool_t depth = svwhilelt_b64_u64(p, k);
+        for (size_t r = 0; r < rows; ++r)
+            svld1_hor_za64(0, r, depth, a + r * lda + p);
+        if (rows == 8) {
+            svst1_f64_x4(svwhilelt_c64_u64(p * 8, k * 8, 4), panel + p * 8,
+                         svread_ver_za64_f64_vg4(0, 0));
+            if (p + 4 < k)
+                svst1_f64_x4(svwhilelt_c64_u64((p + 4) * 8, k * 8, 4), panel + (p + 4) * 8,
+                             svread_ver_za64_f64_vg4(0, 4));
+        } else {
+            for (size_t q = 0; q < 8 && p + q < k; ++q)
+                svst1_ver_za64(0, q, live, panel + (p + q) * rows);
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void small_tile(const int tiles, size_t rows, size_t cols, size_t k,
+                const double *a, const double *b, double *c, size_t ldb,
+                size_t ldc) __arm_streaming __arm_inout("za") {
+    const svbool_t live = svwhilelt_b64_u64(0, rows);
+    const svbool_t all = svptrue_b64();
+    const svcount_t left = svwhilelt_c64_u64(0, cols, 4);
+    const svcount_t right = svwhilelt_c64_u64(32, cols, 4);
+    const svbool_t first = svwhilelt_b64_u64(0, cols);
+    const svbool_t fifth = svwhilelt_b64_u64(32, cols);
+    svzero_za();
+    size_t p = 0;
+#define MOPA_STEP(ap, bp) do {                                               \
+    if (tiles == 1) {                                                       \
+        svmopa_za64_f64_m(0, live, all, ap, svld1_f64(first, bp));            \
+    } else {                                                               \
+        const svfloat64x4_t bv = svld1_f64_x4(left, bp);                      \
+        svmopa_za64_f64_m(0, live, all, ap, svget4_f64(bv, 0));               \
+        svmopa_za64_f64_m(1, live, all, ap, svget4_f64(bv, 1));               \
+        svmopa_za64_f64_m(2, live, all, ap, svget4_f64(bv, 2));               \
+        svmopa_za64_f64_m(3, live, all, ap, svget4_f64(bv, 3));               \
+    }                                                                      \
+    if (tiles == 5) {                                                       \
+        svmopa_za64_f64_m(4, live, all, ap, svld1_f64(fifth, (bp) + 32));    \
+    } else if (tiles == 8) {                                                \
+        const svfloat64x4_t tail = svld1_f64_x4(right, (bp) + 32);            \
+        svmopa_za64_f64_m(4, live, all, ap, svget4_f64(tail, 0));             \
+        svmopa_za64_f64_m(5, live, all, ap, svget4_f64(tail, 1));             \
+        svmopa_za64_f64_m(6, live, all, ap, svget4_f64(tail, 2));             \
+        svmopa_za64_f64_m(7, live, all, ap, svget4_f64(tail, 3));             \
+    }                                                                      \
+} while (0)
+    if (rows == 8) {
+        const svcount_t four = svptrue_c64();
+        for (; k - p >= 4; p += 4) {
+            const svfloat64x4_t av = svld1_f64_x4(four, a + p * 8);
+            const double *rhs = b + p * ldb;
+            MOPA_STEP(svget4_f64(av, 0), rhs);
+            MOPA_STEP(svget4_f64(av, 1), rhs + ldb);
+            MOPA_STEP(svget4_f64(av, 2), rhs + 2 * ldb);
+            MOPA_STEP(svget4_f64(av, 3), rhs + 3 * ldb);
+        }
+    }
+    for (; p < k; ++p) {
+        const svfloat64_t av = svld1_f64(live, a + p * rows);
+        MOPA_STEP(av, b + p * ldb);
+    }
+#undef MOPA_STEP
+    for (size_t r = 0; r < rows; ++r) {
+        double *dst = c + r * ldc;
+#define STORE(tile) do {                                                     \
+    if (cols > (tile) * 8)                                                   \
+        svst1_hor_za64(tile, r, svwhilelt_b64_u64((tile) * 8, cols),            \
+                      dst + (tile) * 8);                                    \
+} while (0)
+        STORE(0);
+        if (tiles >= 4) {
+            STORE(1); STORE(2); STORE(3);
+        }
+        if (tiles >= 5)
+            STORE(4);
+        if (tiles == 8) {
+            STORE(5); STORE(6); STORE(7);
+        }
+#undef STORE
+    }
+}
+
+// The compact overwrite path needs one eight-row A panel. Complete
+// 64-column blocks and shorter tails use different numbers of ZA tiles.
+__arm_new("za") __arm_locally_streaming
+int blas_rust_sme_dgemm_small(size_t m, size_t n, size_t k, const double *a,
+                             const double *b, double *c, double *scratch,
+                             size_t lda, size_t ldb, size_t ldc) {
+    if (svcntsd() != 8)
+        return 0;
+    for (size_t i = 0; i < m; i += 8) {
+        const size_t rows = m - i < 8 ? m - i : 8;
+        pack_eight_rows(rows, k, lda, a + i * lda, scratch);
+        for (size_t j = 0; j < n; j += 64) {
+            const size_t cols = n - j < 64 ? n - j : 64;
+            const double *rhs = b + j;
+            double *dst = c + i * ldc + j;
+            if (cols > 40)
+                small_tile(8, rows, cols, k, scratch, rhs, dst, ldb, ldc);
+            else if (cols > 32)
+                small_tile(5, rows, cols, k, scratch, rhs, dst, ldb, ldc);
+            else if (cols > 8)
+                small_tile(4, rows, cols, k, scratch, rhs, dst, ldb, ldc);
+            else
+                small_tile(1, rows, cols, k, scratch, rhs, dst, ldb, ldc);
+        }
+    }
+    return 1;
+}

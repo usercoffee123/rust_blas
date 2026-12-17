@@ -325,6 +325,37 @@ fn transposed_dense_triangular_tiles_match_packed_storage() {
 }
 
 #[test]
+fn blocked_dense_triangular_solve_handles_partial_blocks_and_padding() {
+    let (n, stride) = (523, 527);
+    let original: Vec<_> = (0..n).map(|i| (i % 11) as f64 - 5.).collect();
+    let mut storage = vec![f64::NAN; (n - 1) * stride + n];
+    for triangle in [U, L] {
+        for diag in [D, Diagonal::Unit] {
+            storage.fill(f64::NAN);
+            for i in 0..n {
+                let columns = if triangle == U { i..n } else { 0..i + 1 };
+                for j in columns {
+                    storage[i * stride + j] = if i == j {
+                        if diag == D {
+                            2.
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        ((i + j) % 7) as f64 / 8192. - 3. / 8192.
+                    };
+                }
+            }
+            let a = MatrixRef::with_stride(&storage, n, n, stride).unwrap();
+            let mut actual = original.clone();
+            trmv(triangle, N, diag, a, &mut actual).unwrap();
+            trsv(triangle, N, diag, a, &mut actual).unwrap();
+            close(&actual, &original);
+        }
+    }
+}
+
+#[test]
 fn rank_updates_change_only_selected_outputs() {
     let x = [2., -1.];
     let y = [1., 3., -2.];

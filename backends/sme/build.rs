@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=gemm_f32_narrow.c");
     println!("cargo:rerun-if-changed=gemv.c");
     println!("cargo:rerun-if-changed=gemv_f32.c");
+    println!("cargo:rerun-if-changed=gemv_dot_panel.h");
     println!("cargo:rerun-if-changed=gemm_f64.c");
     println!("cargo:rerun-if-changed=gemm_complex.c");
     println!("cargo:rerun-if-env-changed=CC");

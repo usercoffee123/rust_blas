@@ -16,6 +16,15 @@ extern "C" {
         c: *mut f32,
         packed: *mut f32,
     );
+    fn blas_rust_sme_compact_f32(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        scratch: *mut f32,
+    ) -> std::ffi::c_int;
     fn sme_sgemm_grouped(
         m: usize,
         n: usize,
@@ -105,6 +114,14 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
+    fn blas_rust_ssyrk(
+        n: usize,
+        k: usize,
+        a: *const f32,
+        packed: *mut f32,
+        product: *mut f32,
+        upper: std::ffi::c_int,
+    ) -> std::ffi::c_int;
     fn blas_rust_cgemm_split(
         m: usize,
         n: usize,
@@ -149,6 +166,18 @@ extern "C" {
         c: *mut f64,
         upper: bool,
         adjoint: bool,
+    ) -> std::ffi::c_int;
+    fn blas_rust_sme_dgemm_small(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f64,
+        b: *const f64,
+        c: *mut f64,
+        scratch: *mut f64,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
     ) -> std::ffi::c_int;
     fn blas_sme2_dgemm_strided(
         m: usize,
@@ -310,6 +339,48 @@ impl Sme {
     pub fn supports_cgemm(&self) -> bool {
         self.f32_sme2
     }
+
+    /// Computes triangular tiles of a symmetric product into padded scratch.
+    #[doc(hidden)]
+    #[cfg(feature = "sme2-gemm")]
+    pub fn try_ssyrk(
+        &self,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        packed: &mut [f32],
+        product: &mut [f32],
+        _upper: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let padded = n.checked_next_multiple_of(TILE).ok_or(ShapeMismatch)?;
+        if n.checked_mul(k) != Some(a.len())
+            || padded.checked_mul(k) != Some(packed.len())
+            || padded.checked_mul(padded) != Some(product.len())
+        {
+            return Err(ShapeMismatch);
+        }
+        if !self.f32_sme2 || n == 0 || k == 0 {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // SAFETY: The operand and scratch lengths and OS feature have
+            // been checked. Each mutable slice is disjoint from the others.
+            Ok(unsafe {
+                blas_rust_ssyrk(
+                    n,
+                    k,
+                    a.as_ptr(),
+                    packed.as_mut_ptr(),
+                    product.as_mut_ptr(),
+                    _upper.into(),
+                )
+            } != 0)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Ok(false)
+    }
+
     /// Returns a handle only if macOS reports SME support on this process's CPU.
     /// Always returns `None` on other targets.
     pub fn detect() -> Option<Self> {
@@ -369,7 +440,7 @@ impl Sme {
         if !fits || x.len() != inner || y.len() != out {
             return Err(ShapeMismatch);
         }
-        if !self.f32_sme2 || m.min(n) < 64 || (!transpose && n < 256) || alpha == 0. {
+        if !self.f32_sme2 || m.min(n) < 64 || (!transpose && n < 96) || alpha == 0. {
             return Ok(false);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -476,7 +547,7 @@ impl Sme {
         if !self.gemv_f64
             || alpha == 0.
             || out < 16
-            || (!transposed && inner < 128)
+            || (!transposed && inner < 96)
             || !(min_elements..=max_elements).contains(&elements)
         {
             return Ok(false);
@@ -626,6 +697,34 @@ impl Sme {
             return Ok(false);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if (64..=160).contains(&m)
+            && (64..=160).contains(&n)
+            && (64..=160).contains(&k)
+            && !ta
+            && !tb
+            && alpha == 1.
+            && beta == 0.
+            && (m % 16 != 0 || n % 32 != 0 || k % 8 != 0)
+        {
+            // SAFETY: Checked operand spans cover all live rows. The
+            // exclusive scratch contains m*k elements for the eight-row
+            // panel, and detection established SME2 and FP64 ZA support.
+            return Ok(unsafe {
+                blas_rust_sme_dgemm_small(
+                    m,
+                    n,
+                    k,
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    c.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    lda,
+                    ldb,
+                    ldc,
+                )
+            } != 0);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         // SAFETY: Checked lengths cover all accesses. C and scratch
         // are exclusively borrowed, and the OS confirmed FP64 ZA.
         return Ok(unsafe {
@@ -748,7 +847,11 @@ impl Sme {
             return Ok(());
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.f32_sme2 && n <= 16 && m >= 512 && m % 64 == 0 && k >= 256 && k % 64 == 0 {
+        if self.f32_sme2 && m % 64 == 0 && k % 64 == 0 && {
+            let full_tiles = (32..=128).contains(&n) && n % 32 == 0;
+            (m >= 512 && k >= 256 && (n <= 16 || full_tiles))
+                || ((64..=256).contains(&m) && (64..=256).contains(&k) && full_tiles)
+        } {
             // SAFETY: The checked sizes exactly cover the disjoint operands.
             // Detection established SME2 and 16 lanes, and the narrow kernel
             // takes complete 64-row and 64-depth groups. The checked m*k
@@ -765,6 +868,30 @@ impl Sme {
                 );
             }
             return Ok(());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.f32_sme2
+            && (64..=256).contains(&m)
+            && (64..=256).contains(&n)
+            && (64..=256).contains(&k)
+        {
+            // SAFETY: The exact checked sizes cover each disjoint operand.
+            // Detection established SME2, and the kernel rechecks the
+            // streaming vector length before it writes to either buffer.
+            if unsafe {
+                blas_rust_sme_compact_f32(
+                    m,
+                    n,
+                    k,
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    c.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                )
+            } != 0
+            {
+                return Ok(());
+            }
         }
         let packed = self.pack_a_checked(m, k, a, scratch);
         self.mul_packed_checked(n, &packed, b, c, b_scratch);

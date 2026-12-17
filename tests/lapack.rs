@@ -292,10 +292,14 @@ fn spd_fixture(lower: &[f64], n: usize, stride: usize, triangle: Triangle) -> Ve
 
 #[test]
 fn cholesky_factors_and_solves_padded_upper_and_lower_systems() {
+    for (rhs_cols, rhs_stride) in [(3, 5), (5, 8), (8, 11)] {
+        check_padded_cholesky(rhs_cols, rhs_stride);
+    }
+}
+
+fn check_padded_cholesky(rhs_cols: usize, rhs_stride: usize) {
     let n = 67;
     let stride = n + 3;
-    let rhs_cols = 3;
-    let rhs_stride = 5;
     let expected_factor = lower_fixture(n);
     for triangle in [Triangle::Upper, Triangle::Lower] {
         let original = spd_fixture(&expected_factor, n, stride, triangle);
