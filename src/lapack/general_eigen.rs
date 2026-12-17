@@ -1,8 +1,13 @@
 //! Complex Schur forms and nonsymmetric eigensystems.
 
-use super::{complex_qr, filled_workspace, getrs, LapackError, LapackScalar};
+use super::{
+    complex_qr, filled_workspace, getrs,
+    qr_views::subview,
+    symmetric_eigen::{finite_hypot, rotate_complex64},
+    LapackError, LapackScalar,
+};
 use crate::{
-    level2::gemv, level3::gemm, Complex32, Complex64, MatrixMut, MatrixRef, Transpose, Vector,
+    level2::gemv, level3::gemm, Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Vector,
 };
 
 mod pencil;
@@ -372,7 +377,7 @@ fn diagonal(a: &[C], n: usize) -> Result<Vec<C>, LapackError> {
 }
 
 fn magnitude(value: C) -> f64 {
-    value.re.hypot(value.im)
+    finite_hypot(value.re, value.im)
 }
 
 fn component(value: C) -> f64 {
@@ -398,7 +403,7 @@ fn rotation(a: C, b: C) -> (f64, C) {
     let scale = component(a).max(component(b));
     let (a, b) = (divide_real(a, scale), divide_real(b, scale));
     let abs_a = magnitude(a);
-    let length = abs_a.hypot(magnitude(b));
+    let length = finite_hypot(abs_a, magnitude(b));
     let phase = if abs_a == 0. {
         ONE
     } else {
@@ -411,11 +416,7 @@ fn left_rotate(a: &mut [C], n: usize, p: usize, first_col: usize, c: f64, s: C) 
     let (head, tail) = a.split_at_mut((p + 1) * n);
     let upper = &mut head[p * n + first_col..];
     let lower = &mut tail[first_col..n];
-    for (x, y) in upper.iter_mut().zip(lower) {
-        let old = *x;
-        *x = scale_real(old, c) + s * *y;
-        *y = scale_real(*y, c) - s.conj() * old;
-    }
+    rotate_complex64(c, -s.conj(), upper, lower);
 }
 
 fn right_rotate(a: &mut [C], n: usize, p: usize, rows: usize, c: f64, s: C) {
@@ -426,31 +427,82 @@ fn right_rotate(a: &mut [C], n: usize, p: usize, rows: usize, c: f64, s: C) {
     }
 }
 
+fn rotate_basis_columns(basis_t: &mut [C], n: usize, p: usize, c: f64, s: C) {
+    let (head, tail) = basis_t.split_at_mut((p + 1) * n);
+    rotate_complex64(c, -s, &mut head[p * n..], &mut tail[..n]);
+}
+
+fn reduce_to_hessenberg(
+    mut a: MatrixMut<'_, C>,
+    mut basis_t: Option<MatrixMut<'_, C>>,
+) -> Result<(), LapackError> {
+    let n = a.rows();
+    if n <= 2 {
+        return Ok(());
+    }
+    let mut reflector = filled_workspace(n - 1, ZERO)?;
+    let mut work = filled_workspace(n, ZERO)?;
+    for j in 0..n - 2 {
+        let first = j + 1;
+        let len = n - first;
+        let v = &mut reflector[..len];
+        for (i, value) in v.iter_mut().enumerate() {
+            *value = a[(first + i, j)];
+        }
+        if v[1..].iter().all(|&value| value == ZERO) {
+            continue;
+        }
+        let (beta, tau) = complex_qr::reflector(v);
+        a[(first, j)] = beta;
+        for i in first + 1..n {
+            a[(i, j)] = ZERO;
+        }
+        // A ← Hᴴ A H with H = I − tau v vᴴ.
+        complex_qr::apply_one(
+            Side::Left,
+            v,
+            tau.conj(),
+            subview(&mut a, first, first, len, len),
+            &mut work,
+        );
+        complex_qr::apply_one(
+            Side::Right,
+            v,
+            tau,
+            subview(&mut a, 0, first, n, len),
+            &mut work,
+        );
+        if let Some(basis_t) = basis_t.as_mut() {
+            // Zᵀ ← Hᵀ Zᵀ.
+            for value in v.iter_mut() {
+                *value = value.conj();
+            }
+            complex_qr::apply_one(
+                Side::Left,
+                v,
+                tau,
+                subview(basis_t, first, 0, len, n),
+                &mut work,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>), LapackError> {
-    let mut vectors = if want_vectors {
+    // Store Zᵀ so the two columns touched by each right rotation are contiguous.
+    let mut basis_t = if want_vectors {
         filled_workspace(square_len(n)?, ZERO)?
     } else {
         Vec::new()
     };
     if want_vectors {
         for i in 0..n {
-            vectors[i * n + i] = ONE;
+            basis_t[i * n + i] = ONE;
         }
     }
-    for j in 0..n.saturating_sub(2) {
-        for p in (j + 1..n - 1).rev() {
-            if a[(p + 1) * n + j] == ZERO {
-                continue;
-            }
-            let (c, s) = rotation(a[p * n + j], a[(p + 1) * n + j]);
-            left_rotate(&mut a, n, p, j, c, s);
-            a[(p + 1) * n + j] = ZERO;
-            right_rotate(&mut a, n, p, n, c, s);
-            if want_vectors {
-                right_rotate(&mut vectors, n, p, n, c, s);
-            }
-        }
-    }
+    let basis = want_vectors.then(|| write(&mut basis_t, n));
+    reduce_to_hessenberg(write(&mut a, n), basis)?;
 
     let mut high = n;
     let mut iterations = 0;
@@ -490,11 +542,18 @@ fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>)
             }
             right_rotate(&mut a, n, p, (p + 3).min(high), c, s);
             if want_vectors {
-                right_rotate(&mut vectors, n, p, n, c, s);
+                rotate_basis_columns(&mut basis_t, n, p, c, s);
             }
         }
     }
-    Ok((a, vectors))
+    if want_vectors {
+        for i in 1..n {
+            for j in 0..i {
+                basis_t.swap(i * n + j, j * n + i);
+            }
+        }
+    }
+    Ok((a, basis_t))
 }
 
 fn can_deflate(a: &[C], n: usize, i: usize) -> bool {

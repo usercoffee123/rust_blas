@@ -297,6 +297,28 @@ fn cholesky_factors_and_solves_padded_upper_and_lower_systems() {
     }
 }
 
+#[test]
+fn single_precision_cholesky_factors_a_padded_partial_panel() {
+    let (n, stride) = (255, 260);
+    let lower = lower_fixture(n);
+    let mut a: Vec<_> = spd_fixture(&lower, n, stride, Triangle::Lower)
+        .into_iter()
+        .map(|value| value as f32)
+        .collect();
+    potrf(
+        Triangle::Lower,
+        MatrixMut::with_stride(&mut a, n, n, stride).unwrap(),
+    )
+    .unwrap();
+    for (i, row) in a.chunks_exact(stride).enumerate() {
+        for (j, &value) in row[..=i].iter().enumerate() {
+            assert!((f64::from(value) - lower[i * n + j]).abs() < 1e-5);
+        }
+        assert!(row[i + 1..n].iter().all(|value| value.is_nan()));
+        assert!(row[n..].iter().all(|&value| value == PAD as f32));
+    }
+}
+
 fn check_padded_cholesky(rhs_cols: usize, rhs_stride: usize) {
     let n = 67;
     let stride = n + 3;

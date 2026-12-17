@@ -97,7 +97,7 @@ fn check_eigenvectors(
 
 #[test]
 fn schur_reconstructs_padded_nonsymmetric_complex_matrices() {
-    for n in [2, 3, 9, 19] {
+    for n in [2, 3, 9, 19, 65] {
         let a = dense(n, n + 2);
         let mut padded = vec![C::new(f64::NAN, f64::NAN); n * (n + 2)];
         for (src, dst) in a.chunks_exact(n).zip(padded.chunks_exact_mut(n + 2)) {

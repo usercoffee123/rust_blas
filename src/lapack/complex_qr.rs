@@ -387,7 +387,7 @@ fn max_component<T: LapackComplex>(x: T) -> T::Real {
     maximum(x.real().abs(), x.imaginary().abs())
 }
 
-fn reflector<T: LapackComplex>(v: &mut [T]) -> (T, T) {
+pub(super) fn reflector<T: LapackComplex>(v: &mut [T]) -> (T, T) {
     let (first, tail) = v.split_first_mut().expect("nonempty reflector");
     if first.imaginary() == T::Real::zero() && tail.iter().all(|&x| x == T::zero()) {
         return (*first, T::zero());
@@ -418,7 +418,13 @@ fn reflector<T: LapackComplex>(v: &mut [T]) -> (T, T) {
     (T::from_real(beta * scale), tau)
 }
 
-fn apply_one<T: LapackComplex>(side: Side, v: &[T], tau: T, c: MatrixMut<'_, T>, work: &mut [T]) {
+pub(super) fn apply_one<T: LapackComplex>(
+    side: Side,
+    v: &[T],
+    tau: T,
+    c: MatrixMut<'_, T>,
+    work: &mut [T],
+) {
     if tau == T::zero() || c.rows() == 0 || c.cols() == 0 {
         return;
     }

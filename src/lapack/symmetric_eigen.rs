@@ -106,7 +106,12 @@ fn rotate_complex_scalar<T: HermitianEigenScalar>(
     }
 }
 
-fn rotate_complex64(c: f64, s: Complex64, left: &mut [Complex64], right: &mut [Complex64]) {
+pub(super) fn rotate_complex64(
+    c: f64,
+    s: Complex64,
+    left: &mut [Complex64],
+    right: &mut [Complex64],
+) {
     use wide::f64x2;
     let cosine = f64x2::splat(c);
     let sine_real = f64x2::splat(s.re);

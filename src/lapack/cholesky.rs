@@ -14,7 +14,6 @@ use super::{
 };
 
 const BLOCK: usize = 64;
-const SMALL_REAL_LIMIT: usize = 128;
 
 pub(super) fn try_potrf<T: LapackScalar>(
     triangle: Triangle,
@@ -23,11 +22,13 @@ pub(super) fn try_potrf<T: LapackScalar>(
     gemm: Option<&mut GemmWorkspace>,
 ) -> Option<Result<(), LapackError>> {
     let n = a.rows();
-    if triangle == Triangle::Lower
-        && (16..=SMALL_REAL_LIMIT).contains(&n)
-        && size_of::<T>() == size_of::<T::Real>()
-    {
-        return Some(factor_lower_real(a));
+    if triangle == Triangle::Lower && size_of::<T>() == size_of::<T::Real>() && n >= 16 {
+        if n <= 128 {
+            return Some(factor_lower_real::<T, 128>(a));
+        }
+        if size_of::<T>() == size_of::<f32>() && n <= 256 {
+            return Some(factor_lower_real::<T, 256>(a));
+        }
     }
     // Smaller FP32 matrices benefit from the unblocked kernel's locality.
     let crossover = if size_of::<T>() == 4 { 1024 } else { 512 };
@@ -40,8 +41,10 @@ pub(super) fn try_potrf<T: LapackScalar>(
     resize_workspace(panel, len, T::zero()).ok()?;
 
     let mut fallback = None;
-    let mut blocks = BlockGemm::new(Some(gemm_or_default(gemm, &mut fallback)));
-    let result = factor(triangle, a, panel, &mut blocks);
+    let gemm = gemm_or_default(gemm, &mut fallback);
+    let split_panel_solve = gemm.has_f64_sme() && triangle == Triangle::Lower;
+    let mut blocks = BlockGemm::new(Some(gemm));
+    let result = factor(triangle, a, panel, &mut blocks, split_panel_solve);
     report_block_backend(&blocks);
     Some(result)
 }
@@ -49,10 +52,12 @@ pub(super) fn try_potrf<T: LapackScalar>(
 // Factor four columns at a time, then apply them together to contiguous
 // prefixes of the remaining rows. The packed panel stores each column
 // contiguously so that the trailing update can use vector loads.
-fn factor_lower_real<T: LapackScalar>(a: &mut MatrixMut<'_, T>) -> Result<(), LapackError> {
+fn factor_lower_real<T: LapackScalar, const CAPACITY: usize>(
+    a: &mut MatrixMut<'_, T>,
+) -> Result<(), LapackError> {
     const PANEL: usize = 4;
     let n = a.rows();
-    let mut packed = [[T::zero(); SMALL_REAL_LIMIT]; PANEL];
+    let mut packed = [[T::zero(); CAPACITY]; PANEL];
     for first in (0..n).step_by(PANEL) {
         let end = (first + PANEL).min(n);
         let mut diagonal_panel = [[T::zero(); PANEL]; PANEL];
@@ -122,6 +127,7 @@ fn factor<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
     blocks: &mut BlockGemm<'_>,
+    split_panel_solve: bool,
 ) -> Result<(), LapackError> {
     let (n, stride) = (a.rows(), a.row_stride());
     let mut rhs = Vec::new();
@@ -164,20 +170,12 @@ fn factor<T: LapackScalar>(
                     Triangle::Upper => row.copy_from_slice(&a.row(first + p)[end..]),
                 }
             }
-            trsm(
-                T::one(),
-                a.as_ref().submatrix(first..end, first..end),
-                if triangle == Triangle::Lower {
-                    Transpose::None
-                } else {
-                    Transpose::Transpose
-                },
-                Side::Left,
-                triangle,
-                Diagonal::NonUnit,
-                rhs.reborrow(),
-            )
-            .expect("the factored diagonal panel is nonsingular");
+            let factor = a.as_ref().submatrix(first..end, first..end);
+            if split_panel_solve && trailing >= 128 {
+                solve_lower_panel_blocked(factor, rhs.reborrow(), blocks);
+            } else {
+                solve_real_panel(factor, rhs.reborrow(), triangle);
+            }
             for (i, row) in panel.chunks_exact_mut(width).enumerate() {
                 for (p, entry) in row.iter_mut().enumerate() {
                     *entry = rhs[(p, i)];
@@ -245,4 +243,57 @@ fn factor<T: LapackScalar>(
         .expect("factor panel and trailing matrix have matching row counts");
     }
     Ok(())
+}
+
+// Use a GEMM update between two 32-column solves when the RHS is wide
+// enough to amortize the native kernel's packing and output costs.
+fn solve_lower_panel_blocked<T: LapackScalar>(
+    factor: MatrixRef<'_, T>,
+    mut rhs: MatrixMut<'_, T>,
+    blocks: &mut BlockGemm<'_>,
+) {
+    let half = BLOCK / 2;
+    let nrhs = rhs.cols();
+    let (first, second) = rhs.backing_slice_mut().split_at_mut(half * nrhs);
+    let mut first = MatrixMut::new(first, half, nrhs).expect("first half of the panel");
+    let mut second = MatrixMut::new(second, half, nrhs).expect("second half of the panel");
+    solve_real_panel(
+        factor.submatrix(0..half, 0..half),
+        first.reborrow(),
+        Triangle::Lower,
+    );
+    blocks.multiply(
+        -T::one(),
+        factor.submatrix(half..BLOCK, 0..half),
+        first.as_ref(),
+        Transpose::None,
+        T::one(),
+        second.reborrow(),
+    );
+    solve_real_panel(
+        factor.submatrix(half..BLOCK, half..BLOCK),
+        second,
+        Triangle::Lower,
+    );
+}
+
+fn solve_real_panel<T: LapackScalar>(
+    factor: MatrixRef<'_, T>,
+    rhs: MatrixMut<'_, T>,
+    triangle: Triangle,
+) {
+    trsm(
+        T::one(),
+        factor,
+        if triangle == Triangle::Lower {
+            Transpose::None
+        } else {
+            Transpose::Transpose
+        },
+        Side::Left,
+        triangle,
+        Diagonal::NonUnit,
+        rhs,
+    )
+    .expect("the factored diagonal panel is nonsingular");
 }
