@@ -1,0 +1,12 @@
+case,calls,median_us_per_call
+gemm_row_major_core_control,53057,3.695
+gemm_row_major_borrowed,53994,3.700
+gemm_column_major_borrowed,52331,3.822
+gemm_strided_reused_workspace,12795,15.632
+gemm_strided_fresh_workspace,8803,22.739
+gesv_row_major_with_allocations,14011,14.072
+gesv_column_major_with_allocations,10777,18.551
+lu_factor_and_solve_four_batches,9344,21.433
+cholesky_factor_and_solve_four_batches,11530,17.350
+gels_with_allocations,7610,26.295
+gesvd_column_major_with_allocations,822,241.665

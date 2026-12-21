@@ -1,0 +1,18 @@
+[package]
+name = "interface-audit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+blas-rust = { path = "../../.." }
+ndarray = { version = "0.17", optional = true }
+
+[features]
+layout-probe = ["blas-rust/ndarray", "dep:ndarray"]
+
+[[bin]]
+name = "ndarray_lu"
+required-features = ["layout-probe"]
+
+[workspace]
