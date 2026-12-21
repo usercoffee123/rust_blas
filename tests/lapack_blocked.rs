@@ -5,7 +5,12 @@ use blas_rust::{
 
 #[test]
 fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
-    let n = 517;
+    for n in [129, 193, 256, 257, 517] {
+        check_cholesky_reconstruction(n);
+    }
+}
+
+fn check_cholesky_reconstruction(n: usize) {
     let stride = n + 2;
     let sentinel = -19.;
     let factor = |i: usize, j: usize| {
@@ -54,7 +59,7 @@ fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
 
 #[test]
 fn cholesky_reports_global_failure_index_and_preserves_rhs() {
-    for (n, failure) in [(19, 5), (517, 130)] {
+    for (n, failure) in [(19, 5), (193, 130), (517, 130)] {
         for triangle in [Triangle::Lower, Triangle::Upper] {
             let mut a = vec![0.; n * n];
             for i in 0..n {

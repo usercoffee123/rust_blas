@@ -1,6 +1,7 @@
 use crate::lapack::{self, filled_workspace, LapackError, LapackScalar, SvdScalar};
 use crate::{
-    ops::GemmSize, MatrixError, MatrixMut, MatrixRef, MatrixScalar, OperationError, Transpose,
+    level3, ops::GemmSize, GemmOptions, MatrixError, MatrixMut, MatrixRef, MatrixScalar,
+    OperationError, Transpose,
 };
 
 use super::LinearAlgebraWorkspace;
@@ -83,9 +84,25 @@ pub fn matmul<T: MatrixScalar>(
     a: MatrixRef<'_, T>,
     b: MatrixRef<'_, T>,
 ) -> Result<Matrix<T>, OperationError> {
+    matmul_with(a, b, |size, a, b, out| {
+        level3::gemm_checked(size, a, b, out, GemmOptions::default());
+    })
+}
+
+fn matmul_with<T: MatrixScalar>(
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    run: impl FnOnce(GemmSize, MatrixRef<'_, T>, MatrixRef<'_, T>, MatrixMut<'_, T>),
+) -> Result<Matrix<T>, OperationError> {
     let (size, b_rows) = GemmSize::from_shapes(a.shape(), b.shape());
     size.check_inner(b_rows)?;
-    Ok(Matrix::from_vec(a.mul_mat(b)?, size.m, size.n)?)
+    let mut out = Matrix {
+        rows: size.m,
+        cols: size.n,
+        data: level3::product_buffer(size.m, size.n)?,
+    };
+    run(size, a, b, out.as_mut());
+    Ok(out)
 }
 
 pub(crate) fn check_square((rows, cols): (usize, usize)) -> Result<(), LapackError> {
@@ -143,6 +160,18 @@ pub(crate) fn solve_owned<T: LapackScalar>(
 }
 
 impl LinearAlgebraWorkspace {
+    /// Multiplies two matrices into owned row-major storage using this workspace.
+    pub fn matmul<T: MatrixScalar>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+    ) -> Result<Matrix<T>, OperationError> {
+        matmul_with(a, b, |size, a, b, out| {
+            self.gemm_workspace()
+                .mul_mat_checked(size, a, b, out, GemmOptions::default());
+        })
+    }
+
     /// Solves a square system with owned output using this workspace's scratch and backend.
     pub fn solve<T: LapackScalar + 'static>(
         &mut self,
@@ -150,6 +179,56 @@ impl LinearAlgebraWorkspace {
         b: MatrixRef<'_, T>,
     ) -> Result<Matrix<T>, LapackError> {
         solve_with(a, b, |a, pivots, b| self.gesv(a, pivots, b))
+    }
+
+    /// Copies and factors a square matrix using this workspace's scratch and CPU backend.
+    /// The factors own their storage and can be used with another workspace.
+    /// A zero pivot returns [`LapackError::Singular`].
+    pub fn lu_factor<T: LapackScalar + 'static>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+    ) -> Result<Lu<T>, LapackError> {
+        check_square(a.shape())?;
+        self.lu_factor_owned(Matrix::copy_from(a, a.rows())?)
+    }
+
+    pub(crate) fn lu_factor_owned<T: LapackScalar + 'static>(
+        &mut self,
+        a: Matrix<T>,
+    ) -> Result<Lu<T>, LapackError> {
+        factor_owned(a, |a, pivots| self.getrf(a, pivots))
+    }
+
+    /// Overwrites the supplied right-hand sides using an existing [`Lu`] factorization.
+    /// Each column of `rhs` holds one right-hand side.
+    pub fn solve_factored_in_place<T: LapackScalar>(
+        &mut self,
+        lu: &Lu<T>,
+        rhs: MatrixMut<'_, T>,
+    ) -> Result<(), LapackError> {
+        lu.solve_in_place_with(rhs, |factors, pivots, rhs| {
+            self.getrs(Transpose::None, factors, pivots, rhs)
+        })
+    }
+
+    /// Returns an owned minimum-norm least-squares solution using this workspace.
+    /// See [`least_squares`] for shapes and the rank cutoff.
+    pub fn least_squares<T: SvdScalar + 'static>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+    ) -> Result<LeastSquares<T>, LapackError> {
+        least_squares_with(a, b, |a, b, singular, rcond| {
+            self.gelss(a, b, singular, rcond)
+        })
+    }
+
+    /// Returns an owned thin SVD using this workspace. See [`svd`] for output shapes.
+    pub fn svd<T: SvdScalar + 'static>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+    ) -> Result<Svd<T>, LapackError> {
+        svd_with(a, |a, singular, u, vh| self.gesvd(a, singular, u, vh))
     }
 }
 
@@ -164,9 +243,15 @@ pub struct Lu<T> {
 /// Returns [`LapackError::Singular`] if the factorization encounters a zero pivot.
 pub fn lu_factor<T: LapackScalar>(a: MatrixRef<'_, T>) -> Result<Lu<T>, LapackError> {
     check_square(a.shape())?;
-    let mut factors = Matrix::copy_from(a, a.rows())?;
-    let mut pivots = filled_workspace(a.rows(), 0)?;
-    lapack::getrf(factors.as_mut(), &mut pivots)?;
+    factor_owned(Matrix::copy_from(a, a.rows())?, lapack::getrf)
+}
+
+fn factor_owned<T: LapackScalar>(
+    mut factors: Matrix<T>,
+    run: impl FnOnce(MatrixMut<'_, T>, &mut [usize]) -> Result<(), LapackError>,
+) -> Result<Lu<T>, LapackError> {
+    let mut pivots = filled_workspace(factors.rows, 0)?;
+    run(factors.as_mut(), &mut pivots)?;
     Ok(Lu { factors, pivots })
 }
 
@@ -181,8 +266,18 @@ impl<T: LapackScalar> Lu<T> {
 
     /// Overwrites B with the solution. Each column holds one right-hand side.
     pub fn solve_in_place(&self, b: MatrixMut<'_, T>) -> Result<(), LapackError> {
+        self.solve_in_place_with(b, |factors, pivots, b| {
+            lapack::getrs(Transpose::None, factors, pivots, b)
+        })
+    }
+
+    fn solve_in_place_with(
+        &self,
+        b: MatrixMut<'_, T>,
+        run: impl FnOnce(MatrixRef<'_, T>, &[usize], MatrixMut<'_, T>) -> Result<(), LapackError>,
+    ) -> Result<(), LapackError> {
         check_rhs_rows(self.factors.rows, b.rows())?;
-        lapack::getrs(Transpose::None, self.factors.as_ref(), &self.pivots, b)
+        run(self.factors.as_ref(), &self.pivots, b)
     }
 }
 
@@ -205,6 +300,19 @@ pub fn least_squares<T: SvdScalar>(
     a: MatrixRef<'_, T>,
     b: MatrixRef<'_, T>,
 ) -> Result<LeastSquares<T>, LapackError> {
+    least_squares_with(a, b, lapack::gelss)
+}
+
+fn least_squares_with<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    run: impl FnOnce(
+        MatrixRef<'_, T>,
+        MatrixMut<'_, T>,
+        &mut [T::Real],
+        T::Real,
+    ) -> Result<usize, LapackError>,
+) -> Result<LeastSquares<T>, LapackError> {
     let (rows, cols) = a.shape();
     check_rhs_rows(rows, b.rows())?;
     let k = rows.min(cols);
@@ -216,7 +324,7 @@ pub fn least_squares<T: SvdScalar>(
     }
     let mut solution = Matrix::copy_from(b, rows.max(cols))?;
     let mut singular_values = filled_workspace(k, T::Real::zero())?;
-    let rank = lapack::gelss(a, solution.as_mut(), &mut singular_values, -T::Real::one())?;
+    let rank = run(a, solution.as_mut(), &mut singular_values, -T::Real::one())?;
     // The leading rows of the LAPACK work buffer hold X.
     solution.rows = cols;
     solution.data.truncate(cols * b.cols());
@@ -240,13 +348,25 @@ pub struct Svd<T: MatrixScalar> {
 /// `(m, k)`, and Vᴴ of shape `(k, n)`. Use [`lapack::gesvd`] for values only
 /// or full singular vectors.
 pub fn svd<T: SvdScalar>(a: MatrixRef<'_, T>) -> Result<Svd<T>, LapackError> {
+    svd_with(a, lapack::gesvd)
+}
+
+fn svd_with<T: SvdScalar>(
+    a: MatrixRef<'_, T>,
+    run: impl FnOnce(
+        MatrixRef<'_, T>,
+        &mut [T::Real],
+        Option<MatrixMut<'_, T>>,
+        Option<MatrixMut<'_, T>>,
+    ) -> Result<(), LapackError>,
+) -> Result<Svd<T>, LapackError> {
     let (rows, cols) = a.shape();
     let k = rows.min(cols);
     let mut u = Matrix::zeros(rows, k)?;
     let mut vh = Matrix::zeros(k, cols)?;
     let mut singular_values = filled_workspace(k, T::Real::zero())?;
     if k != 0 {
-        lapack::gesvd(a, &mut singular_values, Some(u.as_mut()), Some(vh.as_mut()))?;
+        run(a, &mut singular_values, Some(u.as_mut()), Some(vh.as_mut()))?;
     }
     Ok(Svd {
         u,

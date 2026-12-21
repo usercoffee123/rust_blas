@@ -94,10 +94,13 @@ fn case(n: usize, columns: usize) {
     let owned = linalg::lu_factor(view).unwrap();
     let mut direct_work = LinearAlgebraWorkspace::portable();
     let mut wrapped_work = LinearAlgebraWorkspace::portable();
+    let mut public_work = LinearAlgebraWorkspace::portable();
     let factor = WorkspaceLu::factor(&mut wrapped_work, a.clone(), n);
+    let public_factor = public_work.lu_factor(view).unwrap();
     assert_ne!(factor.pivots[0], 0);
     let mut direct_out = rhs.clone();
     let mut wrapped_out = rhs.clone();
+    let mut public_out = rhs.clone();
 
     let run_direct = |out: &mut [f64], work: &mut LinearAlgebraWorkspace| {
         out.copy_from_slice(black_box(&rhs));
@@ -120,17 +123,30 @@ fn case(n: usize, columns: usize) {
             .unwrap();
         black_box(out);
     };
+    let run_public = |out: &mut [f64], work: &mut LinearAlgebraWorkspace| {
+        out.copy_from_slice(black_box(&rhs));
+        work.solve_factored_in_place(
+            &public_factor,
+            MatrixMut::new(black_box(&mut *out), n, columns).unwrap(),
+        )
+        .unwrap();
+        black_box(out);
+    };
     run_direct(&mut direct_out, &mut direct_work);
     run_wrapped(&mut wrapped_out, &mut wrapped_work);
+    run_public(&mut public_out, &mut public_work);
     check_close(&direct_out, &x);
     assert_eq!(direct_out, wrapped_out);
+    assert_eq!(direct_out, public_out);
     let solution = owned.solve(rhs_view).unwrap();
     check_close(solution.as_slice(), &x);
     let mut direct = || run_direct(&mut direct_out, &mut direct_work);
     let mut wrapped = || run_wrapped(&mut wrapped_out, &mut wrapped_work);
+    let mut public = || run_public(&mut public_out, &mut public_work);
     let allocation_counts = [
         allocations(&mut direct),
         allocations(&mut wrapped),
+        allocations(&mut public),
         allocations(|| {
             black_box(owned.solve(rhs_view).unwrap());
         }),
@@ -140,29 +156,48 @@ fn case(n: usize, columns: usize) {
         batch *= 2;
     }
 
-    let mut ratios: Vec<f64> = Vec::new();
-    let mut direct_samples = Vec::new();
-    let mut wrapped_samples = Vec::new();
-    for i in 0..9 {
-        let (direct_ns, wrapped_ns) = if i % 2 == 0 {
-            (measure(batch, &mut direct), measure(batch, &mut wrapped))
-        } else {
-            let wrapped_ns = measure(batch, &mut wrapped);
-            (measure(batch, &mut direct), wrapped_ns)
-        };
-        ratios.push(wrapped_ns / direct_ns);
-        direct_samples.push(direct_ns);
-        wrapped_samples.push(wrapped_ns);
+    let mut calls: [&mut dyn FnMut(); 3] = [&mut direct, &mut wrapped, &mut public];
+    let mut samples = [[0.; 9]; 3];
+    let mut prep_samples = [[0.; 9]; 2];
+    let mut wrapper_prep = LinearAlgebraWorkspace::portable();
+    let mut public_prep = LinearAlgebraWorkspace::portable();
+    let prep_batch = (65_536 / (n * n)).clamp(1, 128);
+    for round in 0..9 {
+        for offset in 0..3 {
+            let case = (round + offset) % 3;
+            samples[case][round] = measure(batch, &mut calls[case]);
+        }
+        for case in [round % 2, 1 - round % 2] {
+            prep_samples[case][round] = if case == 0 {
+                measure(prep_batch, &mut || {
+                    black_box(WorkspaceLu::factor(
+                        &mut wrapper_prep,
+                        black_box(&a).clone(),
+                        n,
+                    ));
+                })
+            } else {
+                measure(prep_batch, &mut || {
+                    black_box(public_prep.lu_factor(black_box(view)).unwrap());
+                })
+            };
+        }
     }
-    let [direct_allocs, wrapped_allocs, owned_allocs] = allocation_counts;
-    let direct_ns = median(&mut direct_samples);
-    let wrapped_ns = median(&mut wrapped_samples);
-    let ratio = median(&mut ratios);
-    println!("{n},{columns},{batch},{direct_ns:.3},{wrapped_ns:.3},{ratio:.6},{direct_allocs},{wrapped_allocs},{owned_allocs}");
+    let [direct_allocs, wrapped_allocs, public_allocs, owned_allocs] = allocation_counts;
+    let [direct, wrapped, public] = samples;
+    let [direct_ns, wrapped_ns, public_ns] = samples.map(|mut times| median(&mut times));
+    let wrapper_ratio = median(&mut std::array::from_fn::<_, 9, _>(|i| {
+        wrapped[i] / direct[i]
+    }));
+    let public_ratio = median(&mut std::array::from_fn::<_, 9, _>(|i| {
+        public[i] / direct[i]
+    }));
+    let [wrapper_prep_ns, public_prep_ns] = prep_samples.map(|mut times| median(&mut times));
+    println!("{n},{columns},{batch},{direct_ns:.3},{wrapped_ns:.3},{public_ns:.3},{wrapper_ratio:.6},{public_ratio:.6},{wrapper_prep_ns:.3},{public_prep_ns:.3},{direct_allocs},{wrapped_allocs},{public_allocs},{owned_allocs}");
 }
 
 fn main() {
-    println!("order,rhs_columns,calls_per_sample,direct_ns,wrapped_ns,median_paired_wrapper_over_direct,direct_allocs,wrapper_allocs,owned_lu_solve_allocs");
+    println!("order,rhs_columns,calls_per_sample,direct_ns,wrapped_ns,public_ns,median_paired_wrapper_over_direct,median_paired_public_over_direct,wrapper_prep_ns,public_prep_ns,direct_allocs,wrapper_allocs,public_allocs,owned_lu_solve_allocs");
     for n in [16, 128, 512] {
         for columns in [1, 8] {
             case(n, columns);

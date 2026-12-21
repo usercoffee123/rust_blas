@@ -13,7 +13,7 @@ use ndarray::{Array2, ArrayView2, ArrayViewMut2};
 
 use crate::{
     lapack::{Eigenvectors, LapackError, LapackScalar, SvdScalar},
-    linalg::{check_solve_inputs, solve_owned, Matrix, QrScalar},
+    linalg::{check_solve_inputs, check_square, solve_owned, Lu, Matrix, QrScalar},
     ops::GemmSize,
     GemmBackend, GemmOptions, LinearAlgebraWorkspace, MatrixError, MatrixMut, MatrixRef,
     MatrixScalar, OperationError, Side, Transpose, Triangle,
@@ -304,7 +304,7 @@ fn solve_rhs<T: MatrixScalar>(
             .into_slice_memory_order()
             .ok_or(MatrixError::InvalidLayout)?;
         for column in data.chunks_exact_mut(shape.0) {
-            solve(MatrixMut::new(column, shape.0, 1)?)?;
+            solve(MatrixMut::column(column))?;
         }
     } else {
         Output::row(b, scratch, policy, "b")?.update(solve)?;
@@ -494,6 +494,26 @@ impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
         into_array(solve_owned(a, b, |a, pivots, b| {
             self.inner.gesv(a, pivots, b)
         })?)
+    }
+
+    /// Copies the logical elements of a square array into an owned LU factorization.
+    /// Any input layout is accepted for this copy, regardless of [`CopyPolicy`].
+    pub fn lu_factor(&mut self, a: ArrayView2<'_, T>) -> Result<Lu<T>, NdarrayError> {
+        check_square(a.dim())?;
+        Ok(self.inner.lu_factor_owned(copy_array(a, "a")?)?)
+    }
+
+    /// Overwrites the supplied right-hand sides using an owned LU factorization.
+    /// The factors can be reused by either the array or core workspace.
+    /// Right-hand sides follow the same layout and packing rules as [`Self::getrs`].
+    pub fn solve_factored_in_place(
+        &mut self,
+        lu: &Lu<T>,
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        solve_rhs(b, &mut self.scratch[1], self.policy, |rhs| {
+            self.inner.solve_factored_in_place(lu, rhs)
+        })
     }
 
     /// Factors a matrix in place with partial row pivoting.

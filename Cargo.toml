@@ -5,12 +5,17 @@ edition = "2021"
 description = "Safe, high-performance Rust BLAS"
 build = "build.rs"
 repository = "https://github.com/usercoffee123/rust_blas"
+license-file.workspace = true
+publish = false
 include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md"]
 
 [workspace]
 members = ["backends/metal", "backends/sme"]
 default-members = ["."]
 resolver = "2"
+
+[workspace.package]
+license-file = "LICENSE"
 
 [lib]
 name = "blas_rust"

@@ -1,6 +1,7 @@
 #![cfg(feature = "ndarray")]
 
 use blas_rust::{
+    lapack::LapackError,
     ndarray_adapter::{CopyPolicy, NdarrayError, NdarrayWorkspace},
     Complex64, GemmOptions, Transpose, Triangle,
 };
@@ -12,6 +13,52 @@ fn layout<T: Copy>(array: &Array2<T>, column: bool) -> Array2<T> {
     } else {
         array.clone()
     }
+}
+
+#[test]
+fn owned_lu_factors_each_layout_once_and_reuses_rhs_layout_policy() {
+    let a = arr2(&[[0., 2.], [1., 3.]]);
+    let column = layout(&a, true);
+    let mut padded = Array2::from_elem((2, 4), -1.);
+    padded.slice_mut(s![.., ..;2]).assign(&a);
+    let mut reject = NdarrayWorkspace::portable();
+    let mut allow = NdarrayWorkspace::portable().with_copy_policy(CopyPolicy::Allow);
+    let rhs = arr2(&[[4., 8.], [7., 15.]]);
+    let expected = arr2(&[[1., 3.], [2., 4.]]);
+
+    for input in [a.view(), column.view(), padded.slice(s![.., ..;2])] {
+        let lu = reject.lu_factor(input).unwrap();
+        for order in [false, true] {
+            let mut b = layout(&rhs, order);
+            reject.solve_factored_in_place(&lu, b.view_mut()).unwrap();
+            assert_eq!(b, expected);
+        }
+        let mut b = Array2::from_elem((2, 4), 99.);
+        b.slice_mut(s![.., ..;2]).assign(&rhs);
+        let original = b.clone();
+        assert_eq!(
+            reject.solve_factored_in_place(&lu, b.slice_mut(s![.., ..;2])),
+            Err(NdarrayError::CopyRequired { operand: "b" })
+        );
+        assert_eq!(b, original);
+        allow
+            .solve_factored_in_place(&lu, b.slice_mut(s![.., ..;2]))
+            .unwrap();
+        assert_eq!(b, arr2(&[[1., 99., 3., 99.], [2., 99., 4., 99.]]));
+        assert_eq!(
+            reject.solve_factored_in_place(&lu, b.slice_mut(s![..1, ..])),
+            Err(NdarrayError::Lapack(LapackError::RhsRowMismatch {
+                expected: 2,
+                actual: 1
+            }))
+        );
+    }
+    assert_eq!(
+        reject
+            .lu_factor(arr2(&[[1., 2.], [2., 4.]]).view())
+            .unwrap_err(),
+        NdarrayError::Lapack(LapackError::Singular { index: 1 })
+    );
 }
 
 #[test]

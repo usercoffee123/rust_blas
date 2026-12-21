@@ -756,6 +756,47 @@ fn complex_single_dot_cancels_large_products_before_they_overflow_the_sum() {
 }
 
 #[test]
+fn complex_single_dot_matches_widened_accumulation_with_tails_and_cancellation() {
+    let x: Vec<_> = (0..257)
+        .map(|i| Complex32::new((i % 11) as f32 - 5., (i % 13) as f32 / 7.))
+        .collect();
+    let y: Vec<_> = (0..257)
+        .map(|i| Complex32::new((i % 7) as f32 / 3., (i % 5) as f32 - 2.))
+        .collect();
+    for len in [0, 1, 7, 8, 15, 16, 17, 64, 129, 257] {
+        let (x, y) = (&x[..len], &y[..len]);
+        for (actual, sign) in [
+            (x.dot(y).unwrap(), -1.),
+            (x.dot_unconjugated(y).unwrap(), 1.),
+        ] {
+            let (re, im) = x.iter().zip(y).fold((0., 0.), |(re, im), (x, y)| {
+                let (xr, xi) = (f64::from(x.re), sign * f64::from(x.im));
+                let (yr, yi) = (f64::from(y.re), f64::from(y.im));
+                (re + (xr * yr - xi * yi), im + (xr * yi + xi * yr))
+            });
+            assert!((f64::from(actual.re) - re).abs() <= 2e-5);
+            assert!((f64::from(actual.im) - im).abs() <= 2e-5);
+        }
+    }
+
+    let mut x = [Complex32::new(1., 1.); 65];
+    let y = [Complex32::new(1., 1.); 65];
+    x[12].re = f32::INFINITY;
+    assert_eq!(
+        x.dot(&y).unwrap(),
+        Complex32::new(f32::INFINITY, f32::INFINITY)
+    );
+    assert_eq!(
+        x.dot_unconjugated(&y).unwrap(),
+        Complex32::new(f32::INFINITY, f32::INFINITY)
+    );
+    x[12].re = f32::NAN;
+    for dot in [x.dot(&y).unwrap(), x.dot_unconjugated(&y).unwrap()] {
+        assert!(dot.re.is_nan() && dot.im.is_nan());
+    }
+}
+
+#[test]
 fn complex_double_dot_cancels_large_products_before_they_overflow_the_sum() {
     let x = [Complex64::new(1.0e154, 1.0e154); 65];
     let y = [Complex64::new(1.0e154, -1.0e154); 65];

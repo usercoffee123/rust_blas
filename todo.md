@@ -60,20 +60,21 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
 - [x] Resolve the extracted sources before the locked
   [packaged consumer check](scripts/check-packaged-ndarray.sh). CI runs the
   portable check on macOS and Linux and the native check on macOS.
-- [ ] Run the paired benchmark repeatedly on the Mac with both preferred and
-  portable Rust policies. Add `--portable` after `--compare` to force portable
-  Rust. Only the first preferred-CPU comparison has run so far.
-- [ ] Run the comparison on a physical Linux x86-64 machine. This workspace
-  runs on macOS arm64 and no physical Linux machine has been identified. The
-  earlier Linux cross-compile covered the adapter as of `2364bd6`. Linux
-  runtime and performance results are still pending.
-- [ ] Use repeated results and profiles to choose and test optimizations.
-  Thin SVD, Cholesky, and the column-major LU path are the first candidates
-  from the Mac run. No kernel changes have been made in this pass.
-- [ ] Document the Rust migration and supported routine and layout coverage,
+- [x] Run the paired benchmark repeatedly on the Mac with both preferred and
+  portable Rust policies. Three runs each covered all 40 rows. The largest
+  residual was `1.165e-14`. Raw CSVs are under `target/todo-followup/workflow/`.
+- [ ] Run the comparison on a physical Linux x86-64 machine when one is
+  available. The crate and the workflow comparison both pass `cargo check`
+  for `x86_64-unknown-linux-gnu`.
+- [x] Add reusable `ndarray` LU factors to eliminate repeated column-major
+  factor packing. Extend the packed lower-triangle Cholesky path to medium
+  FP64 matrices. The order-192 row-major factorization fell from 164.44 µs
+  to 98.00 µs in three paired trials on the Mac.
+- [ ] Profile thin SVD. Profiling was deferred when the timing runs stopped.
+- [x] Document the Rust migration and supported routine and layout coverage,
   including when the adapter packs operands, with reproducible benchmark
-  commands. The archive test uses local backend patches. A registry release
-  needs a plan for the currently private backend crates and package licensing.
+  commands. The [interface audit](experiments/performance/interface-audit/README.md)
+  records the private backend packages and licensing metadata.
 
 ## Earlier BLAS Level 1 follow-up
 
@@ -89,6 +90,10 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
   `vendor/openblas/kernel/arm64/zdot_thunderx2t99.c`. Try load layout and
   accumulation changes separately. Check both conjugation modes, rounding
   and cancellation against higher-precision results, and non-finite inputs.
+  The December 21 trials covered block loads, wider blocks, fused
+  accumulators, and a typed slice cast. The existing kernel stays in use
+  after the candidates showed inconsistent gains. The correctness checks
+  are now covered by tests.
 - [x] Rerun correctness tests for each candidate with
   `cargo test --offline --release --features reference-blas`. Benchmark at
   the small and large sizes before keeping a change. Compare with the
@@ -99,6 +104,8 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
   Preserve each run's Rust and BLAS timings and report the median and
   spread separately. The current optimized results are from one full
   before/after comparison.
+  The December 21 follow-up stopped after four basic and Reference-LAPACK
+  runs and three complete OpenBLAS runs. The fourth OpenBLAS log is partial.
 - [ ] Collect matched macOS hardware-counter traces for the remaining hot
   kernels. Configure named cache-refill/miss and data-TLB events if the
   machine exposes them. Sweep working-set sizes with identical inputs

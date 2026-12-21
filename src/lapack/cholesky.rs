@@ -157,7 +157,7 @@ fn try_potrf<T: LapackScalar>(
         if n <= 128 {
             return Some(factor_lower_real::<T, 128>(a));
         }
-        if size_of::<T>() == size_of::<f32>() && n <= 256 {
+        if n <= 256 {
             return Some(factor_lower_real::<T, 256>(a));
         }
     }

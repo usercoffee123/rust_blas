@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Multiply into a buffer you already have | `a.mul_vec_into(&x, &mut y)?` or `a.mul_mat_into(b, &mut c)?` |
 | Multiply with transpose or scaling | `mul_vec_into_with` and `GemvOptions`, or `mul_mat_into_with` and `GemmOptions` |
 | Solve a square system | [`linalg::solve(a, b)?`](#solve-a-square-system) |
-| Solve repeatedly with the same A | [`linalg::lu_factor(a)?` and `lu.solve(b)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
+| Solve repeatedly with the same A | [`work.lu_factor(a)?` and `work.solve_factored_in_place(&lu, rhs)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
 | Multiply and solve with the same banded matrix | [`BandedMatrixRef` and `linalg::banded_lu_factor(a)?`](LAPACK.md#structured-and-expert-solves) |
 | Fit least squares or compute a thin SVD | [`linalg::least_squares(a, b)?` or `linalg::svd(a)?`](#reuse-a-factor-fit-least-squares-or-compute-an-svd) |
 | Reuse GEMM scratch or select acceleration | [`GemmWorkspace`](#reuse-a-workspace-for-gemm) |
@@ -43,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Both matrix views take and report the **stored row-major shape**. Use
 `shape()` to get `(rows, columns)`. A transpose option swaps the effective
 rows and columns for that operation. Use
-`MatrixRef::with_stride` and `MatrixMut::with_stride` for padded rows.
+`MatrixRef::with_stride` and `MatrixMut::with_stride` for padded rows. Use
+`MatrixRef::column` and `MatrixMut::column` to view a slice as an `n × 1` matrix.
 
 For GEMM, pass a mutable slice, array, or `Vec` to infer the output shape
 from the effective inputs. Pass a `MatrixMut` if you want to supply the
@@ -95,7 +96,7 @@ use blas_rust::{linalg, MatrixRef};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = MatrixRef::new(&[2.0_f64, 1., 1., 3.], 2, 2)?;
-    let b = MatrixRef::new(&[4., 7.], 2, 1)?;
+    let b = MatrixRef::column(&[4., 7.]);
     let x = linalg::solve(a, b)?;
     assert_eq!(x.shape(), (2, 1));
     assert_eq!(x.as_slice(), [1., 2.]);
@@ -108,34 +109,44 @@ and share the workspace's CPU backend across solves.
 
 ## Reuse a factor, fit least squares, or compute an SVD
 
-`lu_factor` copies A once and stores its factors and pivots together. Call
-`lu.solve(b)` to return a new solution or `lu.solve_in_place(b)` with a
-`MatrixMut` to overwrite the right-hand sides.
+Use `LinearAlgebraWorkspace` to share scratch and CPU backend selection
+across matrix products, solves, and decompositions. `work.lu_factor(a)`
+copies A into owned row-major factors and allocates the pivots. The factor
+can outlive the workspace that created it. `work.solve_factored_in_place`
+overwrites caller-owned right-hand sides. The factor also offers
+`lu.solve(b)` for a new result and `lu.solve_in_place(b)` for a portable solve.
 
 ```rust
-use blas_rust::{linalg, MatrixRef};
+use blas_rust::{LinearAlgebraWorkspace, MatrixMut, MatrixRef};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = MatrixRef::new(&[2.0_f64, 1., 1., 3.], 2, 2)?;
-    let lu = linalg::lu_factor(a)?;
-    for (rhs, expected) in [([4., 7.], [1., 2.]), ([5., 5.], [2., 1.])] {
-        let b = MatrixRef::new(&rhs, 2, 1)?;
-        assert_eq!(lu.solve(b)?.as_slice(), expected);
+    let mut work = LinearAlgebraWorkspace::new();
+    let lu = work.lu_factor(a)?;
+    for (mut rhs, expected) in [([4., 7.], [1., 2.]), ([5., 5.], [2., 1.])] {
+        work.solve_factored_in_place(&lu, MatrixMut::column(&mut rhs))?;
+        assert_eq!(rhs, expected);
     }
 
     let a = MatrixRef::new(&[1.0_f64, 0., 0., 2., 0., 0.], 3, 2)?;
-    let b = MatrixRef::new(&[1., 4., 0.], 3, 1)?;
-    let fit = linalg::least_squares(a, b)?;
+    let b = MatrixRef::column(&[1., 4., 0.]);
+    let fit = work.least_squares(a, b)?;
     assert_eq!(fit.rank, 2);
     assert_eq!(fit.solution.as_slice(), [1., 2.]);
 
-    let decomposition = linalg::svd(a)?;
+    let decomposition = work.svd(a)?;
     assert_eq!(decomposition.singular_values, [2., 1.]);
     assert_eq!(decomposition.u.shape(), (3, 2));
     assert_eq!(decomposition.vh.shape(), (2, 2));
     Ok(())
 }
 ```
+
+`work.matmul(a, b)` allocates the product and reuses GEMM scratch. To
+write into an existing buffer, use `work.mul_mat_into(a, b, &mut output)`.
+The owned `work.solve`, `work.least_squares`, and `work.svd` calls allocate
+their results and reuse the workspace's algorithm scratch. The corresponding
+free functions in `linalg` support one-shot calls.
 
 Least squares accepts B with the same number of rows as A and returns a
 minimum-norm solution with one row per column of A. It uses a rank cutoff
@@ -251,7 +262,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The owned `solve` copies A into its factors and B into its result in any
-array layout. For the buffer-based routines and matrix multiplication,
+array layout. If A is shared across solves, call `work.lu_factor(a.view())`
+once and `work.solve_factored_in_place(&lu, rhs.view_mut())` for each RHS.
+Factorization copies the logical input into row-major storage regardless
+of `CopyPolicy`. Solves reuse that storage and apply the copy policy only
+to the RHS. The same factor also works with `LinearAlgebraWorkspace`.
+
+For the buffer-based routines and matrix multiplication,
 the default `CopyPolicy::Reject` requires a layout the adapter can borrow directly.
 Compact row-major matrices are borrowed for both BLAS and LAPACK. GEMM
 also borrows compact column-major and transposed views when it can express
@@ -273,6 +290,14 @@ used by SVD and Hermitian eigensolves. Some algorithm paths still allocate
 temporary storage. The lower-level BLAS and LAPACK entry points remain
 available.
 
+To migrate a slice-based or native BLAS call, use the same scalar precision
+and pass checked views with the stored dimensions. Options carry transpose,
+conjugation, and scaling for GEMM. Use the workspace's LAPACK methods for
+explicit factor, pivot, and output buffers. The adapter exposes GEMM, LU,
+Cholesky, QR and Q application, QR and SVD least squares, SVD, and Hermitian
+eigendecomposition. See [LAPACK coverage](LAPACK.md) for additional routines
+available directly through `blas_rust::lapack`.
+
 The downstream example covers factor reuse, least squares, and SVD. Add
 `--features native` to exercise SME dispatch on supported hardware. The
 benchmark compares borrowed layouts, packing with fresh and reused workspaces,
@@ -282,6 +307,20 @@ and complete solve and decomposition workflows that include allocation.
 CARGO_TARGET_DIR=target/ndarray-downstream \
   cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
 cargo bench --locked --features ndarray --bench ndarray_workflow
+```
+
+To reproduce the paired workflow comparison on macOS, set `lib` to the
+directory of an LP64 OpenBLAS shared library with LAPACKE. Add `--portable`
+after `--compare` to select the portable Rust backend. The benchmark uses
+one thread per backend. Add `--stages` after `--compare` to time LU and
+Cholesky factorization and their four solves separately. The reported
+stage times include layout conversions inside each adapter call.
+
+```sh
+lib="$PWD/target/blas-compare-lapack-threaded"
+RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
+  cargo bench --locked --features ndarray,openblas-bench,sme2-gemm \
+  --bench ndarray_workflow -- --compare
 ```
 
 ## Verify and benchmark

@@ -6,44 +6,39 @@ to reusable factors and caller-owned buffers through the same workspace.
 Keep the slice traits, checked matrix views, and specialized backend APIs
 available for callers that use them directly.
 
-## Proposed changes
+## Workspace API
 
-1. Add `LinearAlgebraWorkspace::lu_factor` and
-   `LinearAlgebraWorkspace::solve_factored_in_place`. Reuse the existing
-   `Lu` representation and delegate to workspace `getrf` and `getrs`, so
-   the reusable factor keeps its pivots, accepts caller-owned output, and
-   honors the workspace's scratch and backend preferences.
+1. `LinearAlgebraWorkspace::lu_factor` and `solve_factored_in_place` use
+   the existing `Lu` representation and delegate to workspace `getrf`
+   and `getrs`. The reusable factor owns its pivots and accepts
+   caller-owned output.
    [Dense API](../../../src/linalg/dense.rs)
    [Workspace API](../../../src/linalg.rs)
-2. Add a reusable LU workflow for `NdarrayWorkspace`. Convert the input
-   once into the factor's row-major storage. Repeated solves can borrow
-   those same factors, whereas the current `getrs` path packs a
-   column-major factor on every call. Keep the explicit copy policy for
-   borrowed operands, including right-hand sides.
+2. `NdarrayWorkspace::lu_factor` converts the input once into the factor's
+   row-major storage. Repeated solves reuse that factor and apply the copy
+   policy to the right-hand side. The borrowed `getrs` path applies the
+   copy policy to both the factor and the right-hand side.
    [Array adapter](../../../src/ndarray_adapter.rs)
-3. Add `MatrixRef::column` and `MatrixMut::column` helpers for callers
-   passing a single right-hand side. Add owned `matmul`, `least_squares`,
-   and `svd` methods on the CPU workspace by sharing the existing output
-   allocation code and calling the workspace kernels. Document when each
-   method takes caller storage, allocates output, or packs data.
+3. `MatrixRef::column` and `MatrixMut::column` borrow a single right-hand
+   side. The owned `matmul`, `least_squares`, and `svd` methods use the
+   same output allocation code as the one-shot functions and call the
+   workspace kernels.
    [Matrix views](../../../src/matrix.rs)
    [Dense API](../../../src/linalg/dense.rs)
-4. Make the registry dependency usable from a fresh project. The existing
-   native packaged-consumer check builds extracted archives using local
-   patches. A standalone `cargo package --locked -p blas-rust --no-verify`
-   fails because Cargo cannot resolve `blas-rust-metal` on crates.io. The
-   native package manifests currently declare `publish = false`.
-   [Archive check](../../../scripts/check-packaged-ndarray.sh)
-   [Metal manifest](../../../backends/metal/Cargo.toml)
-   [SME manifest](../../../backends/sme/Cargo.toml)
+## Registry packaging
 
-Use the current matrix and vector checks in the new entry points. Preserve
-empty-product semantics, complex conjugation, padded outputs, and error
-behavior. Keep packing and backend decisions outside the numeric inner
-loops. Measure warmed caller-buffer calls alongside end-to-end owned calls,
-since only the latter include output allocation.
+The two native backends are independent private packages. Each workspace
+crate declares the shared all-rights-reserved notice and disables Cargo
+publishing. The SME archive includes its existing OpenBLAS attribution in
+`gemv_dot_panel.h`. [Project notice](../../../LICENSE)
 
-## Measurements
+The archive check builds a downstream consumer from the three extracted
+archives. A second smoke test used the normalized archives in a local
+Cargo registry, resolving the backend packages by version without path
+dependencies or patches.
+[Archive check](../../../scripts/check-packaged-ndarray.sh)
+
+## December 21 baseline
 
 The probes ran on an Apple M4 with Rust 1.100.0 against `0efda30`.
 They exercise existing public entry points from a separate crate. The LU
@@ -51,6 +46,10 @@ wrapper is a downstream prototype. Both LU probes use single-worker
 portable workspaces, alternate paired execution order, and verify the
 solutions. They time restoring the right-hand side and solving with
 precomputed factors. Factorization is outside the timed interval.
+
+The current versions of both probes include the public API and report
+factorization time separately from solve time. The CSVs below record
+the original baseline.
 
 - Across orders 16, 128, and 512 with one or eight right-hand sides, the
   prototype's median paired latency was within 0.5% of direct

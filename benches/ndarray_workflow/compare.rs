@@ -45,6 +45,13 @@ enum Routine {
     ThinSvd,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Full,
+    Factor,
+    Solve,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Layout {
     Row,
@@ -216,15 +223,15 @@ enum Backend<'a> {
 }
 
 impl Backend<'_> {
-    fn compute(&mut self, case: &Case, job: &mut Job) {
+    fn compute(&mut self, case: &Case, job: &mut Job, stage: Stage) {
         match self {
-            Self::Rust(work) => rust(work, case, job),
-            Self::OpenBlas(lib) => openblas(lib, case, job),
+            Self::Rust(work) => rust(work, case, job, stage),
+            Self::OpenBlas(lib) => openblas(lib, case, job, stage),
         }
     }
 }
 
-fn rust(work: &mut NdarrayWorkspace<f64>, case: &Case, job: &mut Job) {
+fn rust(work: &mut NdarrayWorkspace<f64>, case: &Case, job: &mut Job, stage: Stage) {
     match case.routine {
         Routine::Gemm => {
             work.mul_mat_into(case.a.view(), case.right[0].view(), job.out.view_mut())
@@ -232,17 +239,25 @@ fn rust(work: &mut NdarrayWorkspace<f64>, case: &Case, job: &mut Job) {
         }
         Routine::Lu => {
             let a = job.a.as_mut().unwrap();
-            work.getrf(a.view_mut(), &mut job.rust_pivots).unwrap();
-            for b in &mut job.right {
-                work.getrs(Transpose::None, a.view(), &job.rust_pivots, b.view_mut())
-                    .unwrap();
+            if stage != Stage::Solve {
+                work.getrf(a.view_mut(), &mut job.rust_pivots).unwrap();
+            }
+            if stage != Stage::Factor {
+                for b in &mut job.right {
+                    work.getrs(Transpose::None, a.view(), &job.rust_pivots, b.view_mut())
+                        .unwrap();
+                }
             }
         }
         Routine::Cholesky => {
             let a = job.a.as_mut().unwrap();
-            work.potrf(Triangle::Lower, a.view_mut()).unwrap();
-            for b in &mut job.right {
-                work.potrs(Triangle::Lower, a.view(), b.view_mut()).unwrap();
+            if stage != Stage::Solve {
+                work.potrf(Triangle::Lower, a.view_mut()).unwrap();
+            }
+            if stage != Stage::Factor {
+                for b in &mut job.right {
+                    work.potrs(Triangle::Lower, a.view(), b.view_mut()).unwrap();
+                }
             }
         }
         Routine::QrLeastSquares => {
@@ -349,7 +364,7 @@ impl<'a> OpenBlas<'a> {
     }
 }
 
-fn openblas(lib: &OpenBlas<'_>, case: &Case, job: &mut Job) {
+fn openblas(lib: &OpenBlas<'_>, case: &Case, job: &mut Job, stage: Stage) {
     let layout = case.layout;
     let order = layout.order();
     let (m, n) = dimensions(&case.a);
@@ -381,42 +396,50 @@ fn openblas(lib: &OpenBlas<'_>, case: &Case, job: &mut Job) {
             }
             Routine::Lu => {
                 let a = a.unwrap();
-                check_info((lib.dgetrf)(
-                    order,
-                    m,
-                    n,
-                    a.as_mut_ptr(),
-                    lda,
-                    job.blas_pivots.as_mut_ptr(),
-                ));
-                for b in &mut job.right {
-                    check_info((lib.dgetrs)(
+                if stage != Stage::Solve {
+                    check_info((lib.dgetrf)(
                         order,
-                        b'N' as c_char,
+                        m,
                         n,
-                        dimensions(b).1,
-                        a.as_ptr(),
+                        a.as_mut_ptr(),
                         lda,
-                        job.blas_pivots.as_ptr(),
-                        b.as_mut_ptr(),
-                        layout.leading(b),
+                        job.blas_pivots.as_mut_ptr(),
                     ));
+                }
+                if stage != Stage::Factor {
+                    for b in &mut job.right {
+                        check_info((lib.dgetrs)(
+                            order,
+                            b'N' as c_char,
+                            n,
+                            dimensions(b).1,
+                            a.as_ptr(),
+                            lda,
+                            job.blas_pivots.as_ptr(),
+                            b.as_mut_ptr(),
+                            layout.leading(b),
+                        ));
+                    }
                 }
             }
             Routine::Cholesky => {
                 let a = a.unwrap();
-                check_info((lib.dpotrf)(order, b'L' as c_char, n, a.as_mut_ptr(), lda));
-                for b in &mut job.right {
-                    check_info((lib.dpotrs)(
-                        order,
-                        b'L' as c_char,
-                        n,
-                        dimensions(b).1,
-                        a.as_ptr(),
-                        lda,
-                        b.as_mut_ptr(),
-                        layout.leading(b),
-                    ));
+                if stage != Stage::Solve {
+                    check_info((lib.dpotrf)(order, b'L' as c_char, n, a.as_mut_ptr(), lda));
+                }
+                if stage != Stage::Factor {
+                    for b in &mut job.right {
+                        check_info((lib.dpotrs)(
+                            order,
+                            b'L' as c_char,
+                            n,
+                            dimensions(b).1,
+                            a.as_ptr(),
+                            lda,
+                            b.as_mut_ptr(),
+                            layout.leading(b),
+                        ));
+                    }
                 }
             }
             Routine::QrLeastSquares => {
@@ -472,7 +495,7 @@ enum Timing {
     Workflow,
 }
 
-fn sample(case: &Case, backend: &mut Backend<'_>, mode: Timing) -> f64 {
+fn sample(case: &Case, backend: &mut Backend<'_>, mode: Timing, stage: Stage) -> f64 {
     const BATCH: usize = 8;
     const BUDGET: Duration = Duration::from_millis(15);
     let mut duration = Duration::ZERO;
@@ -481,9 +504,14 @@ fn sample(case: &Case, backend: &mut Backend<'_>, mode: Timing) -> f64 {
         match mode {
             Timing::Prepared => {
                 let mut jobs: [Job; BATCH] = std::array::from_fn(|_| case.prepare(backend));
+                if stage == Stage::Solve {
+                    for job in &mut jobs {
+                        backend.compute(case, job, Stage::Factor);
+                    }
+                }
                 let start = Instant::now();
                 for job in &mut jobs {
-                    backend.compute(case, job);
+                    backend.compute(case, job, stage);
                     black_box(job);
                 }
                 duration += start.elapsed();
@@ -492,7 +520,7 @@ fn sample(case: &Case, backend: &mut Backend<'_>, mode: Timing) -> f64 {
                 let start = Instant::now();
                 for _ in 0..BATCH {
                     let mut job = case.prepare(backend);
-                    backend.compute(case, &mut job);
+                    backend.compute(case, &mut job, stage);
                     black_box(job);
                 }
                 duration += start.elapsed();
@@ -523,6 +551,7 @@ pub(super) fn run() {
     }
     let library = lapacke::Lapacke::open();
     let openblas = OpenBlas::new(&library);
+    let stages = std::env::args().any(|argument| argument == "--stages");
     let rust_label = if std::env::args().any(|argument| argument == "--portable") {
         "portable"
     } else {
@@ -541,6 +570,9 @@ pub(super) fn run() {
         Routine::QrLeastSquares,
         Routine::ThinSvd,
     ] {
+        if stages && !matches!(routine, Routine::Lu | Routine::Cholesky) {
+            continue;
+        }
         let sizes = match routine {
             Routine::QrLeastSquares | Routine::ThinSvd => [32, 64],
             _ => [64, 192],
@@ -560,7 +592,7 @@ pub(super) fn run() {
                 let residuals = std::array::from_fn::<_, 2, _>(|index| {
                     let backend = &mut backends[index];
                     let mut job = case.prepare(backend);
-                    backend.compute(&case, &mut job);
+                    backend.compute(&case, &mut job, Stage::Full);
                     let residual = case.check(&job);
                     assert!(
                         residual < 1e-9,
@@ -569,11 +601,22 @@ pub(super) fn run() {
                     residual
                 });
                 let (m, n) = case.a.dim();
-                for mode in [Timing::Prepared, Timing::Workflow] {
+                let measurements = if stages {
+                    [
+                        (Timing::Prepared, Stage::Factor),
+                        (Timing::Prepared, Stage::Solve),
+                    ]
+                } else {
+                    [
+                        (Timing::Prepared, Stage::Full),
+                        (Timing::Workflow, Stage::Full),
+                    ]
+                };
+                for (mode, stage) in measurements {
                     let mut times = [[0.; ROUNDS]; 2];
                     for round in 0..ROUNDS {
                         for index in [round % 2, 1 - round % 2] {
-                            times[index][round] = sample(&case, &mut backends[index], mode);
+                            times[index][round] = sample(&case, &mut backends[index], mode, stage);
                         }
                     }
                     let mut ratios =
@@ -584,7 +627,12 @@ pub(super) fn run() {
                     }
                     let [rust, blas] = times;
                     let mid = ROUNDS / 2;
-                    println!("{routine:?},{layout:?},{m},{n},{mode:?},{rust_label},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3e},{:.3e}",
+                    let timing = if stages {
+                        format!("{stage:?}")
+                    } else {
+                        format!("{mode:?}")
+                    };
+                    println!("{routine:?},{layout:?},{m},{n},{timing},{rust_label},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3e},{:.3e}",
                         rust[mid], rust[0], rust[ROUNDS-1], blas[mid], blas[0], blas[ROUNDS-1], ratios[mid], residuals[0], residuals[1]);
                 }
             }

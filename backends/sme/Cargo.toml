@@ -2,6 +2,9 @@
 name = "blas-rust-sme"
 version = "0.1.0"
 edition = "2021"
+description = "Arm SME and SME2 backend for blas-rust matrix operations"
+repository = "https://github.com/usercoffee123/rust_blas"
+license-file.workspace = true
 publish = false
 
 [features]

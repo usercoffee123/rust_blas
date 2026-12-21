@@ -84,16 +84,7 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
         if self.cols() != rhs.rows() {
             return Err(MatrixError::ShapeMismatch);
         }
-        let len = self
-            .rows()
-            .checked_mul(rhs.cols())
-            .ok_or(MatrixError::SizeOverflow)?;
-        // Reserve separately so unrepresentable capacities are reported, not panics.
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(len)
-            .map_err(|_| MatrixError::SizeOverflow)?;
-        result.resize(len, T::zero());
+        let mut result = product_buffer(self.rows(), rhs.cols())?;
         self.mul_mat_into(rhs, &mut result)?;
         Ok(result)
     }
@@ -120,6 +111,19 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
             out,
         )
     }
+}
+
+pub(crate) fn product_buffer<T: MatrixScalar>(
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<T>, MatrixError> {
+    let len = rows.checked_mul(cols).ok_or(MatrixError::SizeOverflow)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|_| MatrixError::SizeOverflow)?;
+    result.resize(len, T::zero());
+    Ok(result)
 }
 
 #[inline]

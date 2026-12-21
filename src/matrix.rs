@@ -211,6 +211,12 @@ macro_rules! view {
                 Self::with_stride(data, rows, cols, cols)
             }
 
+            /// Views the entire slice as a single column, including an empty column.
+            pub fn column(data: $slice) -> Self {
+                let rows = data.len();
+                Self::new(data, rows, 1).expect("a column fits its backing slice")
+            }
+
             /// Views a row-major matrix with the given distance, in elements, between row starts.
             /// The last row does not need trailing padding.
             pub fn with_stride(

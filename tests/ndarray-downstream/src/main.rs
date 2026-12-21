@@ -56,8 +56,8 @@ fn dense_solves(workspace: &mut NdarrayWorkspace<f64>) -> Result {
     assert_ne!(pivots[0], 0);
     assert_close(rhs.view(), x.view());
 
-    let mut lu = a.clone();
-    workspace.getrf(lu.view_mut(), &mut pivots)?;
+    let column_major = Array2::from_shape_fn(a.raw_dim().f(), |index| a[index]);
+    let lu = workspace.lu_factor(column_major.view())?;
     let spd = array![[6., 1., 2.], [1., 5., 0.], [2., 0., 4.]];
     let mut cholesky = Array2::zeros(spd.raw_dim().f());
     cholesky.assign(&spd);
@@ -65,7 +65,7 @@ fn dense_solves(workspace: &mut NdarrayWorkspace<f64>) -> Result {
     for scale in [0.5, -3.] {
         let expected = &x * scale;
         let mut rhs = a.dot(&expected);
-        workspace.getrs(Transpose::None, lu.view(), &pivots, rhs.view_mut())?;
+        workspace.solve_factored_in_place(&lu, rhs.view_mut())?;
         assert_close(rhs.view(), expected.view());
 
         let mut rhs = spd.dot(&expected);

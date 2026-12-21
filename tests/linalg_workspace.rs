@@ -1,6 +1,7 @@
 use blas_rust::{
-    lapack::Eigenvectors, Complex64, GemmBackend, LinearAlgebraWorkspace, MatrixMut, MatrixRef,
-    Side, Transpose, Triangle,
+    lapack::{Eigenvectors, LapackError},
+    linalg, Complex64, GemmBackend, LinearAlgebraWorkspace, MatrixError, MatrixMut, MatrixRef,
+    OperationError, Side, Transpose, Triangle,
 };
 
 #[test]
@@ -177,6 +178,108 @@ fn workspace_reuses_arrays_for_qr_least_squares_and_spectral_calls() {
         )
         .unwrap();
     close(&[b[0].re, b[0].im], &[1.0, 0.0]);
+}
+
+#[test]
+fn owned_lu_can_be_reused_in_different_workspaces_with_padded_rhs() {
+    let a = MatrixRef::with_stride(&[0., 2., 99., 1., 3.], 2, 2, 3).unwrap();
+    let lu = LinearAlgebraWorkspace::new().lu_factor(a).unwrap();
+    let mut work = LinearAlgebraWorkspace::portable();
+    for scale in [1., -2.] {
+        let mut rhs = [4. * scale, 8. * scale, 99., 7. * scale, 15. * scale, 98.];
+        work.solve_factored_in_place(&lu, MatrixMut::with_stride(&mut rhs, 2, 2, 3).unwrap())
+            .unwrap();
+        close(&rhs, &[scale, 3. * scale, 99., 2. * scale, 4. * scale, 98.]);
+    }
+
+    let z = Complex64::new;
+    let a = [z(0., 0.), z(1., -1.), z(1., 1.), z(2., 0.)];
+    let a = MatrixRef::new(&a, 2, 2).unwrap();
+    let x = [z(-1., 1.), z(2., 1.)];
+    let mut rhs = work.matmul(a, MatrixRef::column(&x)).unwrap().into_vec();
+    let lu = work.lu_factor(a).unwrap();
+    work.solve_factored_in_place(&lu, MatrixMut::column(&mut rhs))
+        .unwrap();
+    assert_eq!(rhs, x);
+
+    let mut rhs = [z(5., 1.)];
+    assert_eq!(
+        work.solve_factored_in_place(&lu, MatrixMut::column(&mut rhs)),
+        Err(LapackError::RhsRowMismatch {
+            expected: 2,
+            actual: 1
+        }),
+    );
+    assert_eq!(rhs, [z(5., 1.)]);
+    work.solve_factored_in_place(&lu, MatrixMut::new(&mut [], 2, 0).unwrap())
+        .unwrap();
+
+    assert_eq!(
+        work.lu_factor(MatrixRef::column(&[1., 2.])).unwrap_err(),
+        LapackError::NonSquare { rows: 2, cols: 1 }
+    );
+    assert_eq!(
+        work.lu_factor(MatrixRef::new(&[1., 2., 2., 4.], 2, 2).unwrap())
+            .unwrap_err(),
+        LapackError::Singular { index: 1 }
+    );
+    let empty = work
+        .lu_factor(MatrixRef::<f64>::new(&[], 0, 0).unwrap())
+        .unwrap();
+    work.solve_factored_in_place(&empty, MatrixMut::column(&mut []))
+        .unwrap();
+    assert_eq!(MatrixRef::<f64>::column(&[]).shape(), (0, 1));
+}
+
+#[test]
+fn owned_workspace_operations_match_one_shot_shapes_and_results() {
+    let mut work = LinearAlgebraWorkspace::new();
+    let a = MatrixRef::new(&[0., 3., 0., 2., 0., 0.], 2, 3).unwrap();
+    let b = MatrixRef::column(&[6., 2.]);
+    for _ in 0..2 {
+        let fit = work.least_squares(a, b).unwrap();
+        assert_eq!(fit.rank, 2);
+        assert_eq!(fit.solution.shape(), (3, 1));
+        close(fit.solution.as_slice(), &[1., 2., 0.]);
+
+        let svd = work.svd(a).unwrap();
+        assert_eq!(svd.u.shape(), (2, 2));
+        assert_eq!(svd.vh.shape(), (2, 3));
+        close(
+            &svd.singular_values,
+            &linalg::svd(a).unwrap().singular_values,
+        );
+        let sigma = MatrixRef::new(&[3., 0., 0., 2.], 2, 2).unwrap();
+        let us = work.matmul(svd.u.as_ref(), sigma).unwrap();
+        close(
+            work.matmul(us.as_ref(), svd.vh.as_ref())
+                .unwrap()
+                .as_slice(),
+            &[0., 3., 0., 2., 0., 0.],
+        );
+    }
+
+    let empty = MatrixRef::<f64>::new(&[], 0, 3).unwrap();
+    let fit = work.least_squares(empty, MatrixRef::column(&[])).unwrap();
+    assert_eq!(fit.rank, 0);
+    assert_eq!(fit.solution.as_slice(), [0.; 3]);
+    let svd = work.svd(empty).unwrap();
+    assert_eq!(svd.u.shape(), (0, 0));
+    assert_eq!(svd.vh.shape(), (0, 3));
+    let left = MatrixRef::<f64>::new(&[], 2, 0).unwrap();
+    assert_eq!(work.matmul(left, empty).unwrap().as_slice(), [0.; 6]);
+    assert_eq!(
+        work.matmul(a, b).unwrap_err(),
+        OperationError::InnerDimension {
+            a_cols: 3,
+            b_rows: 2
+        }
+    );
+    let too_many_rows = MatrixRef::<f64>::new(&[], usize::MAX, 0).unwrap();
+    assert_eq!(
+        work.matmul(too_many_rows, empty).unwrap_err(),
+        OperationError::Matrix(MatrixError::SizeOverflow)
+    );
 }
 
 fn close(actual: &[f64], expected: &[f64]) {
