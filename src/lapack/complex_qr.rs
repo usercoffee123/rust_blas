@@ -398,12 +398,16 @@ pub(super) fn reflector<T: LapackComplex>(v: &mut [T]) -> (T, T) {
         .fold(max_component(*first), |largest, x| {
             maximum(largest, max_component(x))
         });
-    // Normalize each component by division. Using the reciprocal directly
-    // could overflow when all the entries are subnormal.
     let re = first.real() / scale;
     let im = first.imaginary() / scale;
-    for entry in tail.iter_mut() {
-        *entry = T::from_parts(entry.real() / scale, entry.imaginary() / scale);
+    let reciprocal = T::Real::one() / scale;
+    if reciprocal >= T::Real::minimum_normal() && reciprocal.is_finite() {
+        T::scale_vector_real(tail, reciprocal);
+    } else {
+        // Divide directly when the reciprocal would overflow or lose precision.
+        for entry in tail.iter_mut() {
+            *entry = T::from_parts(entry.real() / scale, entry.imaginary() / scale);
+        }
     }
     let tail_norm = T::vector_norm(tail);
     let length = (re * re + im * im + tail_norm * tail_norm).sqrt();

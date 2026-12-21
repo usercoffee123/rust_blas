@@ -142,11 +142,11 @@ fn gbmv_respects_padding_and_handles_rows_outside_the_band() {
 #[test]
 fn tridiagonal_gbmv_respects_the_end_rows_and_padding() {
     let q = f64::NAN;
-    let stored = [
-        q, 2., 3., q, 4., 5., 6., q, 7., 8., 9., q, 10., 11., q, q,
-    ];
+    let stored = [q, 2., 3., q, 4., 5., 6., q, 7., 8., 9., q, 10., 11., q, q];
     let band = MatrixRef::with_stride(&stored, 4, 3, 4).unwrap();
-    let dense = [2., 3., 0., 0., 4., 5., 6., 0., 0., 7., 8., 9., 0., 0., 10., 11.];
+    let dense = [
+        2., 3., 0., 0., 4., 5., 6., 0., 0., 7., 8., 9., 0., 0., 10., 11.,
+    ];
     let dense = MatrixRef::new(&dense, 4, 4).unwrap();
     let x = [1., -2., 3., 4.];
     let mut actual = [2.; 4];
@@ -298,7 +298,11 @@ fn transposed_dense_triangular_tiles_match_packed_storage() {
                 let columns = if triangle == U { i..n } else { 0..i + 1 };
                 for j in columns {
                     let value = if i == j {
-                        if diag == D { c(2., -0.5) } else { nan }
+                        if diag == D {
+                            c(2., -0.5)
+                        } else {
+                            nan
+                        }
                     } else {
                         c(((i + j) % 5) as f64 / 512., -1. / 256.)
                     };

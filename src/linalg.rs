@@ -12,9 +12,9 @@ mod banded;
 mod dense;
 
 pub use banded::{banded_lu_factor, BandedLu};
-pub use dense::{least_squares, lu_factor, matmul, solve, svd, LeastSquares, Lu, Matrix, Svd};
 #[cfg(feature = "ndarray")]
 pub(crate) use dense::{check_solve_inputs, solve_owned};
+pub use dense::{least_squares, lu_factor, matmul, solve, svd, LeastSquares, Lu, Matrix, Svd};
 
 use std::any::Any;
 

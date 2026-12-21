@@ -54,9 +54,8 @@ macro_rules! complex_product {
             } = options;
             let (m, n, k) = (out.rows(), out.cols(), a.op_shape(op_a).1);
             let zero = <$type>::new(0., 0.);
-            let narrow_panel = m >= 64 && n >= 32 && k >= 512;
             if !self.sme.$available()
-                || (m.min(n).min(k) < 32 && !narrow_panel)
+                || m.min(n).min(k) < 32
                 || alpha == zero
                 || !alpha.re.is_finite()
                 || !alpha.im.is_finite()
@@ -157,18 +156,18 @@ macro_rules! complex_product {
             let overwrite = beta == zero;
             let unscaled = alpha == <$type>::new(1., 0.);
             for (i, row) in interleaved_c.chunks_exact(2 * n).enumerate() {
-                let row = out.row_mut(i).iter_mut().zip(row.chunks_exact(2));
+                let row = out.row_mut(i).iter_mut().zip(row.as_chunks::<2>().0);
                 if overwrite && unscaled {
-                    for (dst, z) in row {
-                        *dst = <$type>::new(z[0], z[1]);
+                    for (dst, &[re, im]) in row {
+                        *dst = <$type>::new(re, im);
                     }
                 } else if overwrite {
-                    for (dst, z) in row {
-                        *dst = alpha * <$type>::new(z[0], z[1]);
+                    for (dst, &[re, im]) in row {
+                        *dst = alpha * <$type>::new(re, im);
                     }
                 } else {
-                    for (dst, z) in row {
-                        *dst = alpha * <$type>::new(z[0], z[1]) + beta * *dst;
+                    for (dst, &[re, im]) in row {
+                        *dst = alpha * <$type>::new(re, im) + beta * *dst;
                     }
                 }
             }

@@ -48,15 +48,8 @@ macro_rules! complex_level1 {
             use crate::{LengthMismatch, Strided, StridedMut};
 
             #[inline]
-            fn multiply(x: $complex, y: $complex) -> $complex {
-                $complex::new(x.re * y.re - x.im * y.im, x.re * y.im + x.im * y.re)
-            }
-
-            #[inline]
             fn add_scaled_pair(alpha: $complex, x: &$complex, y: &mut $complex) {
-                let product = multiply(alpha, *x);
-                y.re += product.re;
-                y.im += product.im;
+                *y = *y + alpha * *x;
             }
 
             #[inline]
@@ -70,6 +63,11 @@ macro_rules! complex_level1 {
             #[inline]
             fn conjugate_multiply(x: $complex, y: $complex) -> $complex {
                 $complex::new(x.re * y.re + x.im * y.im, x.re * y.im - x.im * y.re)
+            }
+
+            #[inline]
+            fn sum_squares(values: &[$complex]) -> f64 {
+                crate::simd::complex_sum_squares(values, |z| [f64::from(z.re), f64::from(z.im)])
             }
 
             #[inline]
@@ -105,25 +103,37 @@ macro_rules! complex_level1 {
                 type Real = $real;
                 #[inline]
                 fn norm(&self) -> $real {
-                    let x = self;
-                    nrm2_values(x.iter().copied())
+                    if self.len() >= 4 {
+                        let sum = sum_squares(self);
+                        // In f64, tiny squares can underflow and large squares
+                        // can overflow. The scaled loop also visits NaN and
+                        // infinity in input order.
+                        if sum.is_finite() && sum >= f64::MIN_POSITIVE * self.len() as f64 {
+                            return sum.sqrt() as $real;
+                        }
+                    }
+                    nrm2_values(self.iter().copied())
                 }
                 #[inline]
                 fn abs_sum(&self) -> $real {
-                    let x = self;
-                    $asum(x)
+                    $asum(self)
                 }
                 #[inline]
                 fn max_abs_index(&self) -> Option<usize> {
-                    let x = self;
-                    crate::simd::$iamax::<1>(x)
+                    crate::simd::$iamax::<1>(self)
                 }
                 #[inline]
                 fn dot(&self, other: &Self) -> Result<$complex, LengthMismatch> {
-                    let x = self;
-                    let y = other;
-                    crate::check_lengths(x.len(), y.len())?;
-                    Ok($dot(x, y, true))
+                    crate::check_lengths(self.len(), other.len())?;
+                    if self.len() >= 32 && std::ptr::eq(self, other) {
+                        let sum = sum_squares(self);
+                        // A finite sum in the output precision also bounds
+                        // each cross product, so the imaginary terms cancel.
+                        if sum <= f64::from(<$real>::MAX) {
+                            return Ok($complex::new(sum as $real, 0.0));
+                        }
+                    }
+                    Ok($dot(self, other, true))
                 }
             }
 
@@ -131,10 +141,8 @@ macro_rules! complex_level1 {
                 type Scalar = $complex;
                 #[inline]
                 fn dot_unconjugated(&self, other: &Self) -> Result<$complex, LengthMismatch> {
-                    let x = self;
-                    let y = other;
-                    crate::check_lengths(x.len(), y.len())?;
-                    Ok($dot(x, y, false))
+                    crate::check_lengths(self.len(), other.len())?;
+                    Ok($dot(self, other, false))
                 }
             }
 
@@ -169,9 +177,7 @@ macro_rules! complex_level1 {
                     crate::check_lengths(self.len(), other.len())?;
                     let mut sum = $complex::new(0.0, 0.0);
                     for (x, y) in self.iter().zip(other.iter()) {
-                        let product = conjugate_multiply(*x, *y);
-                        sum.re += product.re;
-                        sum.im += product.im;
+                        sum = sum + conjugate_multiply(*x, *y);
                     }
                     Ok(sum)
                 }
@@ -187,9 +193,7 @@ macro_rules! complex_level1 {
                     crate::check_lengths(self.len(), other.len())?;
                     let mut sum = $complex::new(0.0, 0.0);
                     for (x, y) in self.iter().zip(other.iter()) {
-                        let product = multiply(*x, *y);
-                        sum.re += product.re;
-                        sum.im += product.im;
+                        sum = sum + *x * *y;
                     }
                     Ok(sum)
                 }
@@ -200,10 +204,9 @@ macro_rules! complex_level1 {
                 type Source<'a> = [$complex];
                 type Other<'a> = [$complex];
                 #[inline]
-                fn scale(&mut self, alpha: $complex) -> () {
-                    let x = self;
-                    for value in x {
-                        *value = multiply(alpha, *value);
+                fn scale(&mut self, alpha: $complex) {
+                    for value in self {
+                        *value = alpha * *value;
                     }
                 }
                 #[inline]
@@ -243,9 +246,8 @@ macro_rules! complex_level1 {
             impl crate::ComplexVectorMut for [$complex] {
                 type Real = $real;
                 #[inline]
-                fn scale_real(&mut self, alpha: $real) -> () {
-                    let x = self;
-                    for value in x {
+                fn scale_real(&mut self, alpha: $real) {
+                    for value in self {
                         value.re *= alpha;
                         value.im *= alpha;
                     }
@@ -257,16 +259,16 @@ macro_rules! complex_level1 {
                 type Source<'a> = Strided<'a, $complex>;
                 type Other<'a> = StridedMut<'a, $complex>;
                 #[inline]
-                fn scale(&mut self, alpha: $complex) -> () {
+                fn scale(&mut self, alpha: $complex) {
                     if let Some(x) = self.unit_stride_data_mut() {
                         crate::VectorMut::scale(x, alpha);
                         return;
                     }
-                    if self.update_stride_two_or_four(|value| *value = multiply(alpha, *value)) {
+                    if self.update_stride_two_or_four(|value| *value = alpha * *value) {
                         return;
                     }
                     for value in self.iter_mut() {
-                        *value = multiply(alpha, *value);
+                        *value = alpha * *value;
                     }
                 }
                 #[inline]
@@ -312,7 +314,7 @@ macro_rules! complex_level1 {
             impl crate::ComplexVectorMut for StridedMut<'_, $complex> {
                 type Real = $real;
                 #[inline]
-                fn scale_real(&mut self, alpha: $real) -> () {
+                fn scale_real(&mut self, alpha: $real) {
                     if let Some(x) = self.unit_stride_data_mut() {
                         crate::ComplexVectorMut::scale_real(x, alpha);
                         return;
@@ -384,8 +386,7 @@ macro_rules! complex_level1 {
                 norm: $real,
             ) -> crate::rotation::ComplexGivens<$complex, $real> {
                 let alpha = $complex::new(a.re / abs_a, a.im / abs_a);
-                let conjugate_b = $complex::new(b.re, -b.im);
-                let s = multiply(alpha, conjugate_b);
+                let s = alpha * b.conj();
                 crate::rotation::ComplexGivens {
                     r: $complex::new(alpha.re * norm, alpha.im * norm),
                     c: abs_a / norm,

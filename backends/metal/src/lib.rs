@@ -402,6 +402,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn prepared_rhs_is_an_owned_snapshot_and_does_not_reuse_mutable_staging() {
         let Some(mut metal) = test_device() else {

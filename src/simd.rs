@@ -617,6 +617,24 @@ fn interleaved_f64(x: &[Complex64]) -> f64x2 {
     f64x2::new([x[0].re, x[0].im])
 }
 
+#[inline]
+pub(crate) fn complex_sum_squares<T>(x: &[T], pair: impl Fn(&T) -> [f64; 2]) -> f64 {
+    let (blocks, tail) = x.as_chunks::<4>();
+    let mut sums = [f64x2::ZERO; 4];
+    for block in blocks {
+        for (sum, value) in sums.iter_mut().zip(block) {
+            let z = f64x2::new(pair(value));
+            *sum += z * z;
+        }
+    }
+    let [a, b, c, d] = sums;
+    let sum = ((a + b) + (c + d)).reduce_add();
+    tail.iter().fold(sum, |sum, value| {
+        let [re, im] = pair(value);
+        sum + (re * re + im * im)
+    })
+}
+
 macro_rules! complex_reductions {
     ($asum:ident, $dot:ident, $complex:ty, $real:ty, $vec:ident, $width:literal, $accumulators:literal, $load:ident, $interleaved:ident, $pairs:literal) => {
         #[inline]

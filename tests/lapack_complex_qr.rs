@@ -91,6 +91,28 @@ macro_rules! tests {
             }
 
             #[test]
+            fn reflector_reconstructs_a_column_at_extreme_scales() {
+                let input = [
+                    $c::new(0.5, 0.25),
+                    $c::new(-0.75, 0.5),
+                    $c::new(0.25, -0.125),
+                    $c::new(-0.125, 0.375),
+                    $c::new(0.125, 0.25),
+                ];
+                for scale in [$r::MIN_POSITIVE / 8., 1., $r::MAX / 2.] {
+                    let mut a = input.map(|z| $c::new(z.re * scale, z.im * scale));
+                    let m = a.len();
+                    let mut tau = [$c::default(); 1];
+                    geqrf(MatrixMut::new(&mut a, m, 1).unwrap(), &mut tau).unwrap();
+                    let r = $c::new(a[0].re / scale, a[0].im / scale);
+                    ungqr(MatrixMut::new(&mut a, m, 1).unwrap(), &tau).unwrap();
+                    for (q, expected) in a.into_iter().zip(input) {
+                        close(q * r, expected);
+                    }
+                }
+            }
+
+            #[test]
             fn applies_q_on_both_sides_in_all_orientations() {
                 let m = 5;
                 let k = 3;

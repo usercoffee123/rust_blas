@@ -1,6 +1,6 @@
 //! Packed SIMD microkernels for real and complex GEMM.
 
-use crate::{MatrixMut, MatrixRef, MatrixScalar, Side, Transpose, Triangle};
+use crate::{MatrixMut, MatrixRef, Side, Transpose, Triangle};
 use wide::{f32x4, f64x2};
 
 // The logical row is partly contiguous in storage and partly reflected.
@@ -373,35 +373,6 @@ pub(crate) fn symm_f64(
     }
 }
 
-// Stage a transposed complex operand once, then reuse its contiguous rows
-// across all output tiles. Blocking the copy keeps both its input and output
-// working sets small.
-fn transpose_complex<T: MatrixScalar>(input: MatrixRef<'_, T>, conj: bool) -> Option<Vec<T>> {
-    let (rows, cols) = (input.rows(), input.cols());
-    let len = rows.checked_mul(cols)?;
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
-    if len > MAX_BYTES / std::mem::size_of::<T>() {
-        return None;
-    }
-    let mut data = Vec::new();
-    data.try_reserve_exact(len).ok()?;
-    data.resize(len, T::zero());
-    const TILE: usize = 16;
-    for i in (0..rows).step_by(TILE) {
-        let active_rows = (rows - i).min(TILE);
-        for j in (0..cols).step_by(TILE) {
-            let active_cols = (cols - j).min(TILE);
-            for r in i..i + active_rows {
-                let src = &input.row(r)[j..j + active_cols];
-                for (s, &v) in src.iter().enumerate() {
-                    data[(j + s) * rows + r] = if conj { v.conj() } else { v };
-                }
-            }
-        }
-    }
-    Some(data)
-}
-
 // Complex GEMM. Pack a short RHS panel into separate
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
@@ -453,12 +424,8 @@ macro_rules! packed_complex_gemm {
             const MR: usize = 4;
             const ROW_TILES: usize = 8;
             const NR: usize = 2 * $lanes;
-            let (m, n) = (c.rows(), c.cols());
-            let k = if ta == Transpose::None {
-                a.cols()
-            } else {
-                a.rows()
-            };
+            let (m, n) = c.shape();
+            let k = a.op_shape(ta).1;
             let fused = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
             let min_rows = if fused { 16 } else { 64 };
             let min_cols = if fused { 16 } else { 32 };
@@ -470,16 +437,6 @@ macro_rules! packed_complex_gemm {
             if !fused && (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
                 return false;
             }
-            let a_storage;
-            let a = if ta == Transpose::None {
-                a
-            } else {
-                let Some(data) = transpose_complex(a, ta == Transpose::ConjugateTranspose) else {
-                    return false;
-                };
-                a_storage = data;
-                MatrixRef::new(&a_storage, m, k).expect("transposed shape")
-            };
             let zero = $complex::new(0.0, 0.0);
             // A finite component bound leaves room to accumulate both
             // terms directly. Allow cancellation within each product for
@@ -495,16 +452,34 @@ macro_rules! packed_complex_gemm {
             let min_fused_depth = if $lanes == 4 { 64 } else { 32 };
             let fuse_sum = fused && k >= min_fused_depth && within_bound(a) && within_bound(b);
             let pack_left = |r: usize, p: usize, panel: &mut [[$complex; MR]]| {
-                let depth = panel.len();
-                for i in 0..(m - r).min(MR) {
-                    for (values, &value) in panel.iter_mut().zip(&a.row(r + i)[p..p + depth]) {
-                        values[i] = value;
+                let rows = (m - r).min(MR);
+                if ta == Transpose::None {
+                    let depth = panel.len();
+                    for i in 0..rows {
+                        for (values, &value) in panel.iter_mut().zip(&a.row(r + i)[p..p + depth]) {
+                            values[i] = value;
+                        }
+                    }
+                } else {
+                    // A stored row already corresponds to one depth in the panel.
+                    for (q, values) in panel.iter_mut().enumerate() {
+                        let input = &a.row(p + q)[r..r + rows];
+                        if ta == Transpose::ConjugateTranspose {
+                            for (dst, &value) in values.iter_mut().zip(input) {
+                                *dst = value.conj();
+                            }
+                        } else {
+                            values[..rows].copy_from_slice(input);
+                        }
                     }
                 }
             };
             let mut left = Vec::new();
             let left_elements = m.div_ceil(MR).saturating_mul(k);
-            if left_elements <= 16 * 1024 * 1024 / size_of::<[$complex; MR]>()
+            // Pack a transformed A straight into the cache, using the
+            // memory budget previously needed for its transpose.
+            let left_cache_bytes = if ta == Transpose::None { 16 } else { 32 } * 1024 * 1024;
+            if left_elements <= left_cache_bytes / size_of::<[$complex; MR]>()
                 && left.try_reserve_exact(left_elements).is_ok()
             {
                 left.resize(left_elements, [zero; MR]);

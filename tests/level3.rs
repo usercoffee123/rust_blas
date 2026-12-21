@@ -954,6 +954,7 @@ fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
 #[test]
 fn packed_complex_transpose_and_adjoint_handle_padded_rectangles() {
     check_complex_transpose_and_adjoint_padded(65, 67, 69);
+    check_complex_transpose_and_adjoint_padded(65, 259, 69);
     check_complex_transpose_and_adjoint_padded(33, 35, 37);
 }
 

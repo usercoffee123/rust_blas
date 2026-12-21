@@ -118,7 +118,14 @@ fn check_fixed_stride_copy(stride: usize) {
         }
         let check = |out: &[usize]| {
             for (i, &value) in out.iter().enumerate() {
-                assert_eq!(value, if i % stride == 0 { i / stride } else { usize::MAX });
+                assert_eq!(
+                    value,
+                    if i % stride == 0 {
+                        i / stride
+                    } else {
+                        usize::MAX
+                    }
+                );
             }
         };
 
@@ -174,7 +181,10 @@ fn fixed_stride_complex_updates_match_slice_operations() {
         {
             let mut y_view = StridedMut::new(&mut y, start, stride, values.len()).unwrap();
             y_view
-                .add_scaled(alpha, &Strided::new(&x, start, stride, values.len()).unwrap())
+                .add_scaled(
+                    alpha,
+                    &Strided::new(&x, start, stride, values.len()).unwrap(),
+                )
                 .unwrap();
             y_view.scale(alpha);
         }
@@ -213,7 +223,6 @@ fn complex_axpy_simd_matches_scalar_arithmetic_for_an_imaginary_coefficient() {
     y.add_scaled(alpha, &x).unwrap();
     assert_eq!(y, expected);
 }
-
 
 #[test]
 fn stride_two_dot_retains_order_with_different_backing_padding() {
@@ -756,6 +765,35 @@ fn complex_double_dot_cancels_large_products_before_they_overflow_the_sum() {
     let dot = x.dot_unconjugated(&y).unwrap();
     assert_eq!(dot.re, f64::INFINITY);
     assert_eq!(dot.im, 0.0);
+}
+
+#[test]
+fn contiguous_complex_norm_and_self_dot_handle_extreme_components() {
+    macro_rules! check {
+        ($complex:ident, $real:ty) => {{
+            let z = $complex::new;
+            let tiny = <$real>::from_bits(1);
+            let huge = <$real>::MAX / 8.0;
+            assert_eq!([z(tiny, 0.0); 4].norm(), 2.0 * tiny);
+            assert_eq!([z(huge, 0.0); 4].norm(), 2.0 * huge);
+
+            let mut x = [z(3.0, 4.0); 41];
+            assert_eq!(x.dot(&x).unwrap(), z(41.0 * 25.0, 0.0));
+
+            x[7] = z(0.0, <$real>::INFINITY);
+            x[8] = z(<$real>::NAN, 0.0);
+            assert_eq!(x.norm(), <$real>::INFINITY);
+            x.swap(7, 8);
+            assert!(x.norm().is_nan());
+
+            x.fill(z(huge, huge));
+            let dot = x.dot(&x).unwrap();
+            assert_eq!(dot.re, <$real>::INFINITY);
+            assert!(dot.im.is_nan());
+        }};
+    }
+    check!(Complex32, f32);
+    check!(Complex64, f64);
 }
 
 #[test]
