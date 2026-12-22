@@ -81,7 +81,7 @@ required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm"]
 name = "blas_compare"
 path = "benches/blas_compare/main.rs"
 harness = false
-required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm", "metal"]
+required-features = ["openblas-bench"]
 
 [[bench]]
 name = "lapack"

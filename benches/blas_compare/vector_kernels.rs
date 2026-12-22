@@ -1,9 +1,11 @@
 use super::{Backend, Case, Data, Op, Precision, Route, Runner, Value};
-use blas_rust::{rotation, Complex32, Complex64, Strided, StridedMut, Vector, VectorMut};
+use blas_rust::{
+    rotation, Complex32, Complex64, ComplexVector, Strided, StridedMut, Vector, VectorMut,
+};
 use std::hint::black_box;
 
 macro_rules! real_vendor {
-    ($ty:ty, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident) => {
+    ($ty:ty, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident, $asum:ident, $swap:ident) => {
         extern "C" {
             fn $axpy(n: i32, alpha: $ty, x: *const $ty, ix: i32, y: *mut $ty, iy: i32);
             fn $dot(n: i32, x: *const $ty, ix: i32, y: *const $ty, iy: i32) -> $ty;
@@ -12,12 +14,14 @@ macro_rules! real_vendor {
             fn $scal(n: i32, alpha: $ty, x: *mut $ty, ix: i32);
             fn $iamax(n: i32, x: *const $ty, ix: i32) -> usize;
             fn $rot(n: i32, x: *mut $ty, ix: i32, y: *mut $ty, iy: i32, c: $ty, s: $ty);
+            fn $asum(n: i32, x: *const $ty, ix: i32) -> $ty;
+            fn $swap(n: i32, x: *mut $ty, ix: i32, y: *mut $ty, iy: i32);
         }
     };
 }
 
 macro_rules! complex_vendor {
-    ($ty:ty, $real:ty, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident) => {
+    ($ty:ty, $real:ty, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident, $asum:ident, $swap:ident, $dotu:ident) => {
         extern "C" {
             fn $axpy(n: i32, alpha: *const $ty, x: *const $ty, ix: i32, y: *mut $ty, iy: i32);
             fn $dot(n: i32, x: *const $ty, ix: i32, y: *const $ty, iy: i32, result: *mut $ty);
@@ -26,6 +30,9 @@ macro_rules! complex_vendor {
             fn $scal(n: i32, alpha: *const $ty, x: *mut $ty, ix: i32);
             fn $iamax(n: i32, x: *const $ty, ix: i32) -> usize;
             fn $rot(n: i32, x: *mut $ty, ix: i32, y: *mut $ty, iy: i32, c: $real, s: $real);
+            fn $asum(n: i32, x: *const $ty, ix: i32) -> $real;
+            fn $swap(n: i32, x: *mut $ty, ix: i32, y: *mut $ty, iy: i32);
+            fn $dotu(n: i32, x: *const $ty, ix: i32, y: *const $ty, iy: i32, result: *mut $ty);
         }
     };
 }
@@ -38,7 +45,9 @@ real_vendor!(
     cblas_scopy,
     cblas_sscal,
     cblas_isamax,
-    cblas_srot
+    cblas_srot,
+    cblas_sasum,
+    cblas_sswap
 );
 real_vendor!(
     f64,
@@ -48,7 +57,9 @@ real_vendor!(
     cblas_dcopy,
     cblas_dscal,
     cblas_idamax,
-    cblas_drot
+    cblas_drot,
+    cblas_dasum,
+    cblas_dswap
 );
 complex_vendor!(
     Complex32,
@@ -59,7 +70,10 @@ complex_vendor!(
     cblas_ccopy,
     cblas_cscal,
     cblas_icamax,
-    cblas_csrot
+    cblas_csrot,
+    cblas_scasum,
+    cblas_cswap,
+    cblas_cdotu_sub
 );
 complex_vendor!(
     Complex64,
@@ -70,7 +84,10 @@ complex_vendor!(
     cblas_zcopy,
     cblas_zscal,
     cblas_izamax,
-    cblas_zdrot
+    cblas_zdrot,
+    cblas_dzasum,
+    cblas_zswap,
+    cblas_zdotu_sub
 );
 
 macro_rules! coefficient {
@@ -87,8 +104,33 @@ macro_rules! vendor_dot {
     (complex, $func:ident, $out:ident, $($arg:expr),+) => { $func($($arg),+, $out.as_mut_ptr()) };
 }
 
+macro_rules! vendor_dotu {
+    (real, $func:ident, $out:ident, $($arg:expr),+) => { unreachable!("DOTU uses complex vectors") };
+    (complex, $func:ident, $out:ident, $($arg:expr),+) => {
+        vendor_dot!(complex, $func, $out, $($arg),+)
+    };
+}
+
+macro_rules! rust_dotu {
+    (real, $out:ident, $x:expr, $y:expr) => {
+        unreachable!("DOTU uses complex vectors")
+    };
+    (complex, $out:ident, $x:expr, $y:expr) => {
+        $out[0] = ($x).dot_unconjugated($y).unwrap()
+    };
+}
+
+macro_rules! squared_magnitude {
+    (real, $x:ident) => {
+        f64::from(*$x).powi(2)
+    };
+    (complex, $x:ident) => {
+        f64::from($x.re).powi(2) + f64::from($x.im).powi(2)
+    };
+}
+
 macro_rules! vectors {
-    ($name:ident, $ty:ty, $kind:ident, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident) => {
+    ($name:ident, $ty:ty, $kind:ident, $axpy:ident, $dot:ident, $norm:ident, $copy:ident, $scal:ident, $iamax:ident, $rot:ident, $asum:ident, $swap:ident, $dotu:ident) => {
         fn $name(runner: &mut Runner, case: &Case, data: &mut Data) {
             use Op::*;
 
@@ -102,40 +144,55 @@ macro_rules! vectors {
                 .iter()
                 .map(|row| Strided::new(row, start, inc, len).unwrap())
                 .collect();
-            let y = data.vec::<$ty>(if matches!(case.op, Dot | Axpy | Copy | Scal | Rot) {
-                span
-            } else {
-                1
-            });
-            let pair = if case.op == Rot {
+            let y = data.vec::<$ty>(
+                if matches!(case.op, Dot | Dotu | Axpy | Copy | Scal | Rot | Swap) {
+                    span
+                } else {
+                    1
+                },
+            );
+            let pair = if matches!(case.op, Rot | Swap) {
                 [x[0].as_slice(), y.as_slice()].concat()
             } else {
                 Vec::new()
             };
-            let ys = (case.op == Dot).then(|| Strided::new(&y, start, inc, len).unwrap());
+            let ys =
+                matches!(case.op, Dot | Dotu).then(|| Strided::new(&y, start, inc, len).unwrap());
             let seed = match case.op {
-                Rot => &pair,
-                Dot => &y[..1],
+                Rot | Swap => &pair,
+                Dot | Dotu => &y[..1],
                 _ => &y,
             };
             let (n, step) = (len as i32, inc as i32);
             let alpha = <$ty>::make(0.5, 0.);
             let scale = <$ty>::make(0.75, 0.125);
-            let reset = matches!(case.op, Axpy | Scal | Rot);
+            let reset = matches!(case.op, Axpy | Scal | Rot | Swap);
+            // Use a widened scalar reference for these finite, bounded inputs.
+            // A faulty norm in either implementation must not disqualify the other.
+            let norm_reference: Option<Vec<$ty>> = (case.op == Norm).then(|| {
+                views
+                    .iter()
+                    .map(|view| {
+                        let sum: f64 = view.iter().map(|x| squared_magnitude!($kind, x)).sum();
+                        <$ty>::make(sum.sqrt(), 0.)
+                    })
+                    .collect()
+            });
 
-            runner.compare(
+            runner.compare_with_reference(
                 case,
                 seed,
                 reset,
                 case.blocks,
                 0.,
                 |got, expected| {
-                    if case.op == Iamax {
+                    if matches!(case.op, Iamax | Copy | Swap) {
                         got == expected
                     } else {
                         <$ty>::close(got, expected)
                     }
                 },
+                norm_reference.as_deref(),
                 |_, mode, out, variant| {
                     let x = black_box(x[variant].as_slice());
                     let xs = &views[variant];
@@ -162,8 +219,21 @@ macro_rules! vectors {
                                     y.as_ptr(),
                                     step
                                 ),
+                                Dotu => vendor_dotu!(
+                                    $kind,
+                                    $dotu,
+                                    out,
+                                    n,
+                                    x.as_ptr(),
+                                    step,
+                                    y.as_ptr(),
+                                    step
+                                ),
                                 Norm => {
                                     out[0] = <$ty>::make(f64::from($norm(n, x.as_ptr(), step)), 0.)
+                                }
+                                Asum => {
+                                    out[0] = <$ty>::make(f64::from($asum(n, x.as_ptr(), step)), 0.)
                                 }
                                 Scal => {
                                     $scal(n, coefficient!($kind, scale), out.as_mut_ptr(), step)
@@ -183,6 +253,10 @@ macro_rules! vectors {
                                         0.6,
                                     );
                                 }
+                                Swap => {
+                                    let (left, right) = out.split_at_mut(span);
+                                    $swap(n, left.as_mut_ptr(), step, right.as_mut_ptr(), step);
+                                }
                                 _ => unreachable!(),
                             }
                         }
@@ -192,7 +266,11 @@ macro_rules! vectors {
                             (Axpy, 1) => out.add_scaled(alpha, x).unwrap(),
                             (Copy, 1) => out.copy_from_slice(x),
                             (Dot, 1) => out[0] = x.dot(black_box(y.as_slice())).unwrap(),
+                            (Dotu, 1) => {
+                                rust_dotu!($kind, out, x, black_box(y.as_slice()));
+                            }
                             (Norm, 1) => out[0] = <$ty>::make(f64::from(x.norm()), 0.),
+                            (Asum, 1) => out[0] = <$ty>::make(f64::from(x.abs_sum()), 0.),
                             (Scal, 1) => out.scale(scale),
                             (Iamax, 1) => {
                                 out[0] = <$ty>::make(x.max_abs_index().unwrap() as f64, 0.)
@@ -200,6 +278,10 @@ macro_rules! vectors {
                             (Rot, 1) => {
                                 let (left, right) = out.split_at_mut(span);
                                 rotation::rotate(0.8, 0.6, left, right).unwrap();
+                            }
+                            (Swap, 1) => {
+                                let (left, right) = out.split_at_mut(span);
+                                left.swap_with(right).unwrap();
                             }
                             (Axpy, _) => StridedMut::new(out, start, inc, len)
                                 .unwrap()
@@ -212,7 +294,18 @@ macro_rules! vectors {
                             (Dot, _) => {
                                 out[0] = black_box(xs).dot(black_box(ys.as_ref().unwrap())).unwrap()
                             }
+                            (Dotu, _) => {
+                                rust_dotu!(
+                                    $kind,
+                                    out,
+                                    black_box(xs),
+                                    black_box(ys.as_ref().unwrap())
+                                );
+                            }
                             (Norm, _) => out[0] = <$ty>::make(f64::from(black_box(xs).norm()), 0.),
+                            (Asum, _) => {
+                                out[0] = <$ty>::make(f64::from(black_box(xs).abs_sum()), 0.)
+                            }
                             (Scal, _) => {
                                 StridedMut::new(out, start, inc, len).unwrap().scale(scale)
                             }
@@ -228,6 +321,12 @@ macro_rules! vectors {
                                     StridedMut::new(right, start, inc, len).unwrap(),
                                 )
                                 .unwrap();
+                            }
+                            (Swap, _) => {
+                                let (left, right) = out.split_at_mut(span);
+                                let mut left = StridedMut::new(left, start, inc, len).unwrap();
+                                let mut right = StridedMut::new(right, start, inc, len).unwrap();
+                                left.swap_with(&mut right).unwrap();
                             }
                             _ => unreachable!(),
                         }
@@ -249,7 +348,10 @@ vectors!(
     cblas_scopy,
     cblas_sscal,
     cblas_isamax,
-    cblas_srot
+    cblas_srot,
+    cblas_sasum,
+    cblas_sswap,
+    absent
 );
 vectors!(
     double,
@@ -261,7 +363,10 @@ vectors!(
     cblas_dcopy,
     cblas_dscal,
     cblas_idamax,
-    cblas_drot
+    cblas_drot,
+    cblas_dasum,
+    cblas_dswap,
+    absent
 );
 vectors!(
     complex_single,
@@ -273,7 +378,10 @@ vectors!(
     cblas_ccopy,
     cblas_cscal,
     cblas_icamax,
-    cblas_csrot
+    cblas_csrot,
+    cblas_scasum,
+    cblas_cswap,
+    cblas_cdotu_sub
 );
 vectors!(
     complex_double,
@@ -285,7 +393,10 @@ vectors!(
     cblas_zcopy,
     cblas_zscal,
     cblas_izamax,
-    cblas_zdrot
+    cblas_zdrot,
+    cblas_dzasum,
+    cblas_zswap,
+    cblas_zdotu_sub
 );
 
 pub(super) fn run(runner: &mut Runner, case: &Case, data: &mut Data) {

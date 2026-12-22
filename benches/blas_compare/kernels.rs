@@ -1,10 +1,14 @@
 use super::cases::{Case, Op, Precision};
 use super::fixture_data::Data;
 use super::{ffi, Backend, Context, Route, Runner};
+#[cfg(feature = "sme2-gemv")]
+use blas_rust::GemvBackend;
 use blas_rust::{
-    level2, Complex32, Complex64, Diagonal, GemmOptions, GemvBackend, GemvOptions, MatrixMut,
-    MatrixRef, MatrixScalar, MetalGemmBackend, MetalRhs, MetalWorkspace, Side, Transpose, Triangle,
+    level2, Complex32, Complex64, Diagonal, GemmOptions, GemvOptions, MatrixMut, MatrixRef,
+    MatrixScalar, Side, Strided, StridedMut, Transpose, Triangle,
 };
+#[cfg(feature = "metal")]
+use blas_rust::{MetalGemmBackend, MetalRhs};
 use std::fmt::Debug;
 use std::hint::black_box;
 use std::time::Instant;
@@ -12,6 +16,8 @@ use std::time::Instant;
 use ffi::{LEFT, NON_UNIT, NO_TRANS, ROW_MAJOR as ROW, UPPER};
 use Transpose::{ConjugateTranspose as H, None as N, Transpose as T};
 
+#[path = "compact_kernels.rs"]
+mod compact_kernels;
 #[path = "vector_kernels.rs"]
 mod vector_kernels;
 
@@ -265,7 +271,7 @@ trait Value: MatrixScalar + Copy + Debug {
         a.mul_vec_into_with(x, y, options).unwrap();
         Route::Portable
     }
-    fn prepare<'a>(ctx: &MetalWorkspace, b: MatrixRef<'a, Self>) -> Self::Prepared<'a>;
+    fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a>;
     fn metal(
         call: &Product<'_, Self>,
         ctx: &mut Context,
@@ -350,10 +356,10 @@ macro_rules! open_kernels {
                     a.as_ptr(),
                     (case.n + case.pad) as i32,
                     x.as_ptr(),
-                    1,
+                    case.inc as i32,
                     $arg(&options.beta),
                     y.as_mut_ptr(),
-                    1,
+                    case.inc as i32,
                 );
             }
         }
@@ -403,7 +409,7 @@ macro_rules! open_kernels {
 macro_rules! cpu_metal {
     () => {
         type Prepared<'a> = ();
-        fn prepare(_: &MetalWorkspace, _: MatrixRef<'_, Self>) {}
+        fn prepare(_: &Context, _: MatrixRef<'_, Self>) {}
         fn metal(
             call: &Product<'_, Self>,
             ctx: &mut Context,
@@ -415,6 +421,9 @@ macro_rules! cpu_metal {
     };
 }
 impl Value for f32 {
+    #[cfg(not(feature = "metal"))]
+    cpu_metal!();
+    #[cfg(feature = "metal")]
     type Prepared<'a> = MetalRhs<'a>;
     fn make(re: f64, _: f64) -> Self {
         re as Self
@@ -429,9 +438,11 @@ impl Value for f32 {
         cblas_ssyrk,
         |x: &f32| *x
     );
-    fn prepare<'a>(ctx: &MetalWorkspace, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
-        ctx.prepare_rhs(b)
+    #[cfg(feature = "metal")]
+    fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
+        ctx.metal.prepare_rhs(b)
     }
+    #[cfg(feature = "sme2-gemv")]
     fn cpu_gemv(
         ctx: &Context,
         backend: Backend,
@@ -453,6 +464,7 @@ impl Value for f32 {
             }
         }
     }
+    #[cfg(feature = "metal")]
     fn metal(
         call: &Product<'_, Self>,
         ctx: &mut Context,
@@ -489,6 +501,7 @@ impl Value for f64 {
         |x: &f64| *x
     );
     cpu_metal!();
+    #[cfg(feature = "sme2-gemv")]
     fn cpu_gemv(
         ctx: &Context,
         backend: Backend,
@@ -561,7 +574,7 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     let bv = MatrixRef::with_stride(&b, br, bc, bc + case.pad).unwrap();
     let start = Instant::now();
     let prepared = (case.prepared && runner.options.backends.contains(&Backend::Metal))
-        .then(|| V::prepare(&runner.ctx.metal, bv));
+        .then(|| V::prepare(&runner.ctx, bv));
     let setup = prepared
         .as_ref()
         .map_or(0., |_| start.elapsed().as_secs_f64() * 1e6);
@@ -649,8 +662,10 @@ fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
         .map(|values| MatrixRef::with_stride(values, case.m, case.n, case.n + case.pad).unwrap())
         .collect();
     let (y_len, x_len) = shape(case.m, case.n, case.ta);
-    let x = data.vec::<V>(x_len);
-    let y = data.vec::<V>(y_len);
+    let last = |len: usize| (len - 1) * case.inc.unsigned_abs();
+    let begin = |len| if case.inc < 0 { last(len) } else { 0 };
+    let x = data.vec::<V>(last(x_len) + 1);
+    let y = data.vec::<V>(last(y_len) + 1);
     let (alpha, beta) = if case.scaled {
         (V::make(0.75, 0.), V::make(-0.25, 0.))
     } else {
@@ -672,8 +687,14 @@ fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
             if mode == Backend::OpenBlas {
                 V::open_gemv(case, options, black_box(&a[i]), black_box(&x), out);
                 Route::OpenBlas
-            } else {
+            } else if case.inc == 1 {
                 V::cpu_gemv(ctx, mode, black_box(views[i]), black_box(&x), out, options)
+            } else {
+                let x = Strided::new(&x, begin(x_len), case.inc, x_len).unwrap();
+                let y = StridedMut::new(out, begin(y_len), case.inc, y_len).unwrap();
+                level2::gemv_strided(options.op, options.alpha, views[i], x, options.beta, y)
+                    .unwrap();
+                Route::Portable
             }
         },
     );
@@ -1134,6 +1155,14 @@ pub fn run(runner: &mut Runner, case: &Case) {
         (Op::Syrk, Precision::D) => syrk::<f64>(runner, case, &mut data),
         (Op::Syrk, Precision::C) => syrk::<Complex32>(runner, case, &mut data),
         (Op::Syrk, Precision::Z) => syrk::<Complex64>(runner, case, &mut data),
+        (Op::Sbmv | Op::Spmv, Precision::D) => compact_kernels::symmetric(runner, case, &mut data),
+        (Op::Hbmv | Op::Hpmv, Precision::Z) => compact_kernels::hermitian(runner, case, &mut data),
+        (Op::Tbmv | Op::Tpmv | Op::Tpsv, Precision::D) => {
+            compact_kernels::triangular(runner, case, &mut data)
+        }
+        (Op::Tbsv, Precision::D) if case.triangle == Triangle::Lower => {
+            compact_kernels::triangular(runner, case, &mut data)
+        }
         (_, Precision::Z) if case.level() > 1 => structured_complex(runner, case, &mut data),
         (_, _) if case.level() == 1 => vector_kernels::run(runner, case, &mut data),
         (_, Precision::D) => structured(runner, case, &mut data),

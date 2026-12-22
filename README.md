@@ -325,6 +325,11 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
 
 ## Verify and benchmark
 
+Use the [paired OpenBLAS suite](experiments/performance/blas-comparison.md)
+to compare BLAS Levels 1–3, LAPACK, and application workflows. It runs
+portable Rust, opt-in SME/SME2, and Metal and records the actual route in
+the win/loss report.
+
 ```sh
 cargo test
 cargo bench --bench level1

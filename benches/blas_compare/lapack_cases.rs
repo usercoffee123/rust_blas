@@ -14,9 +14,12 @@ const NORMAL: c_char = b'N' as c_char;
 enum Routine {
     Gesv,
     Sgesv,
+    Cgesv,
+    Zgesv,
     Posv,
     Dposv,
     Zposv,
+    Cposv,
     Getrf,
     Getrs,
     Potrf,
@@ -189,6 +192,21 @@ fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
         });
     };
     let no_band = (0, 0);
+    for (n, rhs) in [(16, 1), (128, 8), (512, 32)][..tier + 1].iter().copied() {
+        for (routine, name, fixture) in [
+            (Cgesv, "cgesv", Pivot),
+            (Zgesv, "zgesv", Pivot),
+            (Cposv, "cposv", Cond2),
+            (Zposv, "zposv", Cond2),
+        ] {
+            push(routine, name, n, n, rhs, '-', fixture, no_band);
+        }
+    }
+    if tier >= 1 {
+        for n in [127, 129, 255, 256, 257] {
+            push(Potrf, "dpotrf", n, n, 0, '-', Cond2, no_band);
+        }
+    }
     for n in [32, 128, 512, 1024, 2048][..[2, 4, 5][tier]]
         .iter()
         .copied()
@@ -375,8 +393,8 @@ impl Data {
     fn for_case(runner: &Runner, case: &Case) -> Self {
         use Routine::*;
         let family = match case.routine {
-            Gesv | Sgesv | Getrf | Getrs => "lu",
-            Posv | Dposv | Zposv | Potrf | Potrs => "chol",
+            Gesv | Sgesv | Cgesv | Zgesv | Getrf | Getrs => "lu",
+            Posv | Dposv | Cposv | Zposv | Potrf | Potrs => "chol",
             Gels | Cgels | Zgels | Geqrf | Geqp3 | Ormqr => "qr",
             Gelsy | Gelss => "rank",
             Gtsv | Gttrf | Gttrs => "tridiagonal",
@@ -553,24 +571,7 @@ fn measure<T>(
     let mut execute = |mode: Backend, state: &mut T| {
         if mode == Backend::OpenBlas {
             (call(mode, state), Route::Lapacke)
-        } else if matches!(
-            case.routine,
-            Routine::Gels
-                | Routine::Cgels
-                | Routine::Zgels
-                | Routine::Gges
-                | Routine::Geqrf
-                | Routine::Getrf
-                | Routine::Gesv
-                | Routine::Sgesv
-                | Routine::Potrf
-                | Routine::Posv
-                | Routine::Dposv
-                | Routine::Zposv
-                | Routine::Gesvd
-                | Routine::Gesdd
-                | Routine::Gelss
-        ) {
+        } else {
             let (result, sme) =
                 lapack::benchmark::with_qr_backend(mode == Backend::Portable, || call(mode, state));
             (
@@ -581,8 +582,6 @@ fn measure<T>(
                     Route::Portable
                 },
             )
-        } else {
-            (call(mode, state), Route::Portable)
         }
     };
 
@@ -785,7 +784,12 @@ fn dense<T: Value>(case: &Case, data: &mut Data) -> Vec<T> {
         left.rows(&mut a, n);
         if matches!(
             routine,
-            Routine::Posv | Routine::Dposv | Routine::Zposv | Routine::Potrf | Routine::Potrs
+            Routine::Posv
+                | Routine::Dposv
+                | Routine::Cposv
+                | Routine::Zposv
+                | Routine::Potrf
+                | Routine::Potrs
         ) {
             left.columns(&mut a, n);
         } else {
@@ -918,7 +922,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
     let mut vendor_pivots = vec![0; n];
     use Routine::*;
     match routine {
-        Gesv | Sgesv => {
+        Gesv | Sgesv | Cgesv | Zgesv => {
             macro_rules! gesv {
                 ($ty:ty, $symbol:literal, $tolerance:expr) => {{
                     let vendor = lapacke_fn!(
@@ -961,10 +965,12 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
             match routine {
                 Gesv => gesv!(f64, c"LAPACKE_dgesv", 1e-8),
                 Sgesv => gesv!(f32, c"LAPACKE_sgesv", 2e-4),
+                Cgesv => gesv!(Complex32, c"LAPACKE_cgesv", 2e-4),
+                Zgesv => gesv!(Complex64, c"LAPACKE_zgesv", 1e-8),
                 _ => unreachable!(),
             }
         }
-        Posv | Dposv | Zposv => {
+        Posv | Dposv | Cposv | Zposv => {
             macro_rules! posv {
                 ($ty:ty, $symbol:literal, $tolerance:expr) => {{
                     let vendor = lapacke_fn!(
@@ -998,6 +1004,7 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
             match routine {
                 Posv => posv!(f32, c"LAPACKE_sposv", 2e-4),
                 Dposv => posv!(f64, c"LAPACKE_dposv", 1e-8),
+                Cposv => posv!(Complex32, c"LAPACKE_cposv", 2e-4),
                 Zposv => posv!(Complex64, c"LAPACKE_zposv", 1e-8),
                 _ => unreachable!(),
             }

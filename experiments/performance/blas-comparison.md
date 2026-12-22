@@ -1,7 +1,139 @@
 # Rust BLAS and LAPACK versus OpenBLAS
 
-The [presentation benchmark design](openblas-benchmark-design.md) gives the
-literature-backed workload matrix, timing protocol, and reporting plan.
+The large suite maps performance across 972 cases. Use it to see how results
+change with size, precision, storage, and dispatch. Use the separately defined
+35-case panel for comparisons you intend to quote. Each process uses matching
+seeded inputs and rotates backend order. [Workload design](openblas-benchmark-design.md)
+
+## Run the comparison
+
+From the repository root, point the runner at a tuned 32-bit-integer OpenBLAS
+shared library with LAPACKE. For Apple M4 use the VORTEXM4 build shown below.
+
+```sh
+python3 experiments/performance/run-blas-comparison.py \
+  --openblas-dir target/blas-compare-lapack-threaded \
+  --mode all --tier large --out target/openblas-comparison
+```
+
+`--mode all` builds with `sme2-gemm,sme2-gemv,metal`, then measures portable
+Rust, SME-enabled Rust, and the public Metal policy alongside OpenBLAS.
+`--mode portable` builds with only `openblas-bench`, keeping the SME and
+Metal crates out of the build. `--mode native` enables SME without Metal,
+and `--mode metal` enables Metal without SME. Portable Rust still uses the
+SIMD that its Rust kernels support. The application-facing Rust APIs remain
+the same when native acceleration is enabled.
+
+The large tier targets about 72 minutes **per process**, or about 9 hours
+36 minutes with eight repeats. Add `--plan` to build, freeze, and list the cases without
+timing. Reuse its output directory with the same options and `--resume` to
+start the plan or continue an interrupted run. Versioned results include the
+benchmark and OpenBLAS library hashes. The runner checks that the loaded
+OpenBLAS library matches the requested one. CPU headline runs use one worker
+per backend. [OpenBLAS runtime controls](https://www.openmathlib.org/OpenBLAS/docs/runtime_variables/)
+
+For a short pilot across all five suites, run one process with selected cases.
+
+```sh
+python3 experiments/performance/run-blas-comparison.py \
+  --openblas-dir target/blas-compare-lapack-threaded \
+  --mode all --tier large --seconds 20 --repeats 1 \
+  --case-id L1-sdot-4096-inc1 --case-id L2-dgemv-512x512-n \
+  --case-id L3-sgemm-2048x2048x2048-nn --case-id LAPACK-dpotrf-128x128-cond2 \
+  --case-id workflow-inference-sgemm-1x512x512-reuse1 \
+  --out target/openblas-pilot
+```
+
+Use `--validate-only` in place of a timing run to check correctness and
+inspect `validation.tsv`. `--suite` accepts `blas1`, `blas2`, `blas3`,
+`lapack`, or `workflows` and can be repeated. Use `--timing include-reset`
+for a separate run that charges caller resets. Use `--scaling --threads 2`
+or `--scaling --threads 4` with `--mode native` for a separate matched GEMM
+worker sweep. Collect the one-worker scaling control with `--scaling` as well.
+
+## Confirm the results you intend to publish
+
+Use the [35-case panel](blas-claim-cases.txt) as a fixed set of validation
+targets. It covers call overhead, cache-resident and streaming work, complex
+BLAS, dense and compact matrix-vector operations, a Metal crossover and reused
+weights, paired LAPACK stages, and complete workflows. Fix the case list, build,
+fixture seed, and practical margin before opening the timing results. If the
+survey suggests another claim, freeze those case IDs and confirm them in fresh
+processes with a separate output directory.
+
+```sh
+python3 experiments/performance/run-blas-comparison.py \
+  --openblas-dir target/blas-compare-lapack-threaded \
+  --mode all --tier large \
+  --case-file experiments/performance/blas-claim-cases.txt \
+  --sample-ms 200 --rounds 5 --repeats 16 \
+  --order-start 20261222 --out target/openblas-confirmation
+```
+
+Each valid backend gets at least 200 ms of measured work in each of five
+rounds per case. The nominal total is 37 minutes of measured work across 16
+processes when all four arms validate. Setup, copies excluded from the timing
+scope, validation, and overshoot add wall time. A fixed sample duration
+follows the precedent of Eigen’s M4 study. The separate processes sample
+run-to-run variation. [Eigen M4 methodology](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/) · [Kalibera and Jones](https://kar.kent.ac.uk/33611/45/p63-kaliber.pdf)
+
+For a publication run, keep the host on AC power, record its power mode, close
+unrelated work, and collect all compared arms on the same host and software
+build. Record the worker limit, any Linux affinity or governor settings, and
+whether the host shares resources. On macOS the samples are unpinned, and the
+load and thermal snapshots are context rather than evidence of core placement.
+Use a predeclared criterion for discarding a process, such as an observed
+thermal warning or an unrelated workload active during the run. Keep the
+discarded result directories and record the reasons. Apply the same rule
+before looking at Rust/OpenBLAS ratios. [Eigen M4 conditions](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/) · [BLIS small-GEMM conditions](https://github.com/flame/blis/blob/master/docs/PerformanceSmall.md)
+
+## Read wins and losses
+
+Start with `report/routine-screen.csv` for exploratory counts by typed routine,
+`report/report.md` and `report/routine-summary.csv` for confirmed counts, and
+`report/wins-losses.csv` for individual fixtures. Speedup is OpenBLAS
+latency divided by Rust latency. `verdict` is a per-case screen. It compares
+an exact, at-least-95% interval for the median paired process ratio with the
+practical margin, which is 0.95–1.05 by default. Fewer than six paired
+processes yield pilot results. Use `familywise_verdict` for claims across a
+panel. It requires fixed-duration audited samples and applies Holm correction
+across the faster, slower, and within-margin tests for every case and Rust arm
+in the report. Invalid and mixed-route comparisons stay visible. An
+inconclusive result does not establish equivalence. Set the margin with
+`--margin-percent` before running. The statistical interpretation assumes
+independent, comparable process runs. [Exact sign inference](https://www.stat.umn.edu/geyer/3011/examp/tests.html) · [Holm correction](https://stat.ethz.ch/R-manual/R-devel/RHOME/library/stats/html/p.adjust.html)
+
+Filter for `metal-gpu` when making a GPU claim and for `sme-cpu` when making
+an SME claim. Both policies can fall back to a CPU route. Host-to-host Metal
+timings charge staging, submission, GPU completion and copying the result
+back. For prepared-B cases, the headline row is steady-state and the one-time
+preparation is in `observations.csv`. For R calls, compare total latency as
+preparation plus R times steady-state latency, or use the end-to-end inference
+workflow. [Metal command completion](https://developer.apple.com/documentation/metal/mtlcommandbuffer/waituntilcompleted)
+
+The large tier covers the following workload set. Case IDs and counts are
+recorded in `cases.txt` and `run.txt`.
+
+| Suite | Coverage |
+| --- | --- |
+| BLAS 1 | All four scalar types for AXPY, copy, swap, scaling, norms, absolute sum, index of max and real-coefficient rotations. Real DOT and complex DOTC/DOTU. Short calls, cache-sized and streaming vectors, and supported nonunit and reversed increments. |
+| BLAS 2 | All four types for GEMV and GBMV, including transpose, complex conjugate transpose, padded and signed-stride GEMV, and rectangular bands. Representative symmetric, Hermitian and triangular cases cover dense, packed and band layouts, with lower-triangle and unit-diagonal controls. Rank-one updates cover DGER and ZGERC. |
+| BLAS 3 | GEMM and SYRK in all four types, plus representative SYR2K, HERK, HER2K, SYMM, HEMM, TRMM and TRSM. Square and rectangular shapes, transpose, odd dimensions, scaled and accumulating products, batched small matrices, Metal crossover sizes, and matched raw/prepared-B shapes. |
+| LAPACK | Factorization, factored solves and one-shot drivers for LU and Cholesky, QR and rank-aware least squares, SVD, eigen and Schur jobs, and banded, tridiagonal and expert solves. Includes complex LU and Cholesky anchors, multiple RHS sizes, pivot and conditioning controls, and eigen/singular values with and without vectors. |
+| Workflows | Repeated solves, regression, PCA and inference-shaped GEMM with fixed operation chains and end-to-end latency. |
+
+These are representative sweeps across the supported families. Mixed-precision
+dot, rotation generation and modified rotations are available in the separate
+`openblas_level1` target. Packed symmetric and Hermitian rank updates and
+every precision and option combination for structured BLAS and LAPACK are
+outside the paired matrix. The separate `ndarray_workflow -- --compare`
+diagnostic checks row- and column-major application layouts. Default LAPACK
+routine rows compare the low-level Rust entry points with column-major LAPACKE
+and prepare layouts before timing. Some LAPACKE routines take reusable `_work`
+buffers, while others allocate inside the API. `-vs-` cases compare alternate
+drivers and enter a separate report group. [Netlib BLAS routine reference](https://netlib.org/lapack/lug/node145.html) · [LAPACKE reference](https://www.netlib.org/lapack/lapacke.html)
+
+## Invoke the benchmark directly
 
 Run `blas_compare` for four side-by-side measurements from the same
 process. The standard run uses one CPU worker per arm and the same
@@ -23,9 +155,9 @@ OpenBLAS core reported in `run.txt` matches the intended build, such as
 
 | Tier | BLAS cases | LAPACK cases | Workflow cases | BLAS budget | LAPACK and workflow budget | Total target |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `small` | 196 | 61 | 14 | 10 min | 2 min | 12 min |
-| `medium` | 392 | 160 | 32 | 30 min | 6 min | 36 min |
-| `large` | 479 | 259 | 49 | 60 min | 12 min | 72 min |
+| `small` | 232 | 65 | 14 | 10 min | 2 min | 12 min |
+| `medium` | 484 | 173 | 32 | 30 min | 6 min | 36 min |
+| `large` | 647 | 276 | 49 | 60 min | 12 min | 72 min |
 
 Each tier includes the smaller tier's fixtures. The BLAS inventory
 includes call-latency anchors, cache and stride sweeps, square and
@@ -151,8 +283,13 @@ target/openblas-presentation-stream/stream
   count. Vector bandwidth uses logical kernel bytes. Matrix throughput
   uses nominal arithmetic counts. An independent small-matrix batch can
   also report problems per second.
+- `report/sample-evidence.csv` records the shortest timed sample and lowest
+  call count for each case, process, and backend. The reporter checks sample
+  durations, round pairing, routes, and raw-to-summary consistency before
+  producing verdicts.
 - `validation.tsv` records the first numerical mismatch per case and
-  arm. An invalid arm has a blank latency in the comparison and gets
+  arm. Norms use an independent scalar FP64 reference on the seeded finite
+  inputs, including for OpenBLAS. An invalid arm has a blank latency in the comparison and gets
   excluded from speedup calculation. The suite continues with valid
   arms and reports the failure count in `run.txt`. Completion and
   numerical validity are separate fields.
@@ -182,7 +319,9 @@ On a very short smoke budget or slow hardware, those calls can exceed the
 target. Sample caps are 5, 7, and 9 rounds across the three tiers and at
 most five for workflows. A slow case stops between complete backend
 rounds when it reaches its time share. `--rounds` requests an exact count
-for each case.
+for each case. `--sample-ms` replaces the adaptive wall-time budget with a
+minimum measured duration per arm and round. Its reported duration estimate
+counts measured work, and wall time includes setup and validation as well.
 
 Cases ending in `-reset` restore the same output or RHS before each
 call. The default `--timing routine` restores before starting the
@@ -217,16 +356,25 @@ The [Apple M4 profiling guide](blas-profiling.md) replays the same
 BLAS fixtures in Instruments and matches cache, TLB, CPU hotspot, and
 Metal GPU samples to individual cases. `--profile-ms` selects BLAS only.
 
-## Methodology references
+## How this compares with published suites
 
-- Eigen's M4 suite provides a precedent for matched operands, one
-  worker, validation before timing, and a square plus rectangular
-  workload mix. [Eigen M4 comparison](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/)
-- BLIS benchmarks the four standard precisions and structured Level
-  3 routines. Netlib includes GEMM shapes with one short dimension.
-  [BLIS methodology](https://github.com/flame/blis/blob/master/docs/Performance.md) · [Netlib timing guide](https://netlib.org/lapack/lawn81/node29.html)
-- Adaptive batching and independent-process repeats address different
-  sources of timing noise. [Google Benchmark timing guide](https://github.com/google/benchmark/blob/main/docs/user_guide.md#timing-and-repetition-control) · [Kalibera and Jones](https://kar.kent.ac.uk/33611/45/p63-kaliber.pdf)
-- OpenBLAS documents its runtime thread controls. Apple documents
-  command-buffer submission, execution, and completion.
-  [OpenBLAS runtime settings](https://www.openmathlib.org/OpenBLAS/docs/runtime_variables/) · [Apple GPU computation guide](https://developer.apple.com/documentation/Metal/performing-calculations-on-a-gpu)
+| Published comparison | Practice adopted here |
+| --- | --- |
+| Eigen's Apple M4 SME and NEON reports | Match operands, validate before timing, separate instruction-set studies, and show run-to-run variation and shape or cache boundaries. For this suite, every ratio pairs arms on the same host in the same process. Eigen's published M4 ratios include library runs from different sessions and software builds. [SME study](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/) · [NEON study](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-neon/) |
+| BLIS large and small matrix reports | Separate precision, shape, and thread count. Include small latency and skinny matrices alongside square throughput, and disclose worker and affinity policies. [Large matrices](https://github.com/flame/blis/blob/master/docs/Performance.md) · [Small matrices](https://github.com/flame/blis/blob/master/docs/PerformanceSmall.md) |
+| OpenBLAS's continuous comparison | Keep a fixed inventory and identified versions for repeatable comparisons. Use the short tier or a frozen subset for regression tracking and use the broad suite to map size-dependent behavior. [OpenBLAS continuous suite](https://github.com/OpenMathLib/OpenBLAS/tree/develop/benchmark/pybench) · [Release comparison](https://github.com/OpenMathLib/BLAS-Benchmarks) |
+| Netlib LAPACK timing and HPL | Report absolute LAPACK latency for the same mathematical job. SVD and eigensolver work depends on the input and algorithm, so nominal FLOP rates alone are an insufficient comparison. A single-host solve workflow has its own label. [LAPACK timing](https://netlib.org/lapack/lug/node71.html) · [HPL scope](https://netlib.org/benchmark/hpl/) |
+
+For the release report, put absolute latency and speedup by shape beside each
+other. Show short BLAS 1/2 calls in nanoseconds and streaming bandwidth against
+working-set size. Use GFLOP/s for GEMM alongside latency, and use latency for
+LAPACK drivers and application workflows. Include an appendix with the raw
+samples, plan, failed cases, CPU/GPU routes, and the OpenBLAS build. Keep a
+single arithmetic average across the inventory out of the headline. The
+inventory contains intentionally uneven sweeps near dispatch thresholds.
+Ratios describe the stated host, binaries, workload, and timing scope.
+
+For tiny calls, public API latency includes the cost of crossing into the
+OpenBLAS shared library. Describe those rows as call latency. Use the longer
+vectors and larger matrices to compare throughput after that fixed cost is
+amortized. [Eigen call-overhead discussion](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/)

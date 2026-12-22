@@ -1,4 +1,6 @@
-use blas_rust::{GemmBackend, GemmWorkspace, MetalWorkspace};
+#[cfg(feature = "metal")]
+use blas_rust::MetalWorkspace;
+use blas_rust::{GemmBackend, GemmWorkspace};
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File};
@@ -37,6 +39,14 @@ impl Backend {
             Self::Metal => "metal",
         }
     }
+
+    fn compiled(self) -> bool {
+        match self {
+            Self::OpenBlas | Self::Portable => true,
+            Self::Native => cfg!(feature = "sme"),
+            Self::Metal => cfg!(feature = "metal"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +55,7 @@ enum Route {
     OpenBlas = 1,
     Portable = 2,
     Sme = 4,
+    #[cfg(feature = "metal")]
     Gpu = 8,
     Lapacke = 16,
     LapackSme = 32,
@@ -73,13 +84,16 @@ impl Route {
 struct Context {
     portable: GemmWorkspace,
     native: GemmWorkspace,
+    #[cfg(feature = "metal")]
     metal: MetalWorkspace,
+    #[cfg(feature = "sme2-gemv")]
     sme: Option<blas_rust::sme::Sme>,
 }
 
 struct Options {
     tier: usize,
     time: Duration,
+    sample_floor: Option<Duration>,
     rounds: usize,
     explicit_rounds: bool,
     backends: Vec<Backend>,
@@ -92,6 +106,7 @@ struct Options {
     scaling: bool,
     workers: NonZeroUsize,
     list: bool,
+    validate_only: bool,
     profile_ms: Option<u64>,
     blas_only: bool,
 }
@@ -116,6 +131,7 @@ impl Options {
         let mut options = Self {
             tier: 0,
             time: Duration::ZERO,
+            sample_floor: None,
             rounds: 0,
             explicit_rounds: false,
             backends: Vec::new(),
@@ -128,6 +144,7 @@ impl Options {
             scaling: false,
             workers: NonZeroUsize::MIN,
             list: false,
+            validate_only: false,
             profile_ms: None,
             blas_only: false,
         };
@@ -147,7 +164,14 @@ impl Options {
                     }
                 }
                 "--seconds" => {
-                    options.time = Duration::from_secs(value().parse().expect("positive seconds"))
+                    let seconds = value().parse().expect("positive seconds");
+                    assert!(seconds > 0, "seconds must be positive");
+                    options.time = Duration::from_secs(seconds);
+                }
+                "--sample-ms" => {
+                    let ms = value().parse().expect("positive milliseconds");
+                    assert!(ms > 0, "sample duration must be positive");
+                    options.sample_floor = Some(Duration::from_millis(ms));
                 }
                 "--rounds" => {
                     options.rounds = value().parse().expect("positive rounds");
@@ -204,9 +228,10 @@ impl Options {
                     options.workers = value().parse().expect("positive CPU worker count")
                 }
                 "--list" => options.list = true,
+                "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_compare [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N] [--rounds N] [--seed N] [--order-seed N] [--list] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
+                    println!("blas_compare [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N | --sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--list] [--validate-only] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -218,8 +243,15 @@ impl Options {
         if options.backends.is_empty() {
             options.backends = Backend::ALL
                 .into_iter()
-                .filter(|&mode| !options.scaling || mode != Backend::Metal)
+                .filter(|&mode| mode.compiled() && (!options.scaling || mode != Backend::Metal))
                 .collect();
+        }
+        for &backend in &options.backends {
+            assert!(
+                backend.compiled(),
+                "{} backend was not compiled in",
+                backend.name()
+            );
         }
         assert!(
             options.workers.get() == 1 || options.scaling,
@@ -237,18 +269,47 @@ impl Options {
             options.profile_ms.is_none() || options.backends.len() == 1,
             "--profile-ms requires exactly one selected backend"
         );
+        assert!(
+            !options.validate_only || options.profile_ms.is_none(),
+            "--validate-only and --profile-ms are mutually exclusive"
+        );
+        assert!(
+            options.sample_floor.is_none()
+                || options.time.is_zero() && options.profile_ms.is_none(),
+            "--sample-ms is mutually exclusive with --seconds and --profile-ms"
+        );
         Some(options)
     }
 
-    fn budgets(&self, blas: bool, lapack: bool, workflow: bool) -> [Duration; 3] {
+    fn rounds_for(&self, workflow: bool) -> usize {
+        if workflow && !self.explicit_rounds {
+            self.rounds.min(5)
+        } else {
+            self.rounds
+        }
+    }
+
+    fn budgets(&self, blas: usize, lapack: usize, workflow: usize) -> [Duration; 3] {
+        if let Some(floor) = self.sample_floor {
+            let estimate = |cases: usize, workflow| {
+                let samples =
+                    cases as f64 * self.backends.len() as f64 * self.rounds_for(workflow) as f64;
+                floor.mul_f64(samples)
+            };
+            return [
+                estimate(blas, false),
+                estimate(lapack, false),
+                estimate(workflow, true),
+            ];
+        }
         let base = Duration::from_secs([600, 1800, 3600][self.tier]);
-        let mut weights = match (lapack, workflow) {
+        let mut weights = match (lapack > 0, workflow > 0) {
             (true, true) => [25, 4, 1],
             (true, false) => [25, 5, 0],
             (false, true) => [25, 0, 5],
             (false, false) => [25, 0, 0],
         };
-        if !blas {
+        if blas == 0 {
             weights[0] = 0;
         }
         if self.time.is_zero() {
@@ -317,18 +378,48 @@ impl Runner {
         variants: usize,
         setup_us: f64,
         close: impl Fn(T, T) -> bool,
+        call: impl FnMut(&mut Context, Backend, &mut [T], usize) -> Route,
+    ) {
+        self.compare_with_reference(case, seed, copy, variants, setup_us, close, None, call);
+    }
+
+    fn compare_with_reference<T: Copy + std::fmt::Debug>(
+        &mut self,
+        case: &cases::Case,
+        seed: &[T],
+        copy: bool,
+        variants: usize,
+        setup_us: f64,
+        close: impl Fn(T, T) -> bool,
+        scalar_reference: Option<&[T]>,
         mut call: impl FnMut(&mut Context, Backend, &mut [T], usize) -> Route,
     ) {
         let mut output = seed.to_vec();
         let mut reference = seed.to_vec();
         let modes = &self.options.backends;
         let mut valid = vec![true; modes.len()];
+        if let Some(expected) = scalar_reference {
+            assert_eq!(
+                seed.len(),
+                1,
+                "an independent scalar reference needs one output"
+            );
+            assert_eq!(
+                expected.len(),
+                variants,
+                "an independent reference is needed for every variant"
+            );
+        }
         // Every rotating buffer gets checked with a separate, identical seed.
         for variant in 0..variants {
             reference.copy_from_slice(seed);
-            call(&mut self.ctx, Backend::OpenBlas, &mut reference, variant);
+            if let Some(expected) = scalar_reference {
+                reference[0] = expected[variant];
+            } else {
+                call(&mut self.ctx, Backend::OpenBlas, &mut reference, variant);
+            }
             for (index, &mode) in modes.iter().enumerate() {
-                if mode == Backend::OpenBlas || !valid[index] {
+                if (mode == Backend::OpenBlas && scalar_reference.is_none()) || !valid[index] {
                     continue;
                 }
                 output.copy_from_slice(seed);
@@ -353,6 +444,10 @@ impl Runner {
                     .unwrap();
                 }
             }
+        }
+        if self.options.validate_only {
+            self.remaining -= 1;
+            return;
         }
         if let Some(profile) = &mut self.profile {
             let mode = modes[0];
@@ -506,17 +601,17 @@ impl Runner {
         mut start_sample: impl FnMut(&mut T, Backend),
         mut run_batch: impl FnMut(&mut Context, Backend, &mut T, Range<usize>) -> (Duration, u8),
     ) {
+        if self.options.validate_only {
+            self.remaining -= 1;
+            return;
+        }
         let modes = &self.options.backends;
         let measurement = if case.level == "workflow" {
             "end-to-end"
         } else {
             self.options.timing.name()
         };
-        let rounds = if case.level == "workflow" && !self.options.explicit_rounds {
-            self.options.rounds.min(5)
-        } else {
-            self.options.rounds
-        };
+        let rounds = self.options.rounds_for(case.level == "workflow");
         let mut samples = vec![Vec::with_capacity(rounds); modes.len()];
         let mut mode_order: Vec<_> = (0..modes.len()).filter(|&i| valid[i]).collect();
         let case_budget = self
@@ -524,7 +619,11 @@ impl Runner {
             .saturating_sub(self.phase_start.elapsed())
             .as_secs_f64()
             / self.remaining as f64;
-        let seconds = case_budget / mode_order.len().max(1) as f64 / rounds as f64;
+        let fixed_timing = self.options.sample_floor.is_some();
+        let seconds = self.options.sample_floor.map_or_else(
+            || case_budget / mode_order.len().max(1) as f64 / rounds as f64,
+            |duration| duration.as_secs_f64(),
+        );
         let case_seed = fixture_data::keyed_seed(self.options.order_seed, case.id);
         shuffle(&mut mode_order, case_seed);
         let case_start = Instant::now();
@@ -559,12 +658,22 @@ impl Runner {
                     sample.routes |= routes;
                     sample.seconds += timed.as_secs_f64();
                     sample.calls += batch;
-                    let remain = seconds - wall.elapsed().as_secs_f64();
+                    let sample_time = if fixed_timing {
+                        sample.seconds
+                    } else {
+                        wall.elapsed().as_secs_f64()
+                    };
+                    let remain = seconds - sample_time;
                     if remain <= 0. && sample.seconds > 0. {
                         break;
                     }
                     let desired = remain.clamp(0., 0.005);
-                    batch = ((desired / (batch_wall / batch as f64).max(1e-10)) as usize)
+                    let batch_time = if fixed_timing {
+                        timed.as_secs_f64()
+                    } else {
+                        batch_wall
+                    };
+                    batch = ((desired / (batch_time / batch as f64).max(1e-10)) as usize)
                         .clamp(1, (batch * 8).min(batch_limit));
                 }
                 samples[index].push(sample);
@@ -585,7 +694,10 @@ impl Runner {
                 .unwrap();
             }
             // Stop a time-limited case between complete backend rounds.
-            if !self.options.explicit_rounds && case_start.elapsed().as_secs_f64() >= case_budget {
+            if !fixed_timing
+                && !self.options.explicit_rounds
+                && case_start.elapsed().as_secs_f64() >= case_budget
+            {
                 break;
             }
         }
@@ -763,27 +875,24 @@ fn select_cases(options: &Options) -> Selection {
     selected
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let Some(options) = Options::parse() else {
-        return;
+        return std::process::ExitCode::SUCCESS;
     };
     let selected = select_cases(&options);
     if options.list {
         for id in selected.ids() {
             println!("{id}");
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let Selection {
         ref fixtures,
         ref lapack,
         ref application,
     } = selected;
-    let [blas_budget, lapack_budget, workflow_budget] = options.budgets(
-        !fixtures.is_empty(),
-        !lapack.is_empty(),
-        !application.is_empty(),
-    );
+    let [blas_budget, lapack_budget, workflow_budget] =
+        options.budgets(fixtures.len(), lapack.len(), application.len());
     let case_count = fixtures.len() + lapack.len() + application.len();
     let start = Instant::now();
     let (portable, native) = (GemmWorkspace::portable(), GemmWorkspace::new());
@@ -807,19 +916,19 @@ fn main() {
     let ctx = Context {
         portable,
         native,
+        #[cfg(feature = "metal")]
         metal: MetalWorkspace::new(),
+        #[cfg(feature = "sme2-gemv")]
         sme: blas_rust::sme::Sme::detect(),
     };
-    if options
-        .backends
-        .iter()
-        .any(|b| matches!(b, Backend::Native | Backend::Metal))
-    {
+    #[cfg(feature = "sme")]
+    if options.backends.contains(&Backend::Native) {
         assert!(
-            ctx.sme.is_some(),
+            blas_rust::sme::Sme::detect().is_some(),
             "SME unavailable; select portable and/or openblas"
         );
     }
+    #[cfg(feature = "metal")]
     if (!fixtures.is_empty() || !application.is_empty())
         && options.backends.contains(&Backend::Metal)
     {
@@ -872,6 +981,26 @@ fn main() {
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .unwrap_or_default()
     };
+    let file_hash = |path: &str| {
+        let mut hash = command_info("shasum", &["-a", "256", path]);
+        if hash.is_empty() {
+            hash = command_info("sha256sum", &[path]);
+        }
+        hash.split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut cpu = command_info("sysctl", &["-n", "machdep.cpu.brand_string"]);
+    if cpu.is_empty() {
+        if let Ok(info) = fs::read_to_string("/proc/cpuinfo") {
+            cpu = info
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.trim() == "model name")
+                .map_or_else(String::new, |(_, value)| value.trim().to_owned());
+        }
+    }
     let mut metadata = File::create(out.join("run.txt")).unwrap();
     writeln!(metadata, "arguments={:?}\ntier={}\ntarget_seconds={}\nrounds={}\nseed={}\ncase_count={}\nopenblas_config={}\nopenblas_core={}\nopenblas_threads={}\nopenblas_verbose={}\narchitecture={}\nos={}\nrevision={}\nrustc={}",
         env::args().skip(1).collect::<Vec<_>>(), ["small","medium","large"][options.tier],
@@ -880,33 +1009,41 @@ fn main() {
         command_info("rustc", &["--version"])).unwrap();
     writeln!(
         metadata,
-        "cpu={}\nworking_tree={:?}\nvendored_openblas_revision={}\nrustflags={:?}",
-        command_info("sysctl", &["-n", "machdep.cpu.brand_string"]),
+        "cpu={}\nworking_tree={:?}\nvendored_openblas_revision={}\nrustflags={:?}\nencoded_rustflags={:?}",
+        cpu,
         command_info("git", &["status", "--porcelain"]),
         command_info("git", &["-C", "vendor/openblas", "rev-parse", "HEAD"]),
-        env::var_os("RUSTFLAGS")
+        env::var_os("RUSTFLAGS"),
+        env::var_os("CARGO_ENCODED_RUSTFLAGS"),
+    )
+    .unwrap();
+    writeln!(
+        metadata,
+        "compiled_sme={}\ncompiled_sme2_gemv={}\ncompiled_sme2_gemm={}\ncompiled_metal={}\ncompiled_threading={}",
+        cfg!(feature = "sme"),
+        cfg!(feature = "sme2-gemv"),
+        cfg!(feature = "sme2-gemm"),
+        cfg!(feature = "metal"),
+        cfg!(feature = "threading"),
     )
     .unwrap();
     writeln!(metadata, "blas_case_count={}\nlapack_case_count={}\nworkflow_case_count={}\nblas_target_seconds={}\nlapack_target_seconds={}\nworkflow_target_seconds={}",
         fixtures.len(), lapack.len(), application.len(), blas_budget.as_secs_f64(), lapack_budget.as_secs_f64(), workflow_budget.as_secs_f64()).unwrap();
     let image = lapacke::openblas_image();
     if let Some(path) = image.to_str() {
-        let hash = command_info("shasum", &["-a", "256", path]);
-        writeln!(
-            metadata,
-            "openblas_image={path}\nopenblas_sha256={}",
-            hash.split_whitespace().next().unwrap_or_default()
-        )
-        .unwrap();
+        let hash = file_hash(path);
+        writeln!(metadata, "openblas_image={path}\nopenblas_sha256={}", hash).unwrap();
+        if let Ok(expected) = env::var("BLAS_COMPARE_OPENBLAS_SHA256") {
+            assert_eq!(
+                hash, expected,
+                "loaded a different OpenBLAS library at {path}"
+            );
+        }
     }
     writeln!(
         metadata,
-        "workflow_rounds={}\norder_seed={}\ntiming={}\ncpu_workers_requested={}\nscaling={}",
-        if options.explicit_rounds {
-            options.rounds
-        } else {
-            options.rounds.min(5)
-        },
+        "workflow_rounds={}\norder_seed={}\ntiming={}\ncpu_workers_requested={}\nscaling={}\nsample_ms={}",
+        options.rounds_for(true),
         options.order_seed,
         if options.profile_ms.is_some() {
             "profile-include-reset"
@@ -914,28 +1051,38 @@ fn main() {
             options.timing.name()
         },
         options.workers,
-        options.scaling
+        options.scaling,
+        options.sample_floor.map_or(0, |duration| duration.as_millis()),
     )
     .unwrap();
     if let Ok(flags) = env::var("OPENBLAS_BUILD_FLAGS") {
         writeln!(metadata, "openblas_build_flags={flags:?}").unwrap();
     }
+    let worker_environment = [
+        "OPENBLAS_NUM_THREADS",
+        "OPENBLAS_DEFAULT_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_CORETYPE",
+        "OPENBLAS_MAIN_FREE",
+        "OMP_PROC_BIND",
+        "OMP_PLACES",
+        "GOMP_CPU_AFFINITY",
+    ]
+    .map(|key| (key, env::var_os(key)));
+    writeln!(metadata, "worker_environment={worker_environment:?}").unwrap();
     writeln!(
         metadata,
-        "load_start={:?}\nthermal_start={:?}",
+        "load_start={:?}\nthermal_start={:?}\npower_start={:?}\nhardware_model={:?}",
         command_info("sysctl", &["-n", "vm.loadavg"]),
-        command_info("pmset", &["-g", "therm"])
+        command_info("pmset", &["-g", "therm"]),
+        command_info("pmset", &["-g", "batt"]),
+        command_info("sysctl", &["-n", "hw.model"]),
     )
     .unwrap();
     if let Ok(exe) = env::current_exe() {
         if let Some(exe) = exe.to_str() {
-            let hash = command_info("shasum", &["-a", "256", exe]);
-            writeln!(
-                metadata,
-                "benchmark_sha256={}",
-                hash.split_whitespace().next().unwrap_or_default()
-            )
-            .unwrap();
+            let hash = file_hash(exe);
+            writeln!(metadata, "benchmark_sha256={}", hash).unwrap();
             for line in command_info("otool", &["-L", exe])
                 .lines()
                 .filter(|s| s.contains("openblas"))
@@ -957,7 +1104,7 @@ fn main() {
     writeln!(comparison,"case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,metal_us,metal_actual,timing,cpu_workers").unwrap();
     writeln!(
         validation,
-        "case\tbackend\tactual\tinput_variant\toutput_index\tactual_value\topenblas_value"
+        "case\tbackend\tactual\tinput_variant\toutput_index\tactual_value\treference_value"
     )
     .unwrap();
     let profile = options.profile_ms.map(|ms| profile::Profile::new(&out, ms));
@@ -1021,13 +1168,15 @@ fn main() {
     let elapsed = start.elapsed().as_secs_f64();
     writeln!(
         metadata,
-        "elapsed_seconds={elapsed:.6}\nblas_elapsed_seconds={:.6}\nlapack_elapsed_seconds={:.6}\nworkflow_elapsed_seconds={:.6}\ninvalid_case_backend_pairs={}\nload_end={:?}\nthermal_end={:?}\nstatus=complete",
+        "elapsed_seconds={elapsed:.6}\nblas_elapsed_seconds={:.6}\nlapack_elapsed_seconds={:.6}\nworkflow_elapsed_seconds={:.6}\ninvalid_case_backend_pairs={}\nload_end={:?}\nthermal_end={:?}\npower_end={:?}\nstatus={}",
         blas_elapsed.as_secs_f64(),
         lapack_elapsed.as_secs_f64(),
         workflow_elapsed.as_secs_f64(),
         runner.invalid,
         command_info("sysctl", &["-n", "vm.loadavg"]),
         command_info("pmset", &["-g", "therm"]),
+        command_info("pmset", &["-g", "batt"]),
+        if runner.options.validate_only { "validated" } else { "complete" },
     )
     .unwrap();
     eprintln!(
@@ -1036,4 +1185,9 @@ fn main() {
         runner.invalid,
         out.display()
     );
+    if runner.options.validate_only && runner.invalid != 0 {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }

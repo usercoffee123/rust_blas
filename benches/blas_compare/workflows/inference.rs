@@ -1,5 +1,6 @@
 use super::*;
 use crate::ffi;
+#[cfg(feature = "metal")]
 use blas_rust::MetalGemmBackend;
 
 pub(super) fn run(
@@ -41,6 +42,7 @@ pub(super) fn run(
         "GFLOP/s",
         |ctx, mode| {
             let mut output = vec![0.; reuse * plane];
+            #[cfg(feature = "metal")]
             let prepared = if mode == Backend::Metal && reuse > 1 {
                 ctx.metal
                     .prepare_rhs_for(
@@ -92,6 +94,7 @@ pub(super) fn run(
                                 .map_err(|e| e.to_string())?,
                         )
                     }
+                    #[cfg(feature = "metal")]
                     Backend::Metal => {
                         let a = mat(a, rows, width);
                         let backend = if let Some(prepared) = &prepared {
@@ -105,6 +108,8 @@ pub(super) fn run(
                             MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
                         }
                     }
+                    #[cfg(not(feature = "metal"))]
+                    Backend::Metal => unreachable!("Metal backend was not compiled in"),
                 };
                 observed_route = Some(match observed_route {
                     Some(first) if first != route => Route::Mixed,

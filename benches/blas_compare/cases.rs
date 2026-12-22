@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use blas_rust::Transpose::{self, ConjugateTranspose as H, None as N, Transpose as T};
+use blas_rust::{Diagonal, Triangle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
@@ -38,20 +39,30 @@ impl Precision {
 pub enum Op {
     Axpy,
     Dot,
+    Dotu,
     Norm,
+    Asum,
     Copy,
+    Swap,
     Scal,
     Iamax,
     Rot,
     Gemv,
     Symv,
     Hemv,
+    Sbmv,
+    Hbmv,
+    Spmv,
+    Hpmv,
     Gbmv,
     Ger,
     Gerc,
     Trmv,
     Trsv,
+    Tbmv,
     Tbsv,
+    Tpmv,
+    Tpsv,
     Gemm,
     Syrk,
     Syr2k,
@@ -80,6 +91,8 @@ pub struct Case {
     pub k: usize,
     pub ta: Transpose,
     pub tb: Transpose,
+    pub triangle: Triangle,
+    pub diagonal: Diagonal,
     pub pad: usize,
     pub blocks: usize,
     pub inc: isize,
@@ -102,6 +115,8 @@ impl Case {
             k,
             ta: N,
             tb: N,
+            triangle: Triangle::Upper,
+            diagonal: Diagonal::NonUnit,
             pad: 0,
             blocks: 1,
             inc: 1,
@@ -116,8 +131,9 @@ impl Case {
     }
     pub fn level(&self) -> u8 {
         match self.op {
-            Axpy | Dot | Norm | Copy | Scal | Iamax | Rot => 1,
-            Gemv | Symv | Hemv | Gbmv | Ger | Gerc | Trmv | Trsv | Tbsv => 2,
+            Axpy | Dot | Dotu | Norm | Asum | Copy | Swap | Scal | Iamax | Rot => 1,
+            Gemv | Symv | Hemv | Sbmv | Hbmv | Spmv | Hpmv | Gbmv | Ger | Gerc | Trmv | Trsv
+            | Tbmv | Tbsv | Tpmv | Tpsv => 2,
             _ => 3,
         }
     }
@@ -130,20 +146,30 @@ impl Case {
             Axpy => "axpy",
             Dot if matches!(self.precision, Precision::C | Precision::Z) => "dotc",
             Dot => "dot",
+            Dotu => "dotu",
             Norm => "nrm2",
+            Asum => "asum",
             Copy => "copy",
+            Swap => "swap",
             Scal => "scal",
             Iamax => "amax",
             Rot => "rot",
             Gemv => "gemv",
             Symv => "symv",
             Hemv => "hemv",
+            Sbmv => "sbmv",
+            Hbmv => "hbmv",
+            Spmv => "spmv",
+            Hpmv => "hpmv",
             Gbmv => "gbmv",
             Ger => "ger",
             Gerc => "gerc",
             Trmv => "trmv",
             Trsv => "trsv",
+            Tbmv => "tbmv",
             Tbsv => "tbsv",
+            Tpmv => "tpmv",
+            Tpsv => "tpsv",
             Gemm => "gemm",
             Syrk => "syrk",
             Syr2k => "syr2k",
@@ -158,6 +184,8 @@ impl Case {
         let name = match (self.op, self.precision) {
             (Norm, Precision::C) => "scnrm2".to_owned(),
             (Norm, Precision::Z) => "dznrm2".to_owned(),
+            (Asum, Precision::C) => "scasum".to_owned(),
+            (Asum, Precision::Z) => "dzasum".to_owned(),
             (Rot, Precision::C) => "csrot".to_owned(),
             (Rot, Precision::Z) => "zdrot".to_owned(),
             (Iamax, _) => format!("i{prefix}{routine}"),
@@ -166,34 +194,44 @@ impl Case {
         let mut id = format!("L{}-{name}", self.level());
         let (m, n, k) = (self.m as f64, self.n as f64, self.k as f64);
         self.work = match self.op {
-            Axpy | Dot | Copy | Norm | Scal | Iamax | Rot => {
+            Axpy | Dot | Dotu | Copy | Norm | Asum | Swap | Scal | Iamax | Rot => {
                 self.unit = "logical_GB/s";
                 let elements = match self.op {
                     Axpy => 3. * m,
-                    Norm | Iamax => m,
-                    Rot => 4. * m,
+                    Norm | Asum | Iamax => m,
+                    Rot | Swap => 4. * m,
                     _ => 2. * m,
                 };
                 elements * self.precision.bytes()
             }
-            Gemv | Symv | Hemv | Gbmv | Ger | Gerc | Trmv | Trsv | Tbsv => {
+            Gemv | Symv | Hemv | Sbmv | Hbmv | Spmv | Hpmv | Gbmv | Ger | Gerc | Trmv | Trsv
+            | Tbmv | Tbsv | Tpmv | Tpsv => {
                 self.unit = "logical_GB/s";
                 let elements = match self.op {
                     Gemv => {
                         let y = if self.ta == N { m } else { n };
                         m * n + m + n + if self.scaled { y } else { 0. }
                     }
-                    Symv | Hemv => m * (m + 1.) / 2. + 2. * m,
-                    Gbmv => m * (2. * k + 1.) - k * (k + 1.) + m + n,
+                    Symv | Hemv | Spmv | Hpmv => m * (m + 1.) / 2. + 2. * m,
+                    Gbmv => {
+                        let count: usize = (0..self.m)
+                            .map(|i| {
+                                (i + self.k + 1)
+                                    .min(self.n)
+                                    .saturating_sub(i.saturating_sub(self.k))
+                            })
+                            .sum();
+                        count as f64 + m + n
+                    }
                     Ger | Gerc => 2. * m * n + m + n,
-                    Tbsv => m * (k + 1.) - k * (k + 1.) / 2. + 2. * m,
+                    Sbmv | Hbmv | Tbmv | Tbsv => m * (k + 1.) - k * (k + 1.) / 2. + 2. * m,
                     _ => m * (m + 1.) / 2. + 2. * m,
                 };
                 elements * self.precision.bytes()
             }
             Gemm if self.batch > 0 => {
                 self.unit = "problems/s";
-                self.batch as f64 * 1e9
+                self.batch as f64
             }
             Gemm => self.precision.fma() * m * n * k,
             Syrk | Herk => self.precision.fma() * m * (m + 1.) * k / 2.,
@@ -206,7 +244,8 @@ impl Case {
             2 => match self.op {
                 Gemv => format!("-{}x{}-{}", self.m, self.n, letter(self.ta)),
                 Ger | Gerc => format!("-{}x{}", self.m, self.n),
-                Gbmv | Tbsv => format!("-{}-bw{}", self.m, self.k),
+                Gbmv if self.m != self.n => format!("-{}x{}-bw{}", self.m, self.n, self.k),
+                Gbmv | Sbmv | Hbmv | Tbmv | Tbsv => format!("-{}-bw{}", self.m, self.k),
                 _ => format!("-{}", self.m),
             },
             _ => match self.op {
@@ -223,9 +262,18 @@ impl Case {
             },
         };
         id.push_str(&size);
-        if matches!(self.op, Gbmv | Trmv | Trsv | Tbsv) && self.ta != N {
+        if self.op == Gemv && self.inc != 1 {
+            id.push_str(&format!("-inc{}", self.inc));
+        }
+        if matches!(self.op, Gbmv | Trmv | Trsv | Tbmv | Tbsv | Tpmv | Tpsv) && self.ta != N {
             id.push('-');
             id.push(letter(self.ta));
+        }
+        if self.triangle == Triangle::Lower {
+            id.push_str("-lower");
+        }
+        if self.diagonal == Diagonal::Unit {
+            id.push_str("-unit");
         }
         if self.pad > 0 {
             id.push_str(&format!("-pad{}", self.pad));
@@ -247,7 +295,19 @@ impl Case {
         }
         if matches!(
             self.op,
-            Axpy | Scal | Rot | Ger | Gerc | Trmv | Trsv | Tbsv | Trmm | Trsm
+            Axpy | Scal
+                | Rot
+                | Swap
+                | Ger
+                | Gerc
+                | Trmv
+                | Trsv
+                | Tbmv
+                | Tbsv
+                | Tpmv
+                | Tpsv
+                | Trmm
+                | Trsm
         ) || self.accumulate
         {
             id.push_str("-reset");
@@ -477,8 +537,41 @@ pub fn inventory(tier: usize) -> Vec<Case> {
 fn presentation_cases(tier: usize, mut push: impl FnMut(Case)) {
     use Precision::*;
 
+    for n in [64, 256, 1024][..tier + 1].iter().copied() {
+        for triangle in [Triangle::Upper, Triangle::Lower] {
+            for (op, precision, bandwidth) in
+                [(Spmv, D, 0), (Hpmv, Z, 0), (Sbmv, D, 8), (Hbmv, Z, 8)]
+            {
+                push(Case {
+                    triangle,
+                    ..Case::new(op, precision, n, n, bandwidth)
+                });
+            }
+            for (op, bandwidth) in [(Tpmv, 0), (Tpsv, 0), (Tbmv, 8), (Tbsv, 8)] {
+                push(Case {
+                    triangle,
+                    ta: if triangle == Triangle::Lower { T } else { N },
+                    diagonal: if triangle == Triangle::Lower {
+                        Diagonal::Unit
+                    } else {
+                        Diagonal::NonUnit
+                    },
+                    ..Case::new(op, D, n, n, bandwidth)
+                });
+            }
+        }
+    }
+
     // Exact OpenBLAS CI size anchors and the low-latency and complex controls.
     for p in [S, D, C, Z] {
+        for n in [32, 4096] {
+            for op in [Asum, Swap] {
+                push(Case::new(op, p, n, 0, 0));
+            }
+            if matches!(p, C | Z) {
+                push(Case::new(Dotu, p, n, 0, 0));
+            }
+        }
         for n in [100, 1000] {
             push(Case::new(Axpy, p, n, 0, 0));
             push(Case::new(Gemv, p, n, n, 0));
@@ -522,13 +615,39 @@ fn presentation_cases(tier: usize, mut push: impl FnMut(Case)) {
     if tier >= 1 {
         for p in [S, D, C, Z] {
             for (n, inc) in [(256, 2), (4096, 4)] {
-                for op in [Axpy, Dot, Norm, Copy, Scal, Iamax, Rot] {
+                for op in [Axpy, Dot, Norm, Asum, Copy, Swap, Scal, Iamax, Rot] {
                     push(Case {
                         inc,
                         ..Case::new(op, p, n, 0, 0)
                     });
                 }
+                if matches!(p, C | Z) {
+                    push(Case {
+                        inc,
+                        ..Case::new(Dotu, p, n, 0, 0)
+                    });
+                }
             }
+            for (m, n, ta, inc) in [
+                (257, 253, N, 2),
+                (1025, 513, if matches!(p, C | Z) { H } else { T }, -2),
+            ] {
+                push(Case {
+                    ta,
+                    inc,
+                    pad: 3,
+                    scaled: true,
+                    ..Case::new(Gemv, p, m, n, 0)
+                });
+            }
+            for bw in [8, 32, 128] {
+                push(Case::new(Gbmv, p, 1024, 1024, bw));
+            }
+            push(Case {
+                ta: if matches!(p, C | Z) { H } else { T },
+                pad: 3,
+                ..Case::new(Gbmv, p, 511, 257, 8)
+            });
             for (ta, tb) in [(N, T), (T, N), (T, T)] {
                 push(Case {
                     ta,
@@ -607,10 +726,45 @@ fn presentation_cases(tier: usize, mut push: impl FnMut(Case)) {
 
     if tier >= 2 {
         for p in [S, D, C, Z] {
-            for op in [Axpy, Dot, Copy] {
+            for op in [Axpy, Dot, Copy, Swap] {
                 push(Case {
                     inc: -1,
                     ..Case::new(op, p, 4096, 0, 0)
+                });
+            }
+            if matches!(p, C | Z) {
+                push(Case {
+                    inc: -1,
+                    ..Case::new(Dotu, p, 4096, 0, 0)
+                });
+            }
+            for op in [Axpy, Dot, Norm, Asum, Copy, Swap] {
+                push(Case::new(op, p, 1 << 22, 0, 0));
+            }
+            if matches!(p, C | Z) {
+                push(Case::new(Dotu, p, 1 << 22, 0, 0));
+            }
+        }
+        for n in [63, 64, 65, 95, 96, 97] {
+            push(Case::new(Gemv, S, 64, n, 0));
+        }
+        for n in [63, 64, 65, 511, 512, 513] {
+            for ta in [N, T] {
+                push(Case {
+                    ta,
+                    ..Case::new(Trsv, D, n, n, 0)
+                });
+            }
+        }
+        for n in [1664, 1792, 1920] {
+            push(Case::new(Gemm, S, n, n, n));
+        }
+        for m in [63, 64, 65, 127, 128, 129] {
+            for prepared in [false, true] {
+                push(Case {
+                    blocks: 4,
+                    prepared,
+                    ..Case::new(Gemm, S, m, 4096, 2048)
                 });
             }
         }
