@@ -7,6 +7,14 @@ are `Complex32` and `Complex64`.
 
 For common operations that return owned results, start with
 [`linalg::solve`, `lu_factor`, `least_squares`, or `svd`](README.md#solve-a-square-system).
+For repeated positive-definite solves, `linalg::cholesky_factor(triangle, a)`
+copies and factors the coefficient matrix once. The factor retains the
+selected triangle. Use `factor.solve(b)` for an owned solution or
+`factor.solve_in_place(b)` to overwrite the right-hand sides. The core and
+`ndarray` workspaces expose `cholesky_factor` and `solve_cholesky_in_place`
+for sharing scratch and the CPU backend. The `ndarray` factor creation
+accepts any input layout. Its in-place solve applies the workspace copy
+policy to the right-hand sides.
 
 | Routine | Operation |
 | --- | --- |

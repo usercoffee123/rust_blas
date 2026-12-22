@@ -62,6 +62,35 @@ fn owned_lu_factors_each_layout_once_and_reuses_rhs_layout_policy() {
 }
 
 #[test]
+fn owned_cholesky_accepts_strided_coefficients_and_obeys_rhs_copy_policy() {
+    let a = arr2(&[[4., 99., 2., 99.], [f64::NAN, 99., 5., 99.]]);
+    let rhs = arr2(&[[8., 10.], [12., 9.]]);
+    let mut reject = NdarrayWorkspace::portable();
+    let factor = reject
+        .cholesky_factor(Triangle::Upper, a.slice(s![.., ..;2]))
+        .unwrap();
+
+    let mut b = layout(&rhs, true);
+    reject
+        .solve_cholesky_in_place(&factor, b.view_mut())
+        .unwrap();
+    assert_eq!(b, arr2(&[[1., 2.], [2., 1.]]));
+
+    let mut padded = arr2(&[[8., 99., 10., 99.], [12., 99., 9., 99.]]);
+    let original = padded.clone();
+    assert_eq!(
+        reject.solve_cholesky_in_place(&factor, padded.slice_mut(s![.., ..;2])),
+        Err(NdarrayError::CopyRequired { operand: "b" })
+    );
+    assert_eq!(padded, original);
+    let mut allow = reject.with_copy_policy(CopyPolicy::Allow);
+    allow
+        .solve_cholesky_in_place(&factor, padded.slice_mut(s![.., ..;2]))
+        .unwrap();
+    assert_eq!(padded, arr2(&[[1., 99., 2., 99.], [2., 99., 1., 99.]]));
+}
+
+#[test]
 fn compact_gemm_needs_no_copy_in_either_order_with_transposes() {
     let mut workspace = NdarrayWorkspace::portable();
     let a = arr2(&[[1., 2., 3.], [4., 5., 6.]]);

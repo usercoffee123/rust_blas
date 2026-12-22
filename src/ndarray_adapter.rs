@@ -13,7 +13,7 @@ use ndarray::{Array2, ArrayView2, ArrayViewMut2};
 
 use crate::{
     lapack::{Eigenvectors, LapackError, LapackScalar, SvdScalar},
-    linalg::{check_solve_inputs, check_square, solve_owned, Lu, Matrix, QrScalar},
+    linalg::{check_solve_inputs, check_square, solve_owned, Cholesky, Lu, Matrix, QrScalar},
     ops::GemmSize,
     GemmBackend, GemmOptions, LinearAlgebraWorkspace, MatrixError, MatrixMut, MatrixRef,
     MatrixScalar, OperationError, Side, Transpose, Triangle,
@@ -513,6 +513,31 @@ impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
     ) -> Result<(), NdarrayError> {
         solve_rhs(b, &mut self.scratch[1], self.policy, |rhs| {
             self.inner.solve_factored_in_place(lu, rhs)
+        })
+    }
+
+    /// Copies the logical elements into an owned Cholesky factorization.
+    /// Any input layout is accepted for this copy, regardless of [`CopyPolicy`].
+    pub fn cholesky_factor(
+        &mut self,
+        triangle: Triangle,
+        a: ArrayView2<'_, T>,
+    ) -> Result<Cholesky<T>, NdarrayError> {
+        check_square(a.dim())?;
+        Ok(self
+            .inner
+            .cholesky_factor_owned(triangle, copy_array(a, "a")?)?)
+    }
+
+    /// Overwrites the supplied right-hand sides using an owned Cholesky factorization.
+    /// Right-hand sides follow the same layout and packing rules as [`Self::potrs`].
+    pub fn solve_cholesky_in_place(
+        &mut self,
+        factor: &Cholesky<T>,
+        b: ArrayViewMut2<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        solve_rhs(b, &mut self.scratch[1], self.policy, |rhs| {
+            self.inner.solve_cholesky_in_place(factor, rhs)
         })
     }
 

@@ -232,6 +232,66 @@ fn owned_lu_can_be_reused_in_different_workspaces_with_padded_rhs() {
 }
 
 #[test]
+fn owned_cholesky_reuses_upper_and_lower_complex_factors() {
+    let z = Complex64::new;
+    let pad = z(99., 0.);
+    let b = [z(10., -6.), z(0., 0.), z(16., 6.), z(12., -4.)];
+    let expected = [z(1., -1.), z(-1., 2.), z(2., 1.), z(3., -1.)];
+    let mut work = LinearAlgebraWorkspace::portable();
+    for triangle in [Triangle::Lower, Triangle::Upper] {
+        let mut a = [z(4., 0.), z(2., -2.), pad, z(2., 2.), z(6., 0.)];
+        let unused = match triangle {
+            Triangle::Lower => 1,
+            Triangle::Upper => 3,
+        };
+        a[unused] = z(f64::NAN, f64::NAN);
+        let a = MatrixRef::with_stride(&a, 2, 2, 3).unwrap();
+        for factor in [
+            linalg::cholesky_factor(triangle, a).unwrap(),
+            LinearAlgebraWorkspace::new()
+                .cholesky_factor(triangle, a)
+                .unwrap(),
+        ] {
+            let x = factor.solve(MatrixRef::new(&b, 2, 2).unwrap()).unwrap();
+            for (&actual, expected) in x.as_slice().iter().zip(expected) {
+                close(&[actual.re, actual.im], &[expected.re, expected.im]);
+            }
+            let mut rhs = [b[0], b[1], pad, b[2], b[3], pad];
+            work.solve_cholesky_in_place(
+                &factor,
+                MatrixMut::with_stride(&mut rhs, 2, 2, 3).unwrap(),
+            )
+            .unwrap();
+            let expected = [expected[0], expected[1], pad, expected[2], expected[3], pad];
+            for (actual, expected) in rhs.into_iter().zip(expected) {
+                close(&[actual.re, actual.im], &[expected.re, expected.im]);
+            }
+
+            let mut short = [b[0]];
+            assert_eq!(
+                factor.solve_in_place(MatrixMut::column(&mut short)),
+                Err(LapackError::RhsRowMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            );
+            assert_eq!(short, [b[0]]);
+        }
+    }
+
+    let indefinite = MatrixRef::new(&[1., 0., 0., -1.], 2, 2).unwrap();
+    assert_eq!(
+        work.cholesky_factor(Triangle::Upper, indefinite)
+            .unwrap_err(),
+        LapackError::NotPositiveDefinite { index: 1 }
+    );
+    assert_eq!(
+        linalg::cholesky_factor(Triangle::Lower, MatrixRef::column(&[1., 2.])).unwrap_err(),
+        LapackError::NonSquare { rows: 2, cols: 1 }
+    );
+}
+
+#[test]
 fn owned_workspace_operations_match_one_shot_shapes_and_results() {
     let mut work = LinearAlgebraWorkspace::new();
     let a = MatrixRef::new(&[0., 3., 0., 2., 0., 0.], 2, 3).unwrap();

@@ -2,17 +2,20 @@
 //!
 //! Use [`matmul`] for a matrix product that retains its shape. Use [`solve`]
 //! for a square system and [`lu_factor`] to solve several
-//! systems with the same coefficient matrix. Use [`least_squares`] for
+//! systems with the same coefficient matrix. Use [`cholesky_factor`] to reuse
+//! the factorization of a positive-definite matrix. Use [`least_squares`] for
 //! a rectangular or rank-deficient system and [`svd`] for a thin singular
 //! value decomposition. These functions borrow the inputs and return owned
 //! results. [`LinearAlgebraWorkspace`] offers the same owned operations,
-//! reusable LU and scratch, and caller-supplied buffers for the underlying
+//! reusable factors and scratch, and caller-supplied buffers for the underlying
 //! [`crate::lapack`] routines.
 
 mod banded;
+mod cholesky;
 mod dense;
 
 pub use banded::{banded_lu_factor, BandedLu};
+pub use cholesky::{cholesky_factor, Cholesky};
 #[cfg(feature = "ndarray")]
 pub(crate) use dense::{check_solve_inputs, check_square, solve_owned};
 pub use dense::{least_squares, lu_factor, matmul, solve, svd, LeastSquares, Lu, Matrix, Svd};
