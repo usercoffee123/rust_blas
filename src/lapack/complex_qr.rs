@@ -1,6 +1,6 @@
 //! Householder QR and least squares for complex row-major matrices.
 
-use super::qr_views::{fill_zero, identity_permutation, read_reflector, subview};
+use super::qr_views::{fill_zero, form_q, identity_permutation, read_reflector, subview};
 use super::{
     filled_workspace, gemm_or_default, resize_workspace, solve_triangle,
     solve_triangle_with_workspace, swap_rows, LapackError, LapackReal, LapackScalar, QrWork,
@@ -118,46 +118,11 @@ pub fn ungqr<T: LapackComplex>(a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), Lap
 }
 
 pub(crate) fn form_q_with_workspace<T: LapackComplex>(
-    mut a: MatrixMut<'_, T>,
+    a: MatrixMut<'_, T>,
     tau: &[T],
     scratch: &mut QrWork<T>,
 ) -> Result<(), LapackError> {
-    let (m, n) = a.shape();
-    if tau.len() > n || n > m {
-        return Err(LapackError::ShapeMismatch);
-    }
-    if n == 0 {
-        return Ok(());
-    }
-    scratch.reflector.prepare(m, n)?;
-    let scratch = &mut scratch.reflector;
-    for j in tau.len()..n {
-        identity_column(&mut a, j);
-    }
-    for (k, &scalar) in tau.iter().enumerate().rev() {
-        if scalar == T::zero() {
-            identity_column(&mut a, k);
-            continue;
-        }
-        let v = &mut scratch.vector[..m - k];
-        read_reflector(a.as_ref(), k, v);
-        apply_one(
-            Side::Left,
-            v,
-            scalar,
-            subview(&mut a, k, k + 1, m - k, n - k - 1),
-            &mut scratch.work,
-        );
-        T::scale_vector(&mut v[1..], -scalar);
-        for (i, &entry) in v.iter().enumerate().skip(1) {
-            a[(k + i, k)] = entry;
-        }
-        a[(k, k)] = T::one() - scalar;
-        for i in 0..k {
-            a[(i, k)] = T::zero();
-        }
-    }
-    Ok(())
+    form_q(a, tau, &mut scratch.reflector, apply_one, T::scale_vector)
 }
 
 /// Applies Q, Qᵀ, or Qᴴ from either side using factors from
@@ -367,12 +332,6 @@ fn matrix_workspace<T: MatrixScalar>(rows: usize, cols: usize) -> Result<Vec<T>,
         rows.checked_mul(cols)
             .ok_or(LapackError::WorkspaceAllocation)?,
     )
-}
-
-fn identity_column<T: MatrixScalar>(a: &mut MatrixMut<'_, T>, col: usize) {
-    for i in 0..a.rows() {
-        a[(i, col)] = if i == col { T::one() } else { T::zero() };
-    }
 }
 
 fn maximum<R: LapackReal>(a: R, b: R) -> R {

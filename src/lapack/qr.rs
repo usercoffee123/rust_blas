@@ -4,7 +4,7 @@ mod pivoted;
 
 pub use pivoted::{gelsy, geqp3};
 
-use super::qr_views::{fill_zero, read_reflector, subview};
+use super::qr_views::{fill_zero, form_q, read_reflector, subview};
 use super::{
     filled_workspace, gemm_or_default, resize_workspace, solve_triangle,
     solve_triangle_with_workspace, LapackError, LapackReal, QrWork, ReflectorWork,
@@ -55,50 +55,11 @@ pub fn orgqr<T: LapackReal>(a: MatrixMut<'_, T>, tau: &[T]) -> Result<(), Lapack
 }
 
 pub(crate) fn form_q_with_workspace<T: LapackReal>(
-    mut a: MatrixMut<'_, T>,
+    a: MatrixMut<'_, T>,
     tau: &[T],
     scratch: &mut QrWork<T>,
 ) -> Result<(), LapackError> {
-    let (m, n) = a.shape();
-    if tau.len() > n || n > m {
-        return Err(LapackError::ShapeMismatch);
-    }
-    if n == 0 {
-        return Ok(());
-    }
-    scratch.reflector.prepare(m, n)?;
-    let ReflectorWork { vector: v, work } = &mut scratch.reflector;
-    for j in tau.len()..n {
-        for i in 0..m {
-            a[(i, j)] = if i == j { T::one() } else { T::zero() };
-        }
-    }
-    for (k, &t) in tau.iter().enumerate().rev() {
-        if t == T::zero() {
-            for i in 0..m {
-                a[(i, k)] = if i == k { T::one() } else { T::zero() };
-            }
-            continue;
-        }
-        let active = &mut v[..m - k];
-        read_reflector(a.as_ref(), k, active);
-        apply_one(
-            Side::Left,
-            active,
-            t,
-            subview(&mut a, k, k + 1, m - k, n - k - 1),
-            work,
-        );
-        T::scale_vector(&mut active[1..], -t);
-        for (i, &entry) in active.iter().enumerate().skip(1) {
-            a[(k + i, k)] = entry;
-        }
-        a[(k, k)] = T::one() - t;
-        for i in 0..k {
-            a[(i, k)] = T::zero();
-        }
-    }
-    Ok(())
+    form_q(a, tau, &mut scratch.reflector, apply_one, T::scale_vector)
 }
 
 /// Applies Q or its transpose to C from the left or right using reflectors
