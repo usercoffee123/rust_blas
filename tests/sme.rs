@@ -66,6 +66,46 @@ fn deep_sgemm_uses_sme_for_scaled_output() {
 }
 
 #[test]
+fn blocked_sgemm_overwrites_and_accumulates_partial_tiles() {
+    let (m, n, k) = (1552, 2064, 1553);
+    if Sme::detect()
+        .and_then(|sme| sme.blocked_f32_scratch_lengths(m, n, k))
+        .is_none()
+    {
+        return;
+    }
+    let left = |i: usize, p: usize| (i % 13 + p % 7) as f32;
+    let right = |p: usize, j: usize| (p % 5) as f32 - (j % 3) as f32;
+    let a: Vec<_> = (0..m * k).map(|i| left(i / k, i % k)).collect();
+    let b: Vec<_> = (0..k * n).map(|i| right(i / n, i % n)).collect();
+    let expected: [[f32; 3]; 13] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..k).map(|p| left(i, p) * right(p, j)).sum())
+    });
+    let mut c = vec![f32::NAN; m * n];
+    let mut gemm = GemmWorkspace::new();
+    for multiplier in [1., 2.] {
+        assert_eq!(
+            gemm.mul_mat_into_with(
+                MatrixRef::new(&a, m, k).unwrap(),
+                MatrixRef::new(&b, k, n).unwrap(),
+                MatrixMut::new(&mut c, m, n).unwrap(),
+                GemmOptions {
+                    beta: multiplier - 1.,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            GemmBackend::Sme
+        );
+        for (i, row) in c.chunks_exact(n).enumerate() {
+            for (j, &entry) in row.iter().enumerate() {
+                assert_eq!(entry, multiplier * expected[i % 13][j % 3]);
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_sme_multiply() {
     let Some(sme) = Sme::detect() else {
         assert!(

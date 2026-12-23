@@ -348,6 +348,18 @@ fn max_abs<'a, T: LapackReal + 'a>(values: impl IntoIterator<Item = &'a T>) -> T
 
 fn make_reflector<T: LapackReal>(v: &mut [T]) -> (T, T) {
     let (alpha, tail) = v.split_first_mut().expect("reflector has a leading entry");
+    let tail_squared = matrix_dot(tail, tail);
+    let length_squared = *alpha * *alpha + tail_squared;
+    if tail_squared >= T::minimum_normal() && length_squared.is_finite() {
+        // The normal squared norm guarantees a representable reciprocal.
+        // Choose beta with the opposite sign to avoid cancellation.
+        let length = length_squared.sqrt();
+        let beta = if *alpha < T::zero() { length } else { -length };
+        let tau = T::one() - *alpha / beta;
+        T::scale_vector(tail, T::one() / (*alpha - beta));
+        *alpha = T::one();
+        return (beta, tau);
+    }
     let largest = max_abs(tail.iter());
     if largest == T::zero() && tail.iter().all(|&x| x == T::zero()) {
         return (*alpha, T::zero());
@@ -489,11 +501,15 @@ fn factor_compact_blocks<T: LapackReal>(
     panels: &mut [Vec<T>; 3],
     gemm: &mut GemmWorkspace,
 ) -> bool {
+    const TRAILING_COLS: usize = 384;
     let (m, n) = a.shape();
     // Use the cache-blocked projection kernel when the reduction is deep.
     let block = if m.min(n) >= 3072 { 128 } else { 64 };
     let [vectors, transform, products] = panels;
-    let Some((vectors_len, products_len)) = m.checked_mul(block).zip(n.checked_mul(2 * block))
+    let scratch_cols = n.min(TRAILING_COLS + block - 1);
+    let Some((vectors_len, products_len)) = m
+        .checked_mul(block)
+        .zip(scratch_cols.checked_mul(2 * block))
     else {
         return false;
     };
@@ -547,41 +563,53 @@ fn factor_compact_blocks<T: LapackReal>(
             MatrixMut::new(transform, block, block).expect("allocated QR transform");
         form_triangular_transform(gram.as_ref(), scalars, &mut transform, work);
 
-        // Apply C ← C − V(Tᵀ(VᵀC)) with dense products on the native workspace.
-        let trailing = subview(a, start, end, rows, cols);
-        let (projected, transformed) = products.split_at_mut(block * cols);
-        let mut projected = MatrixMut::new(projected, block, cols).unwrap();
-        let mut transformed = MatrixMut::new(transformed, block, cols).unwrap();
-        super::report_gemm_backend(
-            gemm.mul_mat_into(panel, trailing.as_ref(), projected.reborrow())
-                .expect("QR block projection shapes agree"),
-        );
-        super::report_gemm_backend(
-            gemm.mul_mat_into_with(
-                transform.as_ref(),
-                projected.as_ref(),
-                transformed.reborrow(),
-                GemmOptions {
-                    op_a: Transpose::Transpose,
-                    ..Default::default()
-                },
-            )
-            .expect("QR block transform shapes agree"),
-        );
-        super::report_gemm_backend(
-            gemm.mul_mat_into_with(
-                panel,
-                transformed.as_ref(),
-                trailing,
-                GemmOptions {
-                    alpha: -T::one(),
-                    beta: T::one(),
-                    op_a: Transpose::Transpose,
-                    ..Default::default()
-                },
-            )
-            .expect("QR block update shapes agree"),
-        );
+        // Project and update the same trailing columns while they remain in
+        // cache. Merge a short final batch so it can use the native kernel.
+        let mut column = 0;
+        while column < cols {
+            let remaining = cols - column;
+            let width = if remaining >= TRAILING_COLS + block {
+                TRAILING_COLS
+            } else {
+                remaining
+            };
+            let trailing = subview(a, start, end + column, rows, width);
+            let (projected, transformed) = products.split_at_mut(block * width);
+            let mut projected = MatrixMut::new(projected, block, width).unwrap();
+            let mut transformed = MatrixMut::new(transformed, block, width).unwrap();
+            // Apply C ← C − V(Tᵀ(VᵀC)).
+            super::report_gemm_backend(
+                gemm.mul_mat_into(panel, trailing.as_ref(), projected.reborrow())
+                    .expect("QR block projection shapes agree"),
+            );
+            super::report_gemm_backend(
+                gemm.mul_mat_into_with(
+                    transform.as_ref(),
+                    projected.as_ref(),
+                    transformed.reborrow(),
+                    GemmOptions {
+                        op_a: Transpose::Transpose,
+                        ..Default::default()
+                    },
+                )
+                .expect("QR block transform shapes agree"),
+            );
+            super::report_gemm_backend(
+                gemm.mul_mat_into_with(
+                    panel,
+                    transformed.as_ref(),
+                    trailing,
+                    GemmOptions {
+                        alpha: -T::one(),
+                        beta: T::one(),
+                        op_a: Transpose::Transpose,
+                        ..Default::default()
+                    },
+                )
+                .expect("QR block update shapes agree"),
+            );
+            column += width;
+        }
     }
     true
 }

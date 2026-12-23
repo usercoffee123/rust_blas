@@ -481,3 +481,110 @@ int blas_rust_sme_sgemm_packed_rhs(size_t m, size_t n, size_t k, const float *a,
     }
     return 1;
 }
+
+// 16-by-64 tiles reuse one A vector across four adjacent output tiles.
+__attribute__((target("sme2")))
+static void sgemm_16x64_tiles(size_t rows, size_t cols, size_t depth, const float *a,
+                            const float *b, float *c, size_t ldc, int accumulate) __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b32();
+    const svcount_t many = svptrue_c32();
+    for (size_t i = 0; i < rows; i += 16) {
+        for (size_t j = 0; j < cols; j += 64) {
+            const float *ap = a + i * depth;
+            const float *bp = b + j * depth;
+            const size_t live = cols - j < 64 ? cols - j : 64;
+            float *dst = c + i * ldc + j;
+            if (accumulate) {
+                for (size_t r = 0; r < 16; ++r) {
+                    float *out = dst + r * ldc;
+                    svld1_hor_za32(0, r, all, out);
+                    if (live > 16) svld1_hor_za32(1, r, all, out + 16);
+                    if (live > 32) svld1_hor_za32(2, r, all, out + 32);
+                    if (live > 48) svld1_hor_za32(3, r, all, out + 48);
+                }
+            } else {
+                svzero_za();
+            }
+#define STEP(AV, BP) do { \
+    const svfloat32x4_t bv = svld1_f32_x4(many, BP); \
+    svmopa_za32_f32_m(0, all, all, AV, svget4_f32(bv, 0)); \
+    svmopa_za32_f32_m(1, all, all, AV, svget4_f32(bv, 1)); \
+    svmopa_za32_f32_m(2, all, all, AV, svget4_f32(bv, 2)); \
+    svmopa_za32_f32_m(3, all, all, AV, svget4_f32(bv, 3)); \
+} while (0)
+            size_t p = 0;
+            for (; depth - p >= 4; p += 4) {
+                const svfloat32x4_t av = svld1_f32_x4(many, ap + p * 16);
+                STEP(svget4_f32(av, 0), bp + p * 64);
+                STEP(svget4_f32(av, 1), bp + (p + 1) * 64);
+                STEP(svget4_f32(av, 2), bp + (p + 2) * 64);
+                STEP(svget4_f32(av, 3), bp + (p + 3) * 64);
+            }
+            for (; p < depth; ++p) {
+                const svfloat32_t av = svld1_f32(all, ap + p * 16);
+                STEP(av, bp + p * 64);
+            }
+#undef STEP
+            for (size_t r = 0; r < 16; ++r) {
+                float *out = dst + r * ldc;
+                svst1_hor_za32(0, r, all, out);
+                if (live > 16) svst1_hor_za32(1, r, all, out + 16);
+                if (live > 32) svst1_hor_za32(2, r, all, out + 32);
+                if (live > 48) svst1_hor_za32(3, r, all, out + 48);
+            }
+        }
+    }
+}
+
+__attribute__((target("sme2")))
+static void sgemm_pack_16_rows(size_t k, size_t lda, const float *a, float *packed) __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b32();
+    const svcount_t many = svptrue_c32();
+    for (size_t p = 0; p < k; p += 16) {
+        const svbool_t live = svwhilelt_b32_u64(p, k);
+        for (size_t i = 0; i < 16; ++i)
+            svld1_hor_za32(0, i, live, a + i * lda + p);
+        if (k - p >= 16) {
+            svst1_f32_x4(many, packed + p * 16, svread_ver_za32_f32_vg4(0, 0));
+            svst1_f32_x4(many, packed + (p + 4) * 16, svread_ver_za32_f32_vg4(0, 4));
+            svst1_f32_x4(many, packed + (p + 8) * 16, svread_ver_za32_f32_vg4(0, 8));
+            svst1_f32_x4(many, packed + (p + 12) * 16, svread_ver_za32_f32_vg4(0, 12));
+        } else {
+            for (size_t q = 0; p + q < k; ++q)
+                svst1_ver_za32(0, q, all, packed + (p + q) * 16);
+        }
+    }
+}
+
+__attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
+int blas_rust_sme2_sgemm_blocked(size_t m, size_t n, size_t k, const float *a, const float *b,
+                                float *c, float *pa, float *pb, int accumulate,
+                                 size_t row_block, size_t col_block, size_t depth_block) {
+    if (svcntsw() != 16)
+        return 0;
+    const svcount_t many = svptrue_c32();
+    for (size_t j0 = 0; j0 < n; j0 += col_block) {
+        const size_t cols = n - j0 < col_block ? n - j0 : col_block;
+        for (size_t p0 = 0; p0 < k; p0 += depth_block) {
+            const size_t depth = k - p0 < depth_block ? k - p0 : depth_block;
+            for (size_t p1 = 0; p1 < depth; p1 += 16) {
+                const size_t end = p1 + 16 < depth ? p1 + 16 : depth;
+                for (size_t j = 0; j < cols; j += 64) {
+                    const svcount_t live = svwhilelt_c32_u64(j, cols, 4);
+                    for (size_t p = p1; p < end; ++p) {
+                        const float *input = b + (p0 + p) * n + j0 + j;
+                        svst1_f32_x4(many, pb + j * depth + p * 64, svld1_f32_x4(live, input));
+                    }
+                }
+            }
+            for (size_t i0 = 0; i0 < m; i0 += row_block) {
+                const size_t rows = m - i0 < row_block ? m - i0 : row_block;
+                for (size_t i = 0; i < rows; i += 16)
+                    sgemm_pack_16_rows(depth, k, a + (i0 + i) * k + p0, pa + i * depth);
+                sgemm_16x64_tiles(rows, cols, depth, pa, pb, c + i0 * n + j0, n,
+                              accumulate || p0 != 0);
+            }
+        }
+    }
+    return 1;
+}

@@ -174,6 +174,10 @@ impl AppleGemm {
             }
         }
 
+        if self.try_f32_blocked(size, a, b, c, false) {
+            return true;
+        }
+
         grow(&mut self.a_f32, a.len())
             && grow(&mut self.b_f32, b_len)
             && self
@@ -189,6 +193,36 @@ impl AppleGemm {
                     &mut self.b_f32[..b_len],
                 )
                 .is_ok()
+    }
+
+    fn try_f32_blocked(
+        &mut self,
+        size: GemmSize,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+        accumulate: bool,
+    ) -> bool {
+        let GemmSize { m, n, k } = size;
+        let Some((left, right)) = self.sme.blocked_f32_scratch_lengths(m, n, k) else {
+            return false;
+        };
+        grow(&mut self.a_f32, left)
+            && grow(&mut self.b_f32, right)
+            && self
+                .sme
+                .try_sgemm_blocked(
+                    m,
+                    n,
+                    k,
+                    a,
+                    b,
+                    out,
+                    &mut self.a_f32[..left],
+                    &mut self.b_f32[..right],
+                    accumulate,
+                )
+                .unwrap_or(false)
     }
 
     pub(super) fn try_f32_transposed(
@@ -247,6 +281,17 @@ impl AppleGemm {
         out: &mut MatrixMut<'_, f32>,
         options: GemmOptions<f32>,
     ) -> bool {
+        if options.op_a == Transpose::None
+            && options.op_b == Transpose::None
+            && options.alpha == 1.
+            && options.beta == 1.
+            && a.contiguous_data()
+                .zip(b.contiguous_data())
+                .zip(out.contiguous_data_mut())
+                .is_some_and(|((a, b), c)| self.try_f32_blocked(size, a, b, c, true))
+        {
+            return true;
+        }
         if !Self::supports_f32_staging(size, options) {
             return false;
         }

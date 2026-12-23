@@ -15,6 +15,20 @@ extern "C" {
     fn sme_f32_available() -> std::ffi::c_int;
     fn sme_grouped_available() -> std::ffi::c_int;
     fn blas_rust_sme2_f32_available() -> std::ffi::c_int;
+    fn blas_rust_sme2_sgemm_blocked(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        a_scratch: *mut f32,
+        b_scratch: *mut f32,
+        accumulate: std::ffi::c_int,
+        row_block: usize,
+        col_block: usize,
+        depth_block: usize,
+    ) -> std::ffi::c_int;
     fn blas_rust_sme_narrow_f32(
         m: usize,
         n: usize,
@@ -272,6 +286,9 @@ const TILE: usize = 32;
 const GROUP_MIN: usize = 1536;
 const DEFAULT_B_SCRATCH: usize = 2 * 1024 * 1024; // floats (8 MiB)
 const MAX_GROUP_COLUMNS: usize = 1024;
+const F32_BLOCK_ROWS: usize = 128;
+const F32_BLOCK_COLS: usize = 2048;
+const F32_BLOCK_DEPTH: usize = 1024;
 
 #[cfg(feature = "sme2-gemm")]
 const F64_BLOCK_ROWS: usize = 384;
@@ -1022,6 +1039,75 @@ impl Sme {
     /// Whether fixed-width packed FP32 GEMM can run.
     pub fn supports_f32_packed_rhs(&self) -> bool {
         self.f32_sme2
+    }
+
+    /// Scratch lengths for cache-blocked SME2 FP32 GEMM on contiguous matrices.
+    pub fn blocked_f32_scratch_lengths(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.f32_sme2
+            || !(1536..=3072).contains(&m)
+            || !(1536..=3072).contains(&n)
+            || m % 16 != 0
+            || n % 16 != 0
+            || k < 1536
+        {
+            return None;
+        }
+        let cols = n.min(F32_BLOCK_COLS).div_ceil(64) * 64;
+        let depth = k.min(F32_BLOCK_DEPTH);
+        Some((F32_BLOCK_ROWS * depth, cols * depth))
+    }
+
+    /// Overwrites C with AB or adds AB in place. Returns false if the blocked
+    /// SME2 kernel is unavailable for these dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_sgemm_blocked(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        a_scratch: &mut [f32],
+        b_scratch: &mut [f32],
+        accumulate: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let Some((alen, blen)) = self.blocked_f32_scratch_lengths(m, n, k) else {
+            return Ok(false);
+        };
+        check_output(m, n, k, b.len(), c.len())?;
+        if m.checked_mul(k) != Some(a.len()) || a_scratch.len() < alen || b_scratch.len() < blen {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The checked sizes cover the contiguous operands and all
+        // packed panels, including padding in the final column tile.
+        return Ok(unsafe {
+            blas_rust_sme2_sgemm_blocked(
+                m,
+                n,
+                k,
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_mut_ptr(),
+                a_scratch.as_mut_ptr(),
+                b_scratch.as_mut_ptr(),
+                accumulate.into(),
+                F32_BLOCK_ROWS,
+                F32_BLOCK_COLS,
+                F32_BLOCK_DEPTH,
+            ) != 0
+        });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = accumulate;
+            Ok(false)
+        }
     }
 
     /// Overwrites a dense FP32 product from packed A and packed Bᵀ.

@@ -14,6 +14,7 @@ use super::{
 };
 
 const BLOCK: usize = 64;
+const MEDIUM_BLOCK: usize = 128;
 const WIDE_BLOCK: usize = 256;
 
 /// Computes an in-place Cholesky factorization of a symmetric or Hermitian
@@ -170,10 +171,14 @@ fn try_potrf<T: LapackScalar>(
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
     let split_panel_solve = gemm.has_f64_sme() && triangle == Triangle::Lower;
-    // A larger panel reduces traffic through the trailing matrix. The
-    // native solver uses GEMM within that panel to keep its cost bounded.
+    // Keep the diagonal work small until reducing traffic through the
+    // trailing matrix pays for a wider panel.
     let block = if n >= 4 * WIDE_BLOCK && split_panel_solve && T::TILED_TRIANGULAR_LEFT {
-        WIDE_BLOCK
+        if n <= 8 * WIDE_BLOCK {
+            MEDIUM_BLOCK
+        } else {
+            WIDE_BLOCK
+        }
     } else {
         BLOCK
     };

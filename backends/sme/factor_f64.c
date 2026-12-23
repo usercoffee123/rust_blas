@@ -93,6 +93,7 @@ int blas_sme2_dsyrk_lower_subtract(size_t n, size_t k, const double *a,
                                  size_t lda, double *c, size_t ldc,
                                  double *left, double *right) {
     if (svcntsd() != 8) return 0;
+    const svbool_t all = svptrue_b64();
     for (size_t i = 0; i < n; i += 8) {
         const size_t rows = n - i < 8 ? n - i : 8;
         pack_rows(a + i * lda, lda, rows, k, 8, left + i * k);
@@ -102,9 +103,11 @@ int blas_sme2_dsyrk_lower_subtract(size_t n, size_t k, const double *a,
         if (cols < 64)
             for (size_t p = 0; p < k * 64; ++p)
                 right[p] = 0.;
+        // Interleave the existing packed rows to form this column panel.
         for (size_t i = 0; i < cols; i += 8) {
-            const size_t rows = cols - i < 8 ? cols - i : 8;
-            pack_rows(a + (j + i) * lda, lda, rows, k, 64, right + i);
+            const double *packed = left + (j + i) * k;
+            for (size_t p = 0; p < k; ++p)
+                svst1_f64(all, right + p * 64 + i, svld1_f64(all, packed + p * 8));
         }
         const size_t diag_end = n - j < 64 ? n : j + 64;
         for (size_t i = j; i < diag_end; i += 8)

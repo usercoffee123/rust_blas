@@ -299,6 +299,7 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
         return 1;
     }
     const svbool_t all = svptrue_b64();
+    const svcount_t vectors = svptrue_c64();
     pack_a_wide(mw, k, a, lda, ta, scratch);
     const int online_b = pack_b && !tb && alpha == 1. && beta == 0. && n >= 2048;
     for (size_t j = 0; j < nw; j += 32) {
@@ -315,28 +316,24 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
             const double *panel = scratch + i * k;
             svzero_za();
             for (size_t p = 0; p < k; ++p) {
-                const svfloat64_t av0 = svld1_f64(all, panel + p * 16);
-                const svfloat64_t av1 = svld1_f64(all, panel + p * 16 + 8);
-                const double *bp = rhs + p * stride;
-                const svfloat64_t b0 = svld1_f64(all, bp + 0);
+                const svfloat64x2_t av = svld1_f64_x2(vectors, panel + p * 16);
+                const svfloat64_t av0 = svget2_f64(av, 0);
+                const svfloat64_t av1 = svget2_f64(av, 1);
+                const svfloat64x4_t bv = svld1_f64_x4(vectors, rhs + p * stride);
+                const svfloat64_t b0 = svget4_f64(bv, 0);
                 svmopa_za64_f64_m(0, all, all, av0, b0);
                 svmopa_za64_f64_m(4, all, all, av1, b0);
-                const svfloat64_t b1 = svld1_f64(all, bp + 8);
+                const svfloat64_t b1 = svget4_f64(bv, 1);
                 svmopa_za64_f64_m(1, all, all, av0, b1);
                 svmopa_za64_f64_m(5, all, all, av1, b1);
-                const svfloat64_t b2 = svld1_f64(all, bp + 16);
+                const svfloat64_t b2 = svget4_f64(bv, 2);
                 svmopa_za64_f64_m(2, all, all, av0, b2);
                 svmopa_za64_f64_m(6, all, all, av1, b2);
-                const svfloat64_t b3 = svld1_f64(all, bp + 24);
+                const svfloat64_t b3 = svget4_f64(bv, 3);
                 svmopa_za64_f64_m(3, all, all, av0, b3);
                 svmopa_za64_f64_m(7, all, all, av1, b3);
-                if (pack_now) {
-                    double *dst = bpbuf + p * 32;
-                    svst1_f64(all, dst, b0);
-                    svst1_f64(all, dst + 8, b1);
-                    svst1_f64(all, dst + 16, b2);
-                    svst1_f64(all, dst + 24, b3);
-                }
+                if (pack_now)
+                    svst1_f64_x4(vectors, bpbuf + p * 32, bv);
             }
             // The overwrite case can store ZA directly without reading C
             // or moving accumulators into vector registers to scale them.

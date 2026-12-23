@@ -1,5 +1,23 @@
 # BLAS and LAPACK benchmark progress
 
+## December 23 follow-up tuning
+
+SGEMM uses a cache-blocked 16-by-64 SME2 tile for eligible medium-sized products and accumulates directly into the output for the unscaled `C += A B` case. DGEMM uses grouped vector loads on the direct path. Cholesky uses a smaller panel at medium orders and reuses its packed factors. QR applies reflectors to batches of trailing columns and computes normal-range reflector lengths directly.
+
+Three independent Apple M4 processes measured the five 2,000-square cases. Each process had three rotated rounds and one CPU worker per arm. Values are the median of the process medians in milliseconds.
+
+| Routine | Previous Rust SME | OpenBLAS | Current Rust SME | Current Rust with Metal |
+| --- | ---: | ---: | ---: | ---: |
+| SGEMM | 11.31 | 9.93 | 10.19 | **7.80** |
+| DGEMM | 40.10 | **35.81** | 39.36 | 39.38 |
+| LU | 29.79 | **21.50** | 29.03 | 28.96 |
+| Cholesky | 10.56 | 10.47 | 9.96 | **9.59** |
+| QR | 64.53 | 59.93 | 55.48 | **55.27** |
+
+Both Rust configurations led OpenBLAS on QR and Cholesky at this order. The Metal configuration used the GPU for SGEMM and the native CPU path for the other four routines. All 45 case/backend validation checks passed. [Quick comparison report](target/parity-candidate-2000/report/report.md) · [Paired observations](target/parity-candidate-2000/report/observations.csv)
+
+In the complete 21-case CPU sweep, native Rust QR led at all four orders from 2,000 to 8,000. At 8,000 it took 2.99 s versus 3.39 s for OpenBLAS. The accumulating SGEMM example improved from 26.70 ms in the previous native run to 23.32 ms versus 21.25 ms for OpenBLAS. OpenBLAS still led native GEMM and LU across the sweep, and Cholesky at 4,000 and larger. A separate Metal sweep led on all five SGEMM cases by 1.31–1.55×. The two sweeps passed 52 validation checks. [Native sweep](target/parity-candidate-native/run-01/comparison.csv) · [Metal SGEMM sweep](target/parity-candidate-metal/run-01/comparison.csv)
+
 ## December 23 benchmark replacement and performance results
 
 `blas_compare` is the sole Cargo benchmark. It contains the 66 matrix cases from Intel's oneMKL 2026.2 GEMM and LAPACK charts plus the worked SGEMM example. The default sweep covers 21 cases through order 8,000. `--all-sizes` includes every published order. The worked example uses Intel's operands, one warmup call, and 100 timed accumulating calls per round. [Benchmark guide](experiments/performance/blas-comparison.md)
