@@ -200,10 +200,16 @@ fn gemm<T: Real>(runner: &mut Runner, case: &Case) {
     product.call(&mut runner.ctx, Backend::OpenBlas, &mut reference);
     let baseline_error = mismatch(&reference, 1);
     let mut output = vec![T::zero(); reference.len()];
+    let reset_output = |output: &mut Vec<T>, _| {
+        if case.intel_example {
+            output.fill(T::zero());
+        }
+    };
     let valid = runner.validate(case, |ctx, mode| {
         if mode == Backend::OpenBlas {
             return (Route::OpenBlas, baseline_error.clone());
         }
+        reset_output(&mut output, mode);
         let route = product.call(ctx, mode, &mut output);
         let error = mismatch(&output, 1)
             .or_else(|| baseline_error.clone())
@@ -224,11 +230,7 @@ fn gemm<T: Real>(runner: &mut Runner, case: &Case) {
         case,
         &valid,
         &mut output,
-        |output, _| {
-            if case.intel_example {
-                output.fill(T::zero());
-            }
-        },
+        reset_output,
         |ctx, mode, output| product.call(ctx, mode, black_box(output)),
         |output| {
             if case.intel_example {

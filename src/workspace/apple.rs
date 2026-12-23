@@ -72,7 +72,21 @@ impl AppleGemm {
         out: &MatrixMut<'_, f32>,
         limit: usize,
     ) -> Option<RowPlan> {
-        Self::supports_f32_layout(a, b, out).then(|| f32_workers(size, limit))
+        Self::supports_f32_layout(a, b, out).then(|| {
+            // A blocked job can fill one SME engine. Splitting among workers
+            // that fit on the same performance cluster duplicates RHS packing.
+            let limit = if self
+                .sme
+                .blocked_f32_scratch_lengths(size.m, size.n, size.k)
+                .is_some()
+                && (2..=self.sme.single_performance_cluster_cores()).contains(&limit)
+            {
+                1
+            } else {
+                limit
+            };
+            f32_workers(size, limit)
+        })
     }
 
     #[cfg(any(feature = "threading", feature = "metal"))]
@@ -666,6 +680,30 @@ impl AppleGemm {
     #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
     pub(super) fn plan_f64(&self, size: GemmSize, limit: usize) -> Option<RowPlan> {
         self.supports_f64(size).then(|| sme_workers(size, limit))
+    }
+
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub(super) fn plan_f64_multiply(
+        &self,
+        size: GemmSize,
+        limit: usize,
+        options: GemmOptions<f64>,
+    ) -> Option<RowPlan> {
+        // Workers that share a performance-cluster SME unit duplicate
+        // packing and compete for the same engine. Keep two row jobs for
+        // large unscaled writes when the cap fits within that cluster.
+        let limit = if min_dim(size) >= 1024
+            && options.alpha == 1.
+            && options.beta == 0.
+            && options.op_a == Transpose::None
+            && options.op_b == Transpose::None
+            && (3..=self.sme.single_performance_cluster_cores()).contains(&limit)
+        {
+            2
+        } else {
+            limit
+        };
+        self.plan_f64(size, limit)
     }
 
     #[cfg(feature = "sme2-gemm")]

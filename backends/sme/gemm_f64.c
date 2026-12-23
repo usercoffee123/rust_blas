@@ -315,6 +315,53 @@ int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
     return 1;
 }
 
+#define OUTER_16_BY_32(A0, A1, B) do {                                       \
+    svmopa_za64_f64_m(0, all, all, A0, svget4_f64(B, 0));                     \
+    svmopa_za64_f64_m(4, all, all, A1, svget4_f64(B, 0));                     \
+    svmopa_za64_f64_m(1, all, all, A0, svget4_f64(B, 1));                     \
+    svmopa_za64_f64_m(5, all, all, A1, svget4_f64(B, 1));                     \
+    svmopa_za64_f64_m(2, all, all, A0, svget4_f64(B, 2));                     \
+    svmopa_za64_f64_m(6, all, all, A1, svget4_f64(B, 2));                     \
+    svmopa_za64_f64_m(3, all, all, A0, svget4_f64(B, 3));                     \
+    svmopa_za64_f64_m(7, all, all, A1, svget4_f64(B, 3));                     \
+} while (0)
+
+static inline __attribute__((always_inline))
+void accumulate_strided_overwrite(size_t k, const double *a, const double *b, size_t ldb)
+    __arm_streaming __arm_inout("za") {
+    const svbool_t all = svptrue_b64();
+    const svcount_t vectors = svptrue_c64();
+    const size_t prefetch_rows = 48;
+    size_t p = 0;
+    for (; k - p >= 4; p += 4) {
+        // Issue the four strided RHS loads before using them, and prefetch
+        // later rows into L2 well ahead of the SME accumulator.
+        if (k - p >= prefetch_rows + 4) {
+            for (size_t q = 0; q < 4; ++q) {
+                const double *next = b + (p + prefetch_rows + q) * ldb;
+                __builtin_prefetch(next, 0, 2);
+                __builtin_prefetch(next + 16, 0, 2);
+            }
+        }
+        const svfloat64x4_t a01 = svld1_f64_x4(vectors, a + p * 16);
+        const svfloat64x4_t a23 = svld1_f64_x4(vectors, a + (p + 2) * 16);
+        const svfloat64x4_t b0 = svld1_f64_x4(vectors, b + p * ldb);
+        const svfloat64x4_t b1 = svld1_f64_x4(vectors, b + (p + 1) * ldb);
+        const svfloat64x4_t b2 = svld1_f64_x4(vectors, b + (p + 2) * ldb);
+        const svfloat64x4_t b3 = svld1_f64_x4(vectors, b + (p + 3) * ldb);
+        OUTER_16_BY_32(svget4_f64(a01, 0), svget4_f64(a01, 1), b0);
+        OUTER_16_BY_32(svget4_f64(a01, 2), svget4_f64(a01, 3), b1);
+        OUTER_16_BY_32(svget4_f64(a23, 0), svget4_f64(a23, 1), b2);
+        OUTER_16_BY_32(svget4_f64(a23, 2), svget4_f64(a23, 3), b3);
+    }
+    for (; p < k; ++p) {
+        const svfloat64x2_t av = svld1_f64_x2(vectors, a + p * 16);
+        const svfloat64x4_t bv = svld1_f64_x4(vectors, b + p * ldb);
+        OUTER_16_BY_32(svget2_f64(av, 0), svget2_f64(av, 1), bv);
+    }
+}
+#undef OUTER_16_BY_32
+
 // Full 16-by-32 output tiles use all eight double-precision ZA tiles,
 // sharing each B vector between the top and bottom halves. Transposed B
 // uses a reusable column panel so the depth loop can load contiguous rows.
@@ -349,7 +396,9 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
             const double *panel = scratch + i * k;
             const int prefetch = !use_packed && stride >= 1024 && k >= 1024;
             svzero_za();
-            for (size_t p = 0; p < k; ++p) {
+            if (prefetch && !pack_now && !ta && alpha == 1. && beta == 0.) {
+                accumulate_strided_overwrite(k, panel, rhs, stride);
+            } else for (size_t p = 0; p < k; ++p) {
                 // A strided panel can touch a new page on each depth step.
                 // Start the next group of row loads ahead of the SME loop.
                 if (prefetch && (p & 3) == 0 && k - p > 24)

@@ -1,5 +1,25 @@
 # BLAS and LAPACK benchmark progress
 
+## Apple M4 GEMM and LU gap retests
+
+- For blocked FP32 GEMM on a confirmed single performance cluster, worker caps that fit within that cluster now use one SME job. The FP32 blocked kernel uses a full-depth pass with narrower packed column strips for eligible depths up to 2,048. In the isolated 2,000-square pairs, caps 2 and 4 went from 16.25 and 14.54 ms to 10.14 and 10.24 ms. Paired OpenBLAS medians were 9.93 and 9.98 ms. The eight-worker scheduling policy stays available. [SGEMM trials](target/sgemm-tune.WfNCyP/primary.txt)
+- The direct unscaled FP64 overwrite kernel groups four strided RHS loads and prefetches later rows. Large unscaled NN overwrites use two jobs when three or four configured workers fit on one performance cluster. The isolated cap-4 2,000-square DGEMM went from 40.08 to 36.24 ms against 36.08 ms for OpenBLAS. Accumulating and transposed operations keep their prior scheduling, and the packed LU update uses its own existing plan. The separate 4,000-square block-depth trial gave mixed results. [DGEMM trials](target/dgemm-gap.PW0iTZ/exact.csv)
+- Wide FP64 LU factors the enclosing panel in its original strided view. It applies the resulting row swaps outside that panel, then packs the factored panel once for the trailing update. A separate change keeps one pivot-row borrow for the entire leaf update. The in-place panel alone went from 28.35 to 26.32 ms at cap 1 and from 27.25 to 25.20 ms at cap 8 in paired 2,000-square runs. The test suite covers dense padded tall and wide matrices with pivots across panel boundaries. [Outer-panel trials](target/lu-close.rhuJy8/verify/raw.csv) · [Pivot-row trials](target/gap-close.rsRNP1/pivot-split-1-0/comparison.csv)
+- Portable GEMM kept its existing microkernel and worker path. The alternate register tile was slower, and neither shared packing nor wider strips improved consistently against adjacent controls. The LU pivot-row change also applies to the portable factorization. [Portable trials](target/portable-gap.otp1p6/report.md)
+
+The combined implementation was paired with a frozen build of `12f712b` at each worker cap. Each arm had two independent processes with three timing rounds per case and the same OpenBLAS VORTEXM4 dylib. The table shows native Rust before and after, followed by the updated build's matched OpenBLAS control. Values are median milliseconds for the 2,000-square fixtures.
+
+| CPU worker cap | SGEMM Rust before → after / OpenBLAS | DGEMM Rust before → after / OpenBLAS | LU Rust before → after / OpenBLAS |
+| ---: | ---: | ---: | ---: |
+| 1 | 10.03 → 10.03 / 9.86 | 37.54 → 36.86 / 35.81 | 28.12 → 25.92 / 20.91 |
+| 2 | 14.27 → 9.94 / 9.51 | 33.57 → 33.76 / 35.38 | 26.73 → 24.73 / 20.64 |
+| 4 | 13.10 → 10.58 / 10.16 | 36.20 → 34.84 / 36.80 | 28.44 → 25.51 / 20.58 |
+| 8 | 9.68 → 9.65 / 10.92 | 35.21 → 34.02 / 37.15 | 27.65 → 25.74 / 20.94 |
+
+All 320 before-and-after case/backend validations passed. The Rust SME Cholesky and QR medians remained below OpenBLAS at every cap. The Metal configuration led the FP32 GEMM comparison. OpenBLAS remained faster for LU and for portable Rust GEMM. [Combined comparison](target/gap-close.rsRNP1/integrated/comparison.csv) · [Per-process timings](target/gap-close.rsRNP1/integrated/runs.csv)
+
+The larger-shape recheck found that validation for the accumulating SGEMM example shared the previous backend's output. The harness now clears the output before each backend validates, matching the reset used for timing rounds. The recheck passed all four backends on the accumulating example and the 4,000-square SGEMM, DGEMM, and LU controls. A timed OpenBLAS and Metal run also validated the full accumulating sequence. [Larger-shape validation](target/gap-close.rsRNP1/large-controls-recheck/validation.tsv) · [Accumulating SGEMM recheck](target/gap-close.rsRNP1/accumulation-recheck/comparison.csv)
+
 ## Apple M4 comparison at 1, 2, 4, and 8 CPU workers
 
 Run the four-backend comparison with the timing settings used here.

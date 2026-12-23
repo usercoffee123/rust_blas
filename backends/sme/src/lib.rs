@@ -13,6 +13,8 @@ extern "C" {
         transpose: std::ffi::c_int,
     );
     fn sme_f32_available() -> std::ffi::c_int;
+    #[cfg(feature = "threading")]
+    fn sme_single_performance_cluster_cores() -> std::ffi::c_int;
     fn sme_grouped_available() -> std::ffi::c_int;
     fn blas_rust_sme2_f32_available() -> std::ffi::c_int;
     fn blas_rust_sme2_sgemm_blocked(
@@ -303,6 +305,16 @@ const TILE: usize = 32;
 const GROUP_MIN: usize = 1536;
 const DEFAULT_B_SCRATCH: usize = 2 * 1024 * 1024; // floats (8 MiB)
 const MAX_GROUP_COLUMNS: usize = 1024;
+fn blocked_f32_config(k: usize) -> (usize, usize, usize) {
+    if k <= 2048 {
+        // Complete each output tile in one depth pass. Narrower columns keep
+        // the full-depth packed RHS within the cluster's shared L2 cache.
+        (F32_BLOCK_ROWS, 768, 2048)
+    } else {
+        (F32_BLOCK_ROWS, F32_BLOCK_COLS, F32_BLOCK_DEPTH)
+    }
+}
+
 const F32_BLOCK_ROWS: usize = 128;
 const F32_BLOCK_COLS: usize = 2048;
 const F32_BLOCK_DEPTH: usize = 1024;
@@ -1160,6 +1172,20 @@ impl Sme {
         self.group_columns(m, n, k, DEFAULT_B_SCRATCH).min(target) * k
     }
 
+    /// Number of cores on a single performance cluster alongside efficiency
+    /// cores. Returns zero when the host topology cannot be confirmed.
+    #[cfg(feature = "threading")]
+    pub fn single_performance_cluster_cores(&self) -> usize {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            // SAFETY: The native probe only queries the current host topology.
+            *CORES.get_or_init(|| unsafe { sme_single_performance_cluster_cores() as usize })
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        0
+    }
+
     /// Whether fixed-width packed FP32 GEMM can run.
     pub fn supports_f32_packed_rhs(&self) -> bool {
         self.f32_sme2
@@ -1181,9 +1207,10 @@ impl Sme {
         {
             return None;
         }
-        let cols = n.min(F32_BLOCK_COLS).div_ceil(64) * 64;
-        let depth = k.min(F32_BLOCK_DEPTH);
-        Some((F32_BLOCK_ROWS * depth, cols * depth))
+        let (rows, cols, depth) = blocked_f32_config(k);
+        let cols = n.min(cols).div_ceil(64) * 64;
+        let depth = k.min(depth);
+        Some((rows * depth, cols * depth))
     }
 
     /// Overwrites C with AB or adds AB in place. Returns false if the blocked
@@ -1212,6 +1239,7 @@ impl Sme {
         // SAFETY: The checked sizes cover the contiguous operands and all
         // packed panels, including padding in the final column tile.
         return Ok(unsafe {
+            let (rows, cols, depth) = blocked_f32_config(k);
             blas_rust_sme2_sgemm_blocked(
                 m,
                 n,
@@ -1222,9 +1250,9 @@ impl Sme {
                 a_scratch.as_mut_ptr(),
                 b_scratch.as_mut_ptr(),
                 accumulate.into(),
-                F32_BLOCK_ROWS,
-                F32_BLOCK_COLS,
-                F32_BLOCK_DEPTH,
+                rows,
+                cols,
+                depth,
             ) != 0
         });
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

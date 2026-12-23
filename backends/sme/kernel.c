@@ -12,6 +12,22 @@ int sme_f32_available(void) {
                         &supported, &size, NULL, 0) == 0 && supported;
 }
 
+int sme_single_performance_cluster_cores(void) {
+    int cores = 0, per_cluster = 0;
+    size_t len = sizeof(cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &len, NULL, 0) != 0 || cores <= 0)
+        return 0;
+    len = sizeof(per_cluster);
+    if (sysctlbyname("hw.perflevel0.cpusperl2", &per_cluster, &len, NULL, 0) != 0 || per_cluster != cores)
+        return 0;
+    char secondary[32] = {0};
+    len = sizeof(secondary) - 1;
+    if (sysctlbyname("hw.perflevel1.name", secondary, &len, NULL, 0) != 0 ||
+        strcmp(secondary, "Efficiency") != 0)
+        return 0;
+    return cores;
+}
+
 enum { A_PANEL_ROWS = 32 };
 
 // Pack each up-to-32-row panel depth first. No padding is needed, so the

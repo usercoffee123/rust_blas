@@ -94,7 +94,11 @@ fn factor_lu_blocks<T: LapackScalar>(
             let cols = a.cols();
             factor_lu_panel(a, swaps, start, cols)
         } else {
-            let result = factor_packed_lu_panel(a, swaps, panel, inner, start, end, blocks);
+            let result = if inner.is_empty() {
+                factor_packed_lu_panel(a, swaps, panel, start, end)
+            } else {
+                factor_in_place_lu_panel(a, swaps, panel, inner, start, end, blocks)
+            };
             update_lu_trailing(a, panel, start, end, blocks);
             result
         };
@@ -111,10 +115,8 @@ fn factor_packed_lu_panel<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     pivots: &mut [usize],
     panel: &mut [T],
-    inner: &mut [T],
     start: usize,
     end: usize,
-    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let width = end - start;
     let rows = a.rows() - start;
@@ -123,20 +125,7 @@ fn factor_packed_lu_panel<T: LapackScalar>(
         packed.copy_from_slice(&a.row(start + row)[start..end]);
     }
     let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
-    let result = if inner.is_empty() {
-        factor_lu_panel(&mut view, pivots, 0, width)
-    } else {
-        // Keep the panel factorization local while allowing a larger GEMM
-        // depth for the update of the full trailing matrix.
-        factor_lu_blocks(
-            &mut view,
-            pivots,
-            inner,
-            &mut [],
-            NATIVE_INNER_BLOCK,
-            blocks,
-        )
-    };
+    let result = factor_lu_panel(&mut view, pivots, 0, width);
     for (offset, pivot) in pivots.iter_mut().enumerate() {
         *pivot += start;
         swap_rows(a, start + offset, *pivot);
@@ -144,6 +133,60 @@ fn factor_packed_lu_panel<T: LapackScalar>(
     for (row, packed) in panel.chunks_exact(width).enumerate() {
         a.row_mut(start + row)[start..end].copy_from_slice(packed);
     }
+    offset_lu_error(result, start)
+}
+
+// The narrow leaves still use compact scratch. Factor the enclosing panel
+// in its original storage, then pack it once for the outer GEMM.
+fn factor_in_place_lu_panel<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    panel: &mut [T],
+    inner: &mut [T],
+    start: usize,
+    end: usize,
+    blocks: &mut BlockGemm<'_>,
+) -> Result<(), LapackError> {
+    let width = end - start;
+    let rows = a.rows() - start;
+    let stride = a.row_stride();
+    let mut view = MatrixMut::with_stride(
+        &mut a.backing_slice_mut()[start * stride + start..],
+        rows,
+        width,
+        stride,
+    )
+    .expect("LU panel within the matrix");
+    let result = factor_lu_blocks(
+        &mut view,
+        pivots,
+        inner,
+        &mut [],
+        NATIVE_INNER_BLOCK,
+        blocks,
+    );
+
+    // Recursion already applied the pivots inside this panel. Replay
+    // them in order on the factor columns to its left and the trailing
+    // columns to its right before computing the outer update.
+    for (offset, pivot) in pivots.iter_mut().enumerate() {
+        let row = start + offset;
+        *pivot += start;
+        if row != *pivot {
+            let (mut above, mut below) = a.split_rows(*pivot);
+            let upper = above.row_mut(row);
+            let lower = below.row_mut(0);
+            upper[..start].swap_with_slice(&mut lower[..start]);
+            upper[end..].swap_with_slice(&mut lower[end..]);
+        }
+    }
+    for (row, packed) in panel[..rows * width].chunks_exact_mut(width).enumerate() {
+        packed.copy_from_slice(&a.row(start + row)[start..end]);
+    }
+    offset_lu_error(result, start)
+}
+
+fn offset_lu_error(result: Result<(), LapackError>, start: usize) -> Result<(), LapackError> {
     result.map_err(|error| match error {
         LapackError::Singular { index } => LapackError::Singular {
             index: start + index,
@@ -159,11 +202,12 @@ fn factor_lu_panel<T: LapackScalar>(
     update_end: usize,
 ) -> Result<(), LapackError> {
     let mut first_zero = None;
+    let rows = a.rows();
     for (offset, pivot) in pivots.iter_mut().enumerate() {
         let k = start + offset;
         let mut row = k;
         let mut largest = a[(k, k)].pivot_magnitude();
-        for candidate in k + 1..a.rows() {
+        for candidate in k + 1..rows {
             let value = a[(candidate, k)].pivot_magnitude();
             if value > largest {
                 row = candidate;
@@ -178,15 +222,21 @@ fn factor_lu_panel<T: LapackScalar>(
             first_zero.get_or_insert(k);
             continue;
         }
-        for i in k + 1..a.rows() {
-            let (row, upper) = a.row_update(i, k);
+        // The pivot row is read-only during elimination. Split once so the
+        // entire lower panel can stream through the same pivot-row slice.
+        let next = k + 1;
+        let (head, mut tail) = a.split_rows(next);
+        let upper = &head.row(k)[next..update_end];
+        let stride = tail.row_stride();
+        for row in tail
+            .backing_slice_mut()
+            .chunks_mut(stride)
+            .take(rows - next)
+        {
             // Divide directly so subnormal pivots do not require a reciprocal.
             let multiplier = row[k] / diagonal;
             row[k] = multiplier;
-            for (entry, &u) in row[k + 1..update_end]
-                .iter_mut()
-                .zip(&upper[k + 1..update_end])
-            {
+            for (entry, &u) in row[next..update_end].iter_mut().zip(upper) {
                 *entry = *entry - multiplier * u;
             }
         }

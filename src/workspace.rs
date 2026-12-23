@@ -531,7 +531,7 @@ impl GemmWorkspace {
             let plan = self
                 .apple
                 .as_ref()
-                .and_then(|apple| apple.plan_f64(size, limit))
+                .and_then(|apple| apple.plan_f64_multiply(size, limit, options))
                 .unwrap_or_else(|| RowPlan::portable(size, limit));
             #[cfg(not(feature = "sme2-gemm"))]
             let plan = RowPlan::portable(size, limit);

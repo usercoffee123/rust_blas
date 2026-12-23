@@ -1601,3 +1601,52 @@ fn workspace_complex_rank_k_uses_portable_cancellation_for_extreme_values() {
         assert!(row[i..].iter().all(|value| *value == zero));
     }
 }
+
+#[cfg(feature = "sme2-gemm")]
+#[test]
+fn unscaled_f64_strided_prefetch_preserves_depth_and_output_tails() {
+    use blas_rust::{sme::Sme, GemmBackend, GemmWorkspace};
+
+    if !Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
+        return;
+    }
+    let (m, n, ldb, ldc) = (49, 131, 1027, 137);
+    let mut native = GemmWorkspace::new();
+    let mut portable = GemmWorkspace::portable();
+    for k in 1024..1028 {
+        let lda = k + 3;
+        let mut a = vec![f64::NAN; (m - 1) * lda + k];
+        let mut b = vec![f64::NAN; (k - 1) * ldb + n];
+        for (i, row) in a.chunks_mut(lda).enumerate() {
+            for (p, item) in row[..k].iter_mut().enumerate() {
+                *item = ((i + p) % 13) as f64 - 6.;
+            }
+        }
+        for (p, row) in b.chunks_mut(ldb).enumerate() {
+            for (j, item) in row[..n].iter_mut().enumerate() {
+                *item = ((p + 3 * j) % 11) as f64 - 5.;
+            }
+        }
+        let a = MatrixRef::with_stride(&a, m, k, lda).unwrap();
+        let b = MatrixRef::with_stride(&b, k, n, ldb).unwrap();
+        let mut got = vec![89.; (m - 1) * ldc + n];
+        for row in got.chunks_mut(ldc) {
+            row[..n].fill(f64::NAN);
+        }
+        let mut expected = got.clone();
+        assert_eq!(
+            native
+                .mul_mat_into(a, b, MatrixMut::with_stride(&mut got, m, n, ldc).unwrap())
+                .unwrap(),
+            GemmBackend::Sme
+        );
+        portable
+            .mul_mat_into(
+                a,
+                b,
+                MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+}

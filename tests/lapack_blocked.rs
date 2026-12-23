@@ -201,3 +201,69 @@ fn packed_lu_panel_divides_by_subnormal_pivots_and_reports_later_singularity() {
         .chunks_exact(stride)
         .all(|row| row[n..].iter().all(|&value| value == 123.)));
 }
+
+#[cfg(feature = "sme2-gemm")]
+#[test]
+fn wide_lu_reconstructs_padded_rectangles_across_panel_pivots() {
+    let mut workspace = blas_rust::LinearAlgebraWorkspace::new();
+    #[cfg(feature = "threading")]
+    workspace
+        .gemm_workspace()
+        .set_num_threads(std::num::NonZeroUsize::new(4).unwrap())
+        .unwrap();
+
+    for (rows, cols) in [(1091, 1025), (1035, 1101)] {
+        let stride = cols + 7;
+        let depth = rows.min(cols);
+        let sentinel = 123.;
+        let mut data = vec![sentinel; (rows - 1) * stride + cols];
+        for (i, row) in data.chunks_mut(stride).enumerate() {
+            let diagonal = (i + 311) % rows;
+            for (j, entry) in row[..cols].iter_mut().enumerate() {
+                *entry = ((i * 17 + j * 29 + i * j) % 53) as f64 / (128 * cols) as f64;
+                if j == diagonal {
+                    *entry += 2.;
+                }
+            }
+        }
+        let probe: Vec<_> = (0..cols).map(|j| (j % 23) as f64 / 11. - 1.).collect();
+        let mut expected: Vec<f64> = data
+            .chunks(stride)
+            .map(|row| row[..cols].iter().zip(&probe).map(|(a, x)| a * x).sum())
+            .collect();
+        let mut pivots = vec![0; depth];
+        workspace
+            .getrf(
+                MatrixMut::with_stride(&mut data, rows, cols, stride).unwrap(),
+                &mut pivots,
+            )
+            .unwrap();
+        for (i, &pivot) in pivots.iter().enumerate() {
+            expected.swap(i, pivot);
+        }
+        assert!(pivots.iter().enumerate().filter(|&(i, p)| i != *p).count() > 256);
+
+        let upper: Vec<f64> = data
+            .chunks(stride)
+            .take(depth)
+            .enumerate()
+            .map(|(i, row)| {
+                row[i..cols]
+                    .iter()
+                    .zip(&probe[i..])
+                    .map(|(u, x)| u * x)
+                    .sum()
+            })
+            .collect();
+        for (i, row) in data.chunks(stride).enumerate() {
+            let actual = row[..i.min(depth)]
+                .iter()
+                .zip(&upper)
+                .map(|(l, u)| l * u)
+                .sum::<f64>()
+                + upper.get(i).copied().unwrap_or_default();
+            assert!((actual - expected[i]).abs() < 2e-11);
+            assert!(row[cols..].iter().all(|&value| value == sentinel));
+        }
+    }
+}
