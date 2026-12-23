@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec python3 "$repo/experiments/performance/run-blas-comparison.py" --quick --mode auto "$@"

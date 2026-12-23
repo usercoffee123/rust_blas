@@ -167,7 +167,6 @@ empty operands, and factorization failures.
 
 ```sh
 cargo test --release --test lapack
-cargo bench --bench lapack
 ```
 
 The existing `vendor/reference-lapack` submodule supplies the oracle.
@@ -177,33 +176,23 @@ is required for the opt-in feature.
 ```sh
 git submodule update --init vendor/reference-lapack
 cargo test --release --features reference-lapack --test reference_lapack
-cargo bench --features reference-lapack --bench lapack
 ```
 
-For QR, run the native and differential suites and the paired benchmark.
+For QR, run the native and differential suites. Reference LAPACK tests
+also cover complex direct solves, pivoted QR, and rank-revealing solutions
+in both precisions.
 
 ```sh
 cargo test --release --test lapack_qr
 cargo test --release --features reference-lapack --test reference_qr
-cargo bench --features reference-lapack --bench lapack_qr
-```
-
-The QR benchmark reports per-routine medians for tall, wide, and
-square operands. Inputs and layout conversion are outside the timed
-interval. It includes one and eight right-hand sides and accepts
-`-- --quick` for a shorter run.
-
-The extended tests compare complex direct solves, pivoted QR, and
-rank-revealing solutions with Reference LAPACK in both precisions.
-
-```sh
 cargo test --release --features reference-lapack --test reference_complex --test reference_rank
-cargo bench --features reference-lapack --bench lapack -- --complex
-cargo bench --features reference-lapack --bench lapack_qr -- --pivoted
 ```
 
-Use `-- --complex --upper` for upper Hermitian storage. The pivoted
-benchmark includes rank-deficient tall and wide fixtures.
+Use the [Intel oneMKL workload comparison](experiments/performance/blas-comparison.md)
+to measure DGETRF, DPOTRF, and DGEQRF across the supported Rust backends
+and OpenBLAS.
+
+## Historical M4 timings
 
 Selected Apple M4 medians for the extended routines:
 
@@ -223,20 +212,9 @@ The complete FP64 least-squares solve at that order with eight
 right-hand sides took **9.81 ms** in the portable build and **5.31 ms**
 in the SME-enabled build.
 
-The benchmarks measure factorization, a solve with reused factors,
-and factor-plus-solve separately. Data generation, conversion between
-matrix layouts, and reset copies are outside the timed interval. The
-reference timings use Reference LAPACK and its reference BLAS.
-The default orders are 32, 128, and 512, with one or eight right-hand
-sides for the solves. Pass `-- --large` to include order 1024,
-`-- --upper` to measure upper Cholesky storage, or `-- --quick` for
-a smoke test. Results are emitted as CSV.
-
-The first test run failed at the six routine stubs. The implementation
-then passed reconstruction and solve tests, followed by differential
-checks in both precisions. Baseline benchmarks preceded the use of
-BLAS-3 panel updates in larger factorizations and the BLAS triangular
-vector solve for contiguous single-column right-hand sides.
+Earlier factorization and solve timings excluded fixture generation,
+layout conversion, and reset copies. Reference timings used the reference
+BLAS shipped with Reference LAPACK.
 
 Representative order-512 medians from the Apple M4 runs, in
 microseconds per call:
@@ -252,26 +230,7 @@ microseconds per call:
 The comparison uses the reference BLAS kernels shipped with Reference
 LAPACK. Results for a vendor LAPACK with tuned BLAS kernels can differ.
 
-## Extended benchmark targets
-
-```sh
-cargo bench --features reference-lapack --bench lapack_complex_qr
-cargo bench --features reference-lapack --bench lapack_symmetric_eigen
-cargo bench --features reference-lapack --bench lapack_svd
-cargo bench --features reference-lapack --bench lapack_general_eigen
-cargo bench --features reference-lapack --bench lapack_structured
-```
-
-The decomposition benchmarks cover real or complex precisions as
-applicable and measure vector-producing routines separately from
-values-only routines. The general-eigen benchmark covers all four
-precisions and compares the Complex64 cases with Reference LAPACK.
-The structured benchmark covers tridiagonal, banded, indefinite, and
-expert solves. It also measures factorization and reuse of factors
-individually with Rust. Each command writes CSV and accepts `-- --quick`.
-Inputs and layout conversion are prepared before timing. Rust driver
-timings include their internal working allocations. Reference
-LAPACK receives caller-allocated work buffers.
+## Historical decomposition timings
 
 Selected Apple M4 release medians using the portable Rust build and
 Reference LAPACK with its reference BLAS are shown below. The full run
@@ -306,5 +265,4 @@ The generalized drivers currently cover regular pencils through a
 shifted linear solve. A native QZ reduction, Schur reordering and
 condition estimates, divide-and-conquer drivers such as `gesdd` and
 `gelsd`, and additional storage-specific expert drivers remain outside
-the current API. The benchmark suite measures the performance of the
-current Jacobi-based spectral algorithms.
+the current API.

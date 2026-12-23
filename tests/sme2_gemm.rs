@@ -207,6 +207,52 @@ fn dgemm_scaled_output_above_scratch_cap_keeps_native_tail() {
 }
 
 #[test]
+fn blocked_dgemm_preserves_strided_fringe_across_depth_blocks() {
+    if !Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
+        return;
+    }
+    let (m, n, k) = (129, 131, 3073);
+    let (lda, ldb, ldc) = (m + 3, k + 5, n + 7);
+    let left = |i| (i % 7) as f64 - 3.;
+    let right = |j| (j % 5) as f64 - 2.;
+    let depth = |p| (p % 13) as f64 - 4.;
+    let mut a = vec![f64::NAN; (k - 1) * lda + m];
+    let mut b = vec![f64::NAN; (n - 1) * ldb + k];
+    for (p, row) in a.chunks_mut(lda).enumerate() {
+        for (i, value) in row[..m].iter_mut().enumerate() {
+            *value = left(i) * depth(p);
+        }
+    }
+    for (j, row) in b.chunks_mut(ldb).enumerate() {
+        row[..k].fill(right(j));
+    }
+    let mut c = vec![f64::NAN; (m - 1) * ldc + n];
+    let options = GemmOptions {
+        op_a: Transpose::Transpose,
+        op_b: Transpose::Transpose,
+        ..Default::default()
+    };
+    assert_eq!(
+        GemmWorkspace::new()
+            .mul_mat_into_with(
+                MatrixRef::with_stride(&a, k, m, lda).unwrap(),
+                MatrixRef::with_stride(&b, n, k, ldb).unwrap(),
+                MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+                options,
+            )
+            .unwrap(),
+        GemmBackend::Sme
+    );
+    let depth_sum: f64 = (0..k).map(depth).sum();
+    for (i, row) in c.chunks(ldc).enumerate() {
+        for (j, &value) in row[..n].iter().enumerate() {
+            assert_eq!(value, left(i) * right(j) * depth_sum);
+        }
+        assert!(row[n..].iter().all(|x| x.is_nan()));
+    }
+}
+
+#[test]
 fn complex_sme2_gemm_handles_partial_tiles_padded_views_and_options() {
     use blas_rust::{Complex32, Complex64};
 

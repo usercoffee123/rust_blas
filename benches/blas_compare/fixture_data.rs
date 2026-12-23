@@ -19,8 +19,12 @@ impl Data {
     }
 }
 
-pub(super) fn column_major<T: Copy>(row: &[T], rows: usize, cols: usize) -> Vec<T> {
-    (0..rows * cols)
-        .map(|p| row[(p % rows) * cols + p / rows])
-        .collect()
+pub(super) fn column_major(row: &[f64], n: usize, stride: usize) -> Vec<f64> {
+    let mut output = vec![0.; row.len()];
+    for i in 0..n {
+        for j in 0..n {
+            output[j * stride + i] = row[i * stride + j];
+        }
+    }
+    output
 }

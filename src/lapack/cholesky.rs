@@ -14,6 +14,7 @@ use super::{
 };
 
 const BLOCK: usize = 64;
+const WIDE_BLOCK: usize = 256;
 
 /// Computes an in-place Cholesky factorization of a symmetric or Hermitian
 /// positive-definite matrix.
@@ -166,16 +167,21 @@ fn try_potrf<T: LapackScalar>(
     if n < crossover {
         return None;
     }
-    // Store the off-diagonal factor in row-dot order for either triangle.
-    // This also keeps its storage disjoint from the trailing output view.
-    let len = (n - BLOCK).checked_mul(BLOCK)?;
-    resize_workspace(panel, len, T::zero()).ok()?;
-
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
     let split_panel_solve = gemm.has_f64_sme() && triangle == Triangle::Lower;
+    // A larger panel reduces traffic through the trailing matrix. The
+    // native solver uses GEMM within that panel to keep its cost bounded.
+    let block = if n >= 4 * WIDE_BLOCK && split_panel_solve && T::TILED_TRIANGULAR_LEFT {
+        WIDE_BLOCK
+    } else {
+        BLOCK
+    };
+    // Store the off-diagonal factor in row order for the trailing update.
+    let len = (n - block).checked_mul(block)?;
+    resize_workspace(panel, len, T::zero()).ok()?;
     let mut blocks = BlockGemm::new(Some(gemm));
-    let result = factor(triangle, a, panel, &mut blocks, split_panel_solve);
+    let result = factor(triangle, a, panel, &mut blocks, block, split_panel_solve);
     report_block_backend(&blocks);
     Some(result)
 }
@@ -258,24 +264,28 @@ fn factor<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
     blocks: &mut BlockGemm<'_>,
+    block: usize,
     split_panel_solve: bool,
 ) -> Result<(), LapackError> {
     let (n, stride) = (a.rows(), a.row_stride());
     let mut rhs = Vec::new();
-    let batched = size_of::<T>() == size_of::<f64>()
-        && size_of::<T>() == size_of::<T::Real>()
-        && resize_workspace(&mut rhs, panel.len(), T::zero()).is_ok();
-    for first in (0..n).step_by(BLOCK) {
-        let end = (first + BLOCK).min(n);
+    let batched = size_of::<T>() == size_of::<f64>() && size_of::<T>() == size_of::<T::Real>();
+    for first in (0..n).step_by(block) {
+        let end = (first + block).min(n);
         let width = end - first;
-        let diagonal = MatrixMut::with_stride(
+        let mut diagonal = MatrixMut::with_stride(
             &mut a.backing_slice_mut()[first * stride + first..],
             width,
             width,
             stride,
         )
         .expect("diagonal block is in bounds");
-        potrf_unblocked(triangle, diagonal).map_err(|error| match error {
+        let factored = if block > BLOCK {
+            factor_lower_real::<T, WIDE_BLOCK>(&mut diagonal)
+        } else {
+            potrf_unblocked(triangle, diagonal)
+        };
+        factored.map_err(|error| match error {
             LapackError::NotPositiveDefinite { index } => LapackError::NotPositiveDefinite {
                 index: first + index,
             },
@@ -287,35 +297,57 @@ fn factor<T: LapackScalar>(
 
         let trailing = n - end;
         let panel = &mut panel[..trailing * width];
-        if batched && trailing >= 64 {
-            let mut rhs = MatrixMut::new(&mut rhs[..trailing * width], width, trailing)
-                .expect("factor RHS fits scratch");
-            for p in 0..width {
-                let row = rhs.row_mut(p);
-                match triangle {
-                    Triangle::Lower => {
-                        for (i, entry) in row.iter_mut().enumerate() {
-                            *entry = a[(end + i, first + p)];
-                        }
+        let solved = if block > BLOCK {
+            let (before, mut after) = a.split_rows(end);
+            let diagonal = before.as_ref().submatrix(first..end, first..end);
+            let mut below = MatrixMut::with_stride(
+                &mut after.backing_slice_mut()[first..],
+                trailing,
+                width,
+                stride,
+            )
+            .expect("factor panel fits matrix");
+            blocks.try_solve_lower(diagonal, Diagonal::NonUnit, &mut below, true)
+        } else {
+            false
+        };
+        if solved {
+            for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+                row.copy_from_slice(&a.row(end + i)[first..end]);
+            }
+        } else if batched
+            && trailing >= 64
+            && resize_workspace(&mut rhs, trailing * width, T::zero()).is_ok()
+        {
+            let mut rhs =
+                MatrixMut::new(&mut rhs, width, trailing).expect("factor RHS fits scratch");
+            match triangle {
+                Triangle::Lower => {
+                    transpose_panel(a.as_ref().submatrix(end..n, first..end), &mut rhs);
+                }
+                Triangle::Upper => {
+                    for p in 0..width {
+                        rhs.row_mut(p).copy_from_slice(&a.row(first + p)[end..]);
                     }
-                    Triangle::Upper => row.copy_from_slice(&a.row(first + p)[end..]),
                 }
             }
             let factor = a.as_ref().submatrix(first..end, first..end);
-            if split_panel_solve && trailing >= 128 {
+            if width > BLOCK {
+                blocks
+                    .solve_lower(factor, Diagonal::NonUnit, rhs.reborrow())
+                    .expect("the factored diagonal panel is nonsingular");
+            } else if split_panel_solve && trailing >= 128 {
                 solve_lower_panel_blocked(factor, rhs.reborrow(), blocks);
             } else {
                 solve_real_panel(factor, rhs.reborrow(), triangle);
             }
-            for (i, row) in panel.chunks_exact_mut(width).enumerate() {
-                for (p, entry) in row.iter_mut().enumerate() {
-                    *entry = rhs[(p, i)];
-                }
-                if triangle == Triangle::Lower {
+            let mut packed = MatrixMut::new(panel, trailing, width).expect("factor panel shape");
+            transpose_panel(rhs.as_ref(), &mut packed);
+            if triangle == Triangle::Lower {
+                for (i, row) in panel.chunks_exact(width).enumerate() {
                     a.row_mut(end + i)[first..end].copy_from_slice(row);
                 }
-            }
-            if triangle == Triangle::Upper {
+            } else {
                 for p in 0..width {
                     a.row_mut(first + p)[end..].copy_from_slice(rhs.row(p));
                 }
@@ -374,6 +406,29 @@ fn factor<T: LapackScalar>(
         .expect("factor panel and trailing matrix have matching row counts");
     }
     Ok(())
+}
+
+// Read each cache line in a padded panel before advancing across its rows.
+// An entire column at a time can walk thousands of widely spaced lines.
+fn transpose_panel<T: Copy>(source: MatrixRef<'_, T>, output: &mut MatrixMut<'_, T>) {
+    const TILE: usize = 32;
+    let (rows, cols) = source.shape();
+    let stride = source.row_stride();
+    let data = source.backing_slice();
+    for first in (0..rows).step_by(TILE) {
+        let end = (first + TILE).min(rows);
+        for start in (0..cols).step_by(TILE) {
+            for col in start..(start + TILE).min(cols) {
+                let input = &data[first * stride + col..(end - 1) * stride + col + 1];
+                for (out, &value) in output.row_mut(col)[first..end]
+                    .iter_mut()
+                    .zip(input.iter().step_by(stride))
+                {
+                    *out = value;
+                }
+            }
+        }
+    }
 }
 
 // Use a GEMM update between two 32-column solves when the RHS is wide

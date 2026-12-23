@@ -1,5 +1,8 @@
 # BLAS Level 1 performance on Apple M4
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](blas-comparison.md) is the current benchmark.
+
 Rust was faster on the median case in all three tiers. The largest repeatable gaps were stride-four FP32 COPY and strided IAMAX, where OpenBLAS took roughly half as long. Optimize those paths first, then address complex DOTC and complex vector updates.
 
 ## December 14, 2026 baseline

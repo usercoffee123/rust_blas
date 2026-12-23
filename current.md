@@ -1,5 +1,8 @@
 # Apple M4 BLAS performance
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](experiments/performance/blas-comparison.md) is the current benchmark.
+
 ## Opt-in Metal FP32 GEMM
 
 `MetalWorkspace` uses Apple's row-major MPS GEMM through a small Objective-C bridge. It reuses three shared staging buffers and waits for GPU completion before returning CPU output. This follows the explicit-device choice in PyTorch. GPU BLAS libraries such as cuBLAS also offer device-resident APIs, which would be a better fit for a future batched or repeated-input interface. [Apple MPS GEMM](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) · [PyTorch MPS](https://docs.pytorch.org/docs/main/notes/mps.html) · [cuBLAS](https://docs.nvidia.com/cuda/cublas/index.html)

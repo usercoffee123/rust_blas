@@ -509,3 +509,45 @@ impl GemmWorkspace {
         Ok(blocks.used_sme())
     }
 }
+
+impl BlockGemm<'_> {
+    pub(crate) fn try_solve_lower<T: MatrixScalar>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        diagonal: Diagonal,
+        b: &mut MatrixMut<'_, T>,
+        transposed: bool,
+    ) -> bool {
+        #[cfg(feature = "sme2-gemm")]
+        if self.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_lower_solve(workspace, a, diagonal, b, transposed)
+        }) {
+            self.used_sme = true;
+            return true;
+        }
+        #[cfg(not(feature = "sme2-gemm"))]
+        let _ = (a, diagonal, b, transposed);
+        false
+    }
+
+    pub(crate) fn solve_lower<T: MatrixScalar>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        diagonal: Diagonal,
+        mut b: MatrixMut<'_, T>,
+    ) -> Result<(), MatrixError> {
+        if self.try_solve_lower(a, diagonal, &mut b, false) {
+            return Ok(());
+        }
+        triangular::<T, true>(
+            T::one(),
+            a,
+            Transpose::None,
+            Side::Left,
+            Triangle::Lower,
+            diagonal,
+            b,
+            self,
+        )
+    }
+}

@@ -231,11 +231,8 @@ for value in [1.0, 2.0, 3.0, 4.0] {
 ```
 
 The optional build uses Apple Clang and the system Metal and Metal
-Performance Shaders frameworks. Measure the shape and layout crossover with
-`cargo bench --bench metal_gemm --features metal,sme -- --require-metal --crossover`.
-Use `--shape 256x4096x1024 --backend metal-raw --backend metal-prepared` to
-compare ordinary and prepared calls for one shape. See the [profiling guide](experiments/metal/README.md)
-for cache-pressure runs and Instruments traces.
+Performance Shaders frameworks. The [BLAS comparison](experiments/performance/blas-comparison.md)
+measures Metal on Intel's FP32 GEMM workloads.
 
 ## Use BLAS and LAPACK with `ndarray`
 
@@ -299,43 +296,29 @@ eigendecomposition. See [LAPACK coverage](LAPACK.md) for additional routines
 available directly through `blas_rust::lapack`.
 
 The downstream example covers factor reuse, least squares, and SVD. Add
-`--features native` to exercise SME dispatch on supported hardware. The
-benchmark compares borrowed layouts, packing with fresh and reused workspaces,
-and complete solve and decomposition workflows that include allocation.
+`--features native` to exercise SME dispatch on supported hardware.
 
 ```sh
 CARGO_TARGET_DIR=target/ndarray-downstream \
   cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
-cargo bench --locked --features ndarray --bench ndarray_workflow
-```
-
-To reproduce the paired workflow comparison on macOS, set `lib` to the
-directory of an LP64 OpenBLAS shared library with LAPACKE. Add `--portable`
-after `--compare` to select the portable Rust backend. The benchmark uses
-one thread per backend. Add `--stages` after `--compare` to time LU and
-Cholesky factorization and their four solves separately. The reported
-stage times include layout conversions inside each adapter call.
-
-```sh
-lib="$PWD/target/blas-compare-lapack-threaded"
-RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
-  cargo bench --locked --features ndarray,openblas-bench,sme2-gemm \
-  --bench ndarray_workflow -- --compare
 ```
 
 ## Verify and benchmark
 
-Use the [paired OpenBLAS suite](experiments/performance/blas-comparison.md)
-to compare BLAS Levels 1–3, LAPACK, and application workflows. It runs
-portable Rust, opt-in SME/SME2, and Metal and records the actual route in
-the win/loss report.
+Run `cargo test` for the default correctness suite. For Reference-LAPACK
+correctness checks, install GNU Fortran and Clang and run
+`cargo test --release --features reference-blas`.
+
+Run the five 2,000-square GEMM and LAPACK comparisons against OpenBLAS.
 
 ```sh
-cargo test
-cargo bench --bench level1
-cargo bench --bench level2
-cargo bench --bench level3
+./scripts/benchmark
 ```
+
+The command selects Rust backends for the host, prints timings and speedups,
+and saves the report under `target/benchmarks`. Add `--full` for the 21-case
+sweep through 8,000. The first run can build the pinned OpenBLAS when GNU
+Fortran and the build tools are installed. [Benchmark options](experiments/performance/blas-comparison.md)
 
 ### Find the implementation
 
@@ -348,33 +331,9 @@ cargo bench --bench level3
 | Solves and decompositions | [Dense API](src/linalg/dense.rs), [LU](src/lapack/lu.rs), [Cholesky](src/lapack/cholesky.rs), [LAPACK index](src/lapack.rs) | [Dense API](tests/linalg.rs), [LAPACK](tests/lapack.rs) |
 | Array layouts and packing | [ndarray adapter](src/ndarray_adapter.rs) | [Adapter tests](tests/ndarray_adapter.rs) |
 
-To compare to vendored OpenBLAS on macOS, run these commands.
-
-```sh
-git submodule update --init --recursive
-make -C vendor/openblas NOFORTRAN=1 NO_LAPACK=1
-export RUSTFLAGS="-L native=$PWD/vendor/openblas"
-export DYLD_LIBRARY_PATH="$PWD/vendor/openblas"
-cargo bench --bench openblas_level1 --features openblas-bench
-cargo bench --bench threaded_gemm --features threading,sme2-gemm,openblas-bench
-```
-
-Use `LD_LIBRARY_PATH` on Linux. Add `openblas-bench` for OpenBLAS in the
-Level 2 and 3 targets. Use `-- --large` for the large GEMM sweep. Run
-benchmarks one at a time. For Reference-LAPACK correctness checks, install
-GNU Fortran and Clang and run `cargo test --release --features reference-blas`.
-The tiered [BLAS and LAPACK comparison](experiments/performance/blas-comparison.md)
-uses a LAPACKE-enabled OpenBLAS shared library and reports the four benchmark arms.
-
 The default library forbids unsafe code. The portable SIMD dependency
 `wide` encapsulates SIMD intrinsics. Optional native kernels and CBLAS
-comparisons are outside the safe library boundary. See [current performance
-results](current.md) and the upstream [OpenBLAS](vendor/openblas),
-[BLIS](vendor/blis), and [Reference-LAPACK](vendor/reference-lapack) submodules.
-
-For the latest M4 audit, see the [OpenBLAS parity plan](performance-plan.md)
-and its [reproducible timing and profiling probes](experiments/performance/README.md).
-
-The [tiered comparison benchmark](experiments/performance/blas-comparison.md)
-runs OpenBLAS, portable Rust, SME-enabled Rust, and Rust with Metal on
-the same fixtures in 10-, 30-, or 60-minute tiers.
+comparisons are outside the safe library boundary. See the
+[historical performance results](current.md) and upstream
+[OpenBLAS](vendor/openblas), [BLIS](vendor/blis), and
+[Reference-LAPACK](vendor/reference-lapack) submodules.

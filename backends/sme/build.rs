@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=gemv_f32.c");
     println!("cargo:rerun-if-changed=gemv_dot_panel.h");
     println!("cargo:rerun-if-changed=gemm_f64.c");
+    println!("cargo:rerun-if-changed=factor_f64.c");
     println!("cargo:rerun-if-changed=gemm_complex.c");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=AR");
@@ -55,6 +56,11 @@ fn main() {
         objects.push(compile(
             "gemm_f64.c",
             "gemm_f64.o",
+            "-march=armv8.5-a+sme2+sme-f64f64",
+        ));
+        objects.push(compile(
+            "factor_f64.c",
+            "factor_f64.o",
             "-march=armv8.5-a+sme2+sme-f64f64",
         ));
         objects.push(compile(

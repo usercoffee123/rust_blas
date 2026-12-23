@@ -11,8 +11,6 @@ macro_rules! lapacke_fn {
     }};
 }
 
-pub(super) use lapacke_fn;
-
 macro_rules! binding {
     ($method:ident, $name:literal, $($arg:ty),+ $(,)?) => {
         pub(super) fn $method(&self) -> unsafe extern "C" fn($($arg),+) -> i32 {
@@ -73,29 +71,16 @@ impl Lapacke {
         i32,
         *mut i32
     );
-    binding!(
-        dgetrs,
-        c"LAPACKE_dgetrs",
-        i32,
-        c_char,
-        i32,
-        i32,
-        *const f64,
-        i32,
-        *const i32,
-        *mut f64,
-        i32
-    );
     binding!(dpotrf, c"LAPACKE_dpotrf", i32, c_char, i32, *mut f64, i32);
     binding!(
-        dpotrs,
-        c"LAPACKE_dpotrs",
-        i32,
-        c_char,
+        dgeqrf,
+        c"LAPACKE_dgeqrf_work",
         i32,
         i32,
-        *const f64,
         i32,
+        *mut f64,
+        i32,
+        *mut f64,
         *mut f64,
         i32
     );
@@ -119,7 +104,7 @@ impl Lapacke {
         let address = unsafe { dlsym(self.0, name.as_ptr()) };
         assert!(
             !address.is_null(),
-            "OpenBLAS is missing {}. Use a LAPACK/LAPACKE-enabled OpenBLAS build or pass --blas-only.",
+            "OpenBLAS is missing {}. Use a LAPACK/LAPACKE-enabled OpenBLAS build for LAPACK cases.",
             name.to_string_lossy()
         );
         address

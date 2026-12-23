@@ -2,24 +2,31 @@
 """Build a matched Rust/OpenBLAS suite, repeat it, and report wins and losses."""
 
 import argparse
+import csv
+import ctypes
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
+import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory, mkdtemp
 import time
 
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SUITES = {"blas1": "L1-", "blas2": "L2-", "blas3": "L3-", "lapack": "LAPACK-", "workflows": "workflow-"}
+SUITES = {"blas3": "L3-", "lapack": "LAPACK-"}
+WORKER_ENV = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS")
 BACKENDS = {
     "portable": ("openblas", "portable"),
-    "native": ("openblas", "portable", "native"),
+    "native": ("openblas", "native"),
+    "accelerated": ("openblas", "native", "metal"),
     "all": ("openblas", "portable", "native", "metal"),
-    "metal": ("openblas", "portable", "metal"),
+    "metal": ("openblas", "metal"),
 }
 
 
@@ -30,20 +37,35 @@ def positive(value):
     return number
 
 
-def build(out, mode, scaling, env):
+def build_features(mode, scaling):
     features = ["openblas-bench"]
-    if mode in ("native", "all"):
-        features.extend(("sme2-gemm", "sme2-gemv"))
-    if mode in ("metal", "all"):
+    if "native" in BACKENDS[mode]:
+        features.append("sme2-gemm")
+    if "metal" in BACKENDS[mode]:
         features.append("metal")
     if scaling:
         features.append("threading")
+    return features
+
+
+def automatic_mode(scaling):
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        if all(command_info(["sysctl", "-n", f"hw.optional.arm.FEAT_{feature}"]) == "1"
+               for feature in ("SME2", "SME_F64F64")):
+            return "native" if scaling else "accelerated"
+        if not scaling:
+            return "metal"
+    return "portable"
+
+
+def build(out, features, env):
     command = ["cargo", "bench", "--locked", "--bench", "blas_compare", "--no-run",
-               "--message-format=json", "--features", ",".join(features)]
+               "--message-format=json-render-diagnostics", "--features", ",".join(features)]
     log_path = out / "build.log"
     with log_path.open("w") as log:
         result = subprocess.run(command, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=log, text=True)
-    result.check_returncode()
+    if result.returncode:
+        raise ValueError(f"Cargo build failed with status {result.returncode}. See {log_path}")
     for line in result.stdout.splitlines():
         record = json.loads(line)
         if record.get("executable") and record["target"]["name"] == "blas_compare":
@@ -51,15 +73,96 @@ def build(out, mode, scaling, env):
     raise ValueError(f"Cargo did not emit a blas_compare executable. See {log_path}")
 
 
-def environment(directory):
+def shared_library(directory):
     if sys.platform not in ("darwin", "linux"):
         raise ValueError("the comparison runner supports macOS and Linux")
-    on_mac = sys.platform == "darwin"
-    shared = directory / ("libopenblas.dylib" if on_mac else "libopenblas.so")
+    return directory / ("libopenblas.dylib" if sys.platform == "darwin" else "libopenblas.so")
+
+
+def usable_openblas(directory, threads):
+    shared = shared_library(directory)
+    if not shared.is_file():
+        return False
+    try:
+        lib = ctypes.CDLL(str(shared))
+        for name in ("cblas_sgemm", "cblas_dgemm", "LAPACKE_set_nancheck",
+                     "LAPACKE_dgetrf", "LAPACKE_dpotrf", "LAPACKE_dgeqrf_work"):
+            getattr(lib, name)
+        lib.openblas_get_config.restype = ctypes.c_char_p
+        config = lib.openblas_get_config().decode().split()
+        max_threads = next((int(part.split("=", 1)[1]) for part in config
+                            if part.startswith("MAX_THREADS=")), 1)
+        return "USE64BITINT" not in config and threads <= max_threads
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def build_openblas(threads):
+    import fcntl
+
+    vendor = REPO / "vendor" / "openblas"
+    revision = command_info(["git", "rev-parse", ":vendor/openblas"])
+    if not revision:
+        raise ValueError("cannot determine the pinned OpenBLAS revision; pass --openblas-dir")
+    arm_mac = sys.platform == "darwin" and platform.machine() == "arm64"
+    m4 = arm_mac and command_info(["sysctl", "-n", "machdep.cpu.brand_string"]).startswith("Apple M4")
+    tuning = "VORTEXM4" if m4 else "auto"
+    max_threads = max(4, threads)
+    key = f"{revision}-{sys.platform}-{platform.machine()}-{tuning}-{max_threads}t"
+    cache = REPO / "target" / "benchmark-openblas" / key
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if usable_openblas(cache, threads):
+            return cache
+
+        for tool in ("make", "gfortran", "tar"):
+            if not shutil.which(tool):
+                raise ValueError(f"building OpenBLAS requires {tool}; install it or pass --openblas-dir")
+        print(f"Building pinned OpenBLAS in {cache}", flush=True)
+        source_ready = cache / "source-ready"
+        if not source_ready.exists():
+            if not command_info(["git", "-C", str(vendor), "rev-parse", "--verify", f"{revision}^{{commit}}"]):
+                if (vendor / ".git").exists():
+                    subprocess.run(["git", "-C", str(vendor), "fetch", "origin", revision], check=True)
+                else:
+                    subprocess.run(["git", "submodule", "update", "--init", "vendor/openblas"], cwd=REPO, check=True)
+            with TemporaryDirectory(prefix=".source-", dir=cache) as work:
+                archive = Path(work) / "openblas.tar"
+                subprocess.run(["git", "-C", str(vendor), "archive", "--output", str(archive), revision], check=True)
+                subprocess.run(["tar", "-xf", str(archive), "-C", str(cache)], check=True)
+            source_ready.touch()
+
+        flags = ["FC=gfortran", "USE_THREAD=1", f"NUM_THREADS={max_threads}",
+                 "INTERFACE64=0", "NO_LAPACK=0", "NO_LAPACKE=0"]
+        if m4:
+            flags.append("TARGET=VORTEXM4")
+        jobs = min(8, os.cpu_count() or 1)
+        log_path = cache / "build.log"
+        with log_path.open("w") as log:
+            result = subprocess.run(["make", "-j", str(jobs), "shared", *flags], cwd=cache,
+                                    stdout=log, stderr=subprocess.STDOUT)
+        if result.returncode or not usable_openblas(cache, threads):
+            raise ValueError(f"OpenBLAS build failed; see {log_path}")
+    return cache
+
+
+def resolve_openblas(args):
+    directory = args.openblas_dir or os.environ.get("OPENBLAS_DIR")
+    if directory:
+        return Path(directory).resolve()
+    legacy = REPO / "target" / "blas-compare-lapack-threaded"
+    if usable_openblas(legacy, args.threads):
+        return legacy
+    return build_openblas(args.threads)
+
+
+def environment(directory):
+    shared = shared_library(directory)
     if not shared.is_file():
         raise ValueError(f"missing OpenBLAS linker name {shared}")
     env = os.environ.copy()
-    loader = "DYLD_LIBRARY_PATH" if on_mac else "LD_LIBRARY_PATH"
+    loader = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[loader] = os.pathsep.join([str(directory), *filter(None, [env.get(loader)])])
     # Cargo's encoded flags preserve paths containing spaces as single arguments.
     flags = env.get("CARGO_ENCODED_RUSTFLAGS")
@@ -79,6 +182,8 @@ def selected_cases(binary, common, args, env):
         raise ValueError(f"unavailable case IDs: {', '.join(sorted(unknown))}")
     if args.case or args.case_id:
         filtered = [case for case in filtered if case in args.case_id or any(query in case for query in args.case)]
+    elif args.quick and not args.all_sizes:
+        filtered = [case for case in filtered if "2000x2000" in case]
     if not filtered:
         raise ValueError("the selected suites and case filters match no benchmark cases")
     return sorted(filtered)
@@ -96,27 +201,91 @@ def metadata(path):
     return dict(line.split("=", 1) for line in log.read_text().splitlines() if "=" in line) if log.is_file() else {}
 
 
+def command_info(command):
+    result = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def write_report(out, runs):
+    with TemporaryDirectory(prefix=".report-", dir=out) as staging:
+        pending = Path(staging) / "report"
+        subprocess.run([sys.executable, str(HERE / "report-blas-comparison.py"), "--out", str(pending),
+                        "--plan", str(out / "plan.json"), *map(str, runs)], cwd=REPO, check=True)
+
+        report = out / "report"
+        if report.exists():
+            existing = sorted(path.name for path in report.iterdir())
+            names = sorted(path.name for path in pending.iterdir())
+            if existing == names and all((report / name).is_file()
+                                         and (report / name).read_bytes() == (pending / name).read_bytes()
+                                         for name in names):
+                return report
+            archive = out / f"report-previous-{time.time_ns()}"
+            report.rename(archive)
+            try:
+                pending.rename(report)
+            except OSError:
+                archive.rename(report)
+                raise
+        else:
+            pending.rename(report)
+        return report
+
+
+def print_comparison(report, mode):
+    with (report / "case-results.csv").open(newline="") as data:
+        cases = {}
+        for row in csv.DictReader(data):
+            cases.setdefault(row["case"], {})[row["backend"]] = row
+
+    def cell(row):
+        if row is None or not row["median_ns"] or int(row["failed_runs"]):
+            return "invalid"
+        latency = f"{float(row['median_ns']) / 1_000_000:,.2f}"
+        if row["backend"] == "openblas":
+            return latency
+        speedup = f"{float(row['median_speedup']):.2f}x" if row["median_speedup"] else "n/a"
+        return f"{latency} ({speedup}, {row['actual']})"
+
+    backends = BACKENDS[mode]
+    rows = [["Case", "OpenBLAS", *(backend.capitalize() for backend in backends[1:])]]
+    for case, entries in cases.items():
+        rows.append([case, *(cell(entries.get(backend)) for backend in backends)])
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    print("\nMedian latency in ms (speedup vs OpenBLAS, actual route). Values above 1x favor Rust.")
+    for label, *values in rows:
+        columns = [label.ljust(widths[0]), *(value.rjust(width) for value, width in zip(values, widths[1:]))]
+        print("  ".join(columns))
+
+
 def run(args):
-    out = args.out.resolve()
-    shared, env = environment(args.openblas_dir.resolve())
+    # A library probe can initialize OpenBLAS in this process before timing starts.
+    for name in WORKER_ENV:
+        os.environ[name] = "1"
+    shared, env = environment(resolve_openblas(args))
+    print(f"Comparing {', '.join(BACKENDS[args.mode])} using {shared}", flush=True)
+    if args.out is None:
+        results = REPO / "target" / "benchmarks"
+        results.mkdir(parents=True, exist_ok=True)
+        out = Path(mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=results))
+    else:
+        out = args.out.resolve()
     if args.resume:
         previous = json.loads((out / "plan.json").read_text())
     else:
         previous = None
-        out.mkdir(parents=True, exist_ok=False)
-    for name in ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS"):
+        if args.out is not None:
+            out.mkdir(parents=True, exist_ok=False)
+    for name in WORKER_ENV:
         env[name] = str(args.threads)
-    binary = build(out, args.mode, args.scaling, env)
-    common = ["--tier", args.tier, "--seed", str(args.seed), "--timing", args.timing,
-              "--threads", str(args.threads)]
+    features = build_features(args.mode, args.scaling)
+    binary = build(out, features, env)
+    common = ["--seed", str(args.seed), "--threads", str(args.threads),
+              "--sample-ms", str(args.sample_ms), "--rounds", str(args.rounds)]
     for backend in BACKENDS[args.mode]:
         common.extend(("--backend", backend))
-    if args.seconds is not None:
-        common.extend(("--seconds", str(args.seconds)))
-    if args.sample_ms is not None:
-        common.extend(("--sample-ms", str(args.sample_ms)))
-    if args.rounds is not None:
-        common.extend(("--rounds", str(args.rounds)))
+    if args.all_sizes:
+        common.append("--all-sizes")
     if args.scaling:
         common.append("--scaling")
     cases = selected_cases(binary, common, args, env)
@@ -124,13 +293,23 @@ def run(args):
     env["BLAS_COMPARE_OPENBLAS_SHA256"] = digest
     first_order_seed = args.seed if args.order_start is None else args.order_start
     plan = {
-        "arguments": common, "cases": cases, "repeats": args.repeats, "margin_percent": args.margin_percent,
+        "workload": "onemkl-2026.2", "arguments": common, "cases": cases, "repeats": args.repeats, "margin_percent": args.margin_percent,
         "openblas_sha256": digest, "benchmark_sha256": sha256(binary.read_bytes()).hexdigest(),
         "openblas_coretype_override": env.get("OPENBLAS_CORETYPE"),
         "first_order_seed": first_order_seed,
     }
-    if previous is not None and previous != plan:
-        raise ValueError("the saved plan differs in cases, binaries, or timing parameters")
+    provenance = {
+        "revision": command_info(["git", "rev-parse", "HEAD"]),
+        "rustc": command_info(["rustc", "--version"]),
+        "cargo_features": features,
+    }
+    if previous is not None:
+        # Plans made before provenance was recorded can still be resumed.
+        plan.update({key: value for key, value in provenance.items() if key in previous})
+        if previous != plan:
+            raise ValueError("the saved plan differs in cases, binaries, provenance, or timing parameters")
+    else:
+        plan.update(provenance)
     temporary_plan = out / "plan.json.tmp"
     temporary_plan.write_text(json.dumps(plan, indent=2) + "\n")
     temporary_plan.replace(out / "plan.json")
@@ -151,6 +330,7 @@ def run(args):
         return
 
     runs = []
+    invalid = 0
     for repeat in range(args.repeats):
         path = out / f"run-{repeat + 1:02}"
         order_seed = (first_order_seed + repeat) % (2**64)
@@ -160,42 +340,48 @@ def run(args):
                 path.rename(out / f"{path.name}-interrupted-{time.time_ns()}")
             print(f"Timing process {repeat + 1}/{args.repeats}", flush=True)
             command_line = [*command, "--order-seed", str(order_seed), "--out", str(path)]
-            subprocess.run(command_line, cwd=REPO, env=env, check=True)
+            result = subprocess.run(command_line, cwd=REPO, env=env)
+            info = metadata(path)
+            completed_with_failures = (
+                result.returncode == 1 and info.get("status") == "complete"
+                and int(info.get("invalid_case_backend_pairs", "0")) > 0
+            )
+            if result.returncode and not completed_with_failures:
+                result.check_returncode()
         info = metadata(path)
         if (info.get("status") != "complete" or info.get("openblas_sha256") != digest
                 or info.get("benchmark_sha256") != plan["benchmark_sha256"]
                 or info.get("order_seed") != str(order_seed)
                 or sorted((path / "cases.txt").read_text().splitlines()) != cases):
             raise ValueError(f"{path} does not match the plan or used a different OpenBLAS library")
+        invalid += int(info["invalid_case_backend_pairs"])
 
-    report = out / "report"
-    outputs = ("wins-losses.csv", "routine-screen.csv", "routine-summary.csv", "sample-evidence.csv", "report.md")
-    if not all((report / name).is_file() for name in outputs):
-        if report.exists():
-            report.rename(out / f"report-interrupted-{time.time_ns()}")
-        subprocess.run([sys.executable, str(HERE / "report-blas-comparison.py"), "--out", str(report),
-                        "--margin-percent", str(args.margin_percent), *map(str, runs)], cwd=REPO, check=True)
-    print(report / "report.md", flush=True)
+    report = write_report(out, runs)
+    print_comparison(report, args.mode)
+    comparison = runs[0] / "comparison.csv" if len(runs) == 1 else report / "case-results.csv"
+    print(f"\nComparison CSV saved to {comparison}")
+    print(f"Report saved to {report / 'report.md'}", flush=True)
+    if invalid:
+        raise ValueError(f"{invalid} case/backend validation failures. See {report / 'report.md'}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--openblas-dir", type=Path, required=True, help="LP64 OpenBLAS with LAPACKE")
-    parser.add_argument("--out", type=Path, required=True, help="new result directory or saved plan with --resume")
-    parser.add_argument("--mode", choices=BACKENDS, default="portable")
-    parser.add_argument("--tier", choices=("small", "medium", "large"), default="large")
+    parser.add_argument("--openblas-dir", type=Path, help="use an LP64 OpenBLAS with LAPACKE instead of the cached build")
+    parser.add_argument("--out", type=Path, help="results directory (default: a new directory in target/benchmarks)")
+    parser.add_argument("--mode", choices=("auto", *BACKENDS), default="portable", help="choose Rust arms, or auto-detect acceleration")
+    parser.add_argument("--quick", action="store_true", help="default to just the 2,000-square cases")
+    parser.add_argument("--full", dest="quick", action="store_false", help="default to all 21 cases through order 8,000")
+    parser.add_argument("--all-sizes", action="store_true", help="include every published chart size")
     parser.add_argument("--suite", choices=SUITES, action="append", default=[])
     parser.add_argument("--case", action="append", default=[], help="keep a case containing this text")
     parser.add_argument("--case-id", action="append", default=[], help="keep this exact case ID")
     parser.add_argument("--case-file", type=Path, help="freeze the comparison to these exact IDs, one per line")
-    sampling = parser.add_mutually_exclusive_group()
-    sampling.add_argument("--seconds", type=positive, help="adaptive wall-time target per process")
-    sampling.add_argument("--sample-ms", type=positive, help="minimum measured milliseconds per backend per round")
-    parser.add_argument("--rounds", type=positive, help="rounds per case in each process")
-    parser.add_argument("--repeats", type=positive, default=8, help="independent processes (default: 8)")
+    parser.add_argument("--sample-ms", type=positive, default=250, help="minimum measured ms for each chart case round")
+    parser.add_argument("--rounds", type=positive, default=3, help="rounds per case in each process")
+    parser.add_argument("--repeats", type=positive, default=1, help="independent processes (default: 1)")
     parser.add_argument("--seed", type=int, default=20261212)
     parser.add_argument("--order-start", type=int, help="first case-order seed, independent of the fixture seed")
-    parser.add_argument("--timing", choices=("routine", "include-reset"), default="routine")
     parser.add_argument("--threads", type=positive, default=1)
     parser.add_argument("--scaling", action="store_true", help="select the real GEMM CPU scaling cases")
     parser.add_argument("--margin-percent", type=float, default=5)
@@ -204,13 +390,17 @@ def main():
     actions.add_argument("--plan", action="store_true", help="build and list cases without timing")
     actions.add_argument("--validate-only", action="store_true", help="check numerical results without timing")
     args = parser.parse_args()
+    if args.mode == "auto":
+        args.mode = automatic_mode(args.scaling)
     if not 0 <= args.seed < 2**64 or not 0 <= args.margin_percent < 100:
         parser.error("seed must fit in u64 and margin-percent must be in [0, 100)")
     if args.order_start is not None and not 0 <= args.order_start < 2**64:
         parser.error("order-start must fit in u64")
     if args.case_file and (args.case or args.case_id):
         parser.error("--case-file cannot be combined with --case or --case-id")
-    if args.scaling and args.mode in ("all", "metal"):
+    if args.resume and args.out is None:
+        parser.error("--resume requires --out pointing to the original results directory")
+    if args.scaling and "metal" in BACKENDS[args.mode]:
         parser.error("--scaling requires --mode portable or native")
     if args.threads != 1 and not args.scaling:
         parser.error("multiple workers require --scaling")

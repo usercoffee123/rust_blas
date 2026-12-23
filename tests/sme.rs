@@ -38,6 +38,34 @@ fn transposed_f32_overwrite_preserves_padded_output() {
 }
 
 #[test]
+fn deep_sgemm_uses_sme_for_scaled_output() {
+    if Sme::detect().is_none() {
+        return;
+    }
+    let (m, n, k) = (1537, 128, 3072);
+    let a = vec![1.0_f32; m * k];
+    let b = vec![2.; k * n];
+    let mut c = vec![3.; m * n];
+    let options = GemmOptions {
+        alpha: 0.5,
+        beta: 2.,
+        ..Default::default()
+    };
+    assert_eq!(
+        GemmWorkspace::new()
+            .mul_mat_into_with(
+                MatrixRef::new(&a, m, k).unwrap(),
+                MatrixRef::new(&b, k, n).unwrap(),
+                MatrixMut::new(&mut c, m, n).unwrap(),
+                options,
+            )
+            .unwrap(),
+        GemmBackend::Sme
+    );
+    assert!(c.iter().all(|&x| x == k as f32 + 6.));
+}
+
+#[test]
 fn checked_sme_multiply() {
     let Some(sme) = Sme::detect() else {
         assert!(

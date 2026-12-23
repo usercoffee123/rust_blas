@@ -6,9 +6,13 @@ use crate::{
 
 use super::{
     check_pivot_length, check_solve_shapes, gemm_or_default, report_block_backend,
-    resize_workspace, solve_triangle, solve_triangle_with_workspace, swap_rows, LapackError,
-    LapackScalar,
+    resize_workspace, solve_triangle_with_workspace, swap_rows, LapackError, LapackScalar,
 };
+
+const BLOCK: usize = 64;
+const NATIVE_INNER_BLOCK: usize = 32;
+const NATIVE_OUTER_BLOCK: usize = 256;
+const LARGE_NATIVE_OUTER_BLOCK: usize = 384;
 
 /// Factors a general `m × n` matrix in place using partial row pivoting.
 ///
@@ -30,7 +34,6 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_pivot_length(a.rows().min(a.cols()), pivots.len())?;
-    const BLOCK: usize = 64;
     let depth = pivots.len();
     if depth < 3 * BLOCK {
         let cols = a.cols();
@@ -38,34 +41,67 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     }
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
-    let block = if depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme() {
-        32
+    let native = depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme();
+    // Deeper updates reduce traffic through a large trailing matrix. Keep
+    // the inner pivot panels narrow so their searches and updates stay local.
+    let outer_block = if depth >= 8 * LARGE_NATIVE_OUTER_BLOCK {
+        LARGE_NATIVE_OUTER_BLOCK
     } else {
-        BLOCK
+        NATIVE_OUTER_BLOCK
     };
+    let mut inner = Vec::new();
+    let use_wide_panel = native
+        && depth >= 4 * NATIVE_OUTER_BLOCK
+        && a.rows()
+            .checked_mul(NATIVE_INNER_BLOCK)
+            .is_some_and(|count| resize_workspace(&mut inner, count, T::zero()).is_ok());
+    let mut block = if native { NATIVE_INNER_BLOCK } else { BLOCK };
+    if use_wide_panel {
+        if a.rows()
+            .checked_mul(outer_block)
+            .is_some_and(|count| resize_workspace(panel, count, T::zero()).is_ok())
+        {
+            block = outer_block;
+        } else {
+            inner.clear();
+        }
+    }
     let count = a.rows().checked_mul(block).unwrap_or(0);
     if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
         let cols = a.cols();
         return factor_lu_panel(&mut a, pivots, 0, cols);
     }
     let mut blocks = BlockGemm::new(Some(gemm));
+    let result = factor_lu_blocks(&mut a, pivots, panel, &mut inner, block, &mut blocks);
+    report_block_backend(&blocks);
+    result
+}
+
+fn factor_lu_blocks<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    panel: &mut [T],
+    inner: &mut [T],
+    block: usize,
+    blocks: &mut BlockGemm<'_>,
+) -> Result<(), LapackError> {
+    let depth = pivots.len();
     let mut first_zero = None;
     for (group, swaps) in pivots.chunks_mut(block).enumerate() {
         let start = group * block;
         let end = start + swaps.len();
-        let result = if end == depth {
+        let result = if end == depth && inner.is_empty() {
             let cols = a.cols();
-            factor_lu_panel(&mut a, swaps, start, cols)
+            factor_lu_panel(a, swaps, start, cols)
         } else {
-            let result = factor_packed_lu_panel(&mut a, swaps, panel, start, end);
-            update_lu_trailing(&mut a, panel, start, end, &mut blocks)?;
+            let result = factor_packed_lu_panel(a, swaps, panel, inner, start, end, blocks);
+            update_lu_trailing(a, panel, start, end, blocks);
             result
         };
         if let Err(error) = result {
             first_zero.get_or_insert(error);
         }
     }
-    report_block_backend(&blocks);
     first_zero.map_or(Ok(()), Err)
 }
 
@@ -75,8 +111,10 @@ fn factor_packed_lu_panel<T: LapackScalar>(
     a: &mut MatrixMut<'_, T>,
     pivots: &mut [usize],
     panel: &mut [T],
+    inner: &mut [T],
     start: usize,
     end: usize,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let width = end - start;
     let rows = a.rows() - start;
@@ -85,7 +123,20 @@ fn factor_packed_lu_panel<T: LapackScalar>(
         packed.copy_from_slice(&a.row(start + row)[start..end]);
     }
     let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
-    let result = factor_lu_panel(&mut view, pivots, 0, width);
+    let result = if inner.is_empty() {
+        factor_lu_panel(&mut view, pivots, 0, width)
+    } else {
+        // Keep the panel factorization local while allowing a larger GEMM
+        // depth for the update of the full trailing matrix.
+        factor_lu_blocks(
+            &mut view,
+            pivots,
+            inner,
+            &mut [],
+            NATIVE_INNER_BLOCK,
+            blocks,
+        )
+    };
     for (offset, pivot) in pivots.iter_mut().enumerate() {
         *pivot += start;
         swap_rows(a, start + offset, *pivot);
@@ -152,11 +203,14 @@ fn update_lu_trailing<T: LapackScalar>(
     start: usize,
     end: usize,
     blocks: &mut BlockGemm<'_>,
-) -> Result<(), LapackError> {
+) {
     let width = end - start;
     let (rows, cols) = a.shape();
     let stride = a.row_stride();
     let trailing_cols = cols - end;
+    if trailing_cols == 0 {
+        return;
+    }
     let panel = &mut panel[..(rows - start) * width];
     let (diagonal, left) = panel.split_at(width * width);
     let diagonal = MatrixRef::new(diagonal, width, width).expect("square LU diagonal");
@@ -169,13 +223,12 @@ fn update_lu_trailing<T: LapackScalar>(
         stride,
     )
     .expect("LU upper panel within the matrix");
-    solve_triangle(
-        diagonal,
-        Transpose::None,
-        Triangle::Lower,
-        Diagonal::Unit,
-        upper,
-    )?;
+    blocks
+        .solve_lower(diagonal, Diagonal::Unit, upper)
+        .expect("LU solves a unit-triangular system of matching shape");
+    if rows == end {
+        return;
+    }
     let upper = before.as_ref().submatrix(start..end, end..cols);
     let trailing = MatrixMut::with_stride(
         &mut after.backing_slice_mut()[end..],
@@ -185,7 +238,6 @@ fn update_lu_trailing<T: LapackScalar>(
     )
     .expect("LU trailing block within the matrix");
     blocks.multiply(-T::one(), left, upper, Transpose::None, T::one(), trailing);
-    Ok(())
 }
 
 /// Solves `op(A) × X = B` using LU factors and pivots from [`getrf`].

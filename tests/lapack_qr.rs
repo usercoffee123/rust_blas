@@ -71,6 +71,54 @@ fn qr_reconstructs_and_forms_orthogonal_q_with_padding() {
     }
 }
 
+#[cfg(feature = "sme2-gemm")]
+#[test]
+fn qr_reconstructs_a_padded_native_panel_with_an_identity_reflector() {
+    let (m, n) = (1081, 1043);
+    let stride = n + 7;
+    let mut factors = vec![77.; m * stride];
+    let probe: Vec<_> = (0..n).map(|j| (j % 17) as f64 / 8. - 1.).collect();
+    let mut expected = vec![0.; m];
+    for (i, row) in factors.chunks_exact_mut(stride).enumerate() {
+        row[0] = f64::from(i == 0);
+        for (j, entry) in row[1..n].iter_mut().enumerate() {
+            *entry = fixture(i, j + 1);
+        }
+        expected[i] = row.iter().zip(&probe).map(|(&a, &x)| a * x).sum();
+    }
+
+    let mut tau = vec![0.; n];
+    geqrf(
+        MatrixMut::with_stride(&mut factors, m, n, stride).unwrap(),
+        &mut tau,
+    )
+    .unwrap();
+    assert_eq!(tau[0], 0.);
+
+    let mut projected = vec![0.; m];
+    for (i, value) in projected.iter_mut().take(n).enumerate() {
+        *value = factors[i * stride + i..i * stride + n]
+            .iter()
+            .zip(&probe[i..])
+            .map(|(&r, &x)| r * x)
+            .sum();
+    }
+    ormqr(
+        Side::Left,
+        Transpose::None,
+        MatrixRef::with_stride(&factors, m, n, stride).unwrap(),
+        &tau,
+        MatrixMut::new(&mut projected, m, 1).unwrap(),
+    )
+    .unwrap();
+    for (&actual, &reference) in projected.iter().zip(&expected) {
+        close(actual, reference);
+    }
+    assert!(factors
+        .chunks_exact(stride)
+        .all(|row| row[n..].iter().all(|&x| x == 77.)));
+}
+
 #[test]
 fn ormqr_applies_q_on_both_sides_and_in_both_orders() {
     let order = 133;

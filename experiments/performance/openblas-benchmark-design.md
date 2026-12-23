@@ -1,5 +1,8 @@
 # Benchmark design for Rust BLAS and LAPACK versus OpenBLAS
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](blas-comparison.md) is the current benchmark.
+
 Use the same benchmark suite to answer three questions. How fast is each
 routine for callers with operands already prepared? What speed does a caller
 see when allocation, layout changes, and accelerator staging matter? How does
@@ -10,6 +13,24 @@ single-thread and multithread comparisons. Netlib's timing suite exercises
 all three ways to make one GEMM dimension short, which occurs in blocked
 factorizations. These give us a common workload vocabulary for the comparison.
 [OpenBLAS CI fixtures](https://github.com/OpenMathLib/OpenBLAS/blob/develop/benchmark/pybench/benchmarks/bench_blas.py) · [BLIS small GEMM](https://github.com/flame/blis/blob/master/docs/PerformanceSmall.md) · [BLIS performance comparisons](https://github.com/flame/blis/blob/master/docs/Performance.md) · [Netlib BLAS timing](https://netlib.org/lapack/lawn81/node29.html)
+
+## Published methods and how the suite uses them
+
+| Project | Published practice | Application here |
+| --- | --- | --- |
+| Intel oneMKL | Its GEMM timing exercise initializes aligned data, warms up with an untimed call, and times a loop long enough to amortize clock overhead. Its Xeon performance charts sweep dimensions and worker counts and disclose the host and library build. | Batch warmed calls and publish shape and worker curves with actual timing scope, layout, and build. Keep Intel Xeon numbers as methodology and platform context. [GEMM timing example](https://www.intel.com/content/www/us/en/developer/articles/technical/a-simple-example-to-measure-the-performance-of-an-intel-mkl-function.html) · [Xeon benchmark configuration](https://www.intel.com/content/www/us/en/developer/articles/technical/performance-benchmarks-onemkl-on-xeon-processors.html) |
+| OpenBLAS | Parameterized CI checks use small sets of typed operations, and scheduled ASV tests track version-to-version changes. | Use the frozen smoke manifest for quick coverage and the broad inventory for exploration. Pair the release or development library identified in the saved plan on the same Mac. [CI fixtures](https://github.com/OpenMathLib/OpenBLAS/blob/develop/benchmark/pybench/benchmarks/bench_blas.py) · [Scheduled benchmark suite](https://github.com/OpenMathLib/BLAS-Benchmarks) |
+| BLIS | Uses square, small, and rectangular GEMM series by precision, layout, and worker count. The GEMM driver restores output before timing and records its best sample. | Keep the distinct shapes and the reset scope explicit. Use paired process medians and report their variation for comparisons. [Performance documentation](https://github.com/flame/blis/blob/master/docs/PerformanceSmall.md) · [GEMM timing driver](https://github.com/flame/blis/blob/master/test/3/test_gemm.c#L230-L375) |
+| Eigen on Apple M4 | Labels cache regimes, runs repeated fixed-duration samples, checks foreground and background host load, and measures NEON and SME configurations separately. | Constrain the Mac workload, pair matching configurations, and report which Rust route actually ran. Record how host conditions were measured alongside timing data. [SME campaign](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-sme/) · [NEON campaign](https://libeigen.gitlab.io/benchmarks/2026-09-apple-m4-blas-lapack-neon/) |
+| Netlib LAPACK | Times routine and complete-driver workloads. Its BLAS coverage includes each short GEMM dimension used by blocked factorizations. The eigensystem timings distinguish values and vector jobs. | Keep decomposition, prepared solves, and factor-and-solve workflows visible. Preserve numerical jobs and condition controls in case IDs. [BLAS timing](https://netlib.org/lapack/lawn81/node29.html) · [LAPACK driver timing](https://netlib.org/lapack/lug/node71.html) |
+
+The paired runner has three measurement presets by manifest or inventory. Use
+the [smoke cases](blas-smoke-cases.txt) to test the runner, tiers to explore
+crossover and shape effects, and the [claim panel](blas-claim-cases.txt) for
+fixed-plan confirmation. Keep the Reference BLAS and LAPACK tests as
+correctness checks. Keep the focused parity, Metal, thread tuning, and
+`ndarray_workflow` diagnostics for work that exercises different API or timing
+contracts. [Entry points](README.md)
 
 The earlier three-tier runner used one CPU worker and timed reset copies
 on destructive calls. It paired one RHS count with each LAPACK order.
@@ -74,7 +95,7 @@ FP32 and FP64 controls, with `10^6` as a separate FP64 stress case. Validate
 ill-conditioned solves with a scaled residual and distinguish it from
 forward error. Use residuals and invariant subspaces for repeated eigenvalues
 and singular values, where individual vectors can legitimately differ.
-Publish counts for invalid, nonconvergent, and unsupported cells and preserve
+  Publish counts for invalid, nonconvergent, and unsupported cells and preserve
 those rows in the raw data. [LAPACK matrix generators](https://www.netlib.org/lapack/testing/matgen/) · [LAPACK solve residual test](https://netlib.org/lapack/explore-html/d0/da5/_l_i_n_2dget02_8f_a72d2c5b04d49dc82aff39f75bd2a91c3.html)
 
 ## End-to-end workloads

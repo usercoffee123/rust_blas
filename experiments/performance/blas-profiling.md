@@ -1,5 +1,8 @@
 # Cache, TLB, and hotspot profiling on Apple M4
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](blas-comparison.md) is the current benchmark.
+
 The profiling run reuses the benchmark's fixture definitions, seed,
 one-worker limit, and four public backend paths. The historical capture
 covered 203 Large BLAS fixtures. CPU Counters replays the exact BLAS case

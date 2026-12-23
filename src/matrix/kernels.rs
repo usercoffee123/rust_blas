@@ -60,6 +60,16 @@ pub trait Scalar: Sized {
     ) -> bool {
         false
     }
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_lower_solve(
+        _workspace: &mut GemmWorkspace,
+        _a: MatrixRef<'_, Self>,
+        _diagonal: crate::Diagonal,
+        _b: &mut MatrixMut<'_, Self>,
+        _transposed: bool,
+    ) -> bool {
+        false
+    }
     const TILED_TRIANGULAR_LEFT: bool = false;
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline(always)]
@@ -194,6 +204,16 @@ impl Scalar for f32 {
 }
 
 impl Scalar for f64 {
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_lower_solve(
+        workspace: &mut GemmWorkspace,
+        a: MatrixRef<'_, Self>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, Self>,
+        transposed: bool,
+    ) -> bool {
+        workspace.try_d_lower_solve(a, diagonal, b, transposed)
+    }
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::axpy_f64(alpha, x, y);
     }

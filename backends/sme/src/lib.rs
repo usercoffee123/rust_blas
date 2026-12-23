@@ -130,6 +130,28 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
+    fn blas_sme2_dtrsm_lower(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        b: *mut f64,
+        ldb: usize,
+        left: *mut f64,
+        right: *mut f64,
+        unit: std::ffi::c_int,
+        transposed: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn blas_sme2_dsyrk_lower_subtract(
+        n: usize,
+        k: usize,
+        a: *const f64,
+        lda: usize,
+        c: *mut f64,
+        ldc: usize,
+        left: *mut f64,
+        right: *mut f64,
+    ) -> std::ffi::c_int;
     fn blas_rust_ssyrk(
         n: usize,
         k: usize,
@@ -213,6 +235,26 @@ extern "C" {
         tb: std::ffi::c_int,
         pack_b: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    fn blas_sme2_dgemm_blocked(
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: *const f64,
+        b: *const f64,
+        beta: f64,
+        c: *mut f64,
+        a_scratch: *mut f64,
+        b_scratch: *mut f64,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        ta: std::ffi::c_int,
+        tb: std::ffi::c_int,
+        row_block: usize,
+        col_block: usize,
+        depth_block: usize,
+    ) -> std::ffi::c_int;
 }
 
 /// An operand or scratch buffer does not match the requested dimensions.
@@ -230,6 +272,24 @@ const TILE: usize = 32;
 const GROUP_MIN: usize = 1536;
 const DEFAULT_B_SCRATCH: usize = 2 * 1024 * 1024; // floats (8 MiB)
 const MAX_GROUP_COLUMNS: usize = 1024;
+
+#[cfg(feature = "sme2-gemm")]
+const F64_BLOCK_ROWS: usize = 384;
+#[cfg(feature = "sme2-gemm")]
+const F64_BLOCK_COLS: usize = 1024;
+#[cfg(feature = "sme2-gemm")]
+const F64_BLOCK_DEPTH: usize = 1024;
+
+#[cfg(feature = "sme2-gemm")]
+fn matrix_fits(rows: usize, cols: usize, stride: usize, len: usize) -> bool {
+    rows == 0
+        || cols == 0
+        || (stride >= cols
+            && (rows - 1)
+                .checked_mul(stride)
+                .and_then(|i| i.checked_add(cols))
+                .is_some_and(|end| end <= len))
+}
 
 /// A handle to the optional Arm SME backend.
 #[derive(Clone)]
@@ -639,6 +699,104 @@ impl Sme {
         )
     }
 
+    /// Solves a lower triangular FP64 system in place.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dtrsm_lower(
+        &self,
+        m: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        b: &mut [f64],
+        ldb: usize,
+        left: &mut [f64],
+        right: &mut [f64],
+        unit: bool,
+        transposed: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        if m == 0 || n == 0 || m > 512 || !self.dgemm {
+            return Ok(false);
+        }
+        let (rows, cols) = if transposed { (n, m) } else { (m, n) };
+        if !matrix_fits(m, m, lda, a.len())
+            || !matrix_fits(rows, cols, ldb, b.len())
+            || m.div_ceil(8) * 8 * m > left.len()
+            || m * 64 > right.len()
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The checked lengths cover every packed and strided access.
+        // Output and scratch are disjoint and the OS enabled FP64 ZA.
+        return Ok(unsafe {
+            blas_sme2_dtrsm_lower(
+                m,
+                n,
+                a.as_ptr(),
+                lda,
+                b.as_mut_ptr(),
+                ldb,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                unit.into(),
+                transposed.into(),
+            )
+        } != 0);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = unit;
+            Ok(false)
+        }
+    }
+
+    /// Subtracts `A A^T` from the stored lower triangle of `C`.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dsyrk_lower_subtract(
+        &self,
+        n: usize,
+        k: usize,
+        a: &[f64],
+        lda: usize,
+        c: &mut [f64],
+        ldc: usize,
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> Result<bool, ShapeMismatch> {
+        if n == 0 || k == 0 || !self.dgemm {
+            return Ok(false);
+        }
+        if !matrix_fits(n, k, lda, a.len())
+            || !matrix_fits(n, n, ldc, c.len())
+            || !n
+                .div_ceil(8)
+                .checked_mul(8)
+                .and_then(|rows| rows.checked_mul(k))
+                .is_some_and(|len| len <= left.len())
+            || !k.checked_mul(64).is_some_and(|len| len <= right.len())
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The checked spans and packed lengths cover all accesses.
+        // Writable storage is exclusively borrowed and the OS enabled FP64 ZA.
+        return Ok(unsafe {
+            blas_sme2_dsyrk_lower_subtract(
+                n,
+                k,
+                a.as_ptr(),
+                lda,
+                c.as_mut_ptr(),
+                ldc,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+            )
+        } != 0);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Ok(false)
+    }
+
     /// Recommended FP64 RHS panel storage, in elements.
     #[cfg(feature = "sme2-gemm")]
     pub fn recommended_f64_b_scratch_len(
@@ -664,6 +822,95 @@ impl Sme {
         n >= 32 && k >= 1024 && (wide_stride || deep_8k_stride)
     }
 
+    /// Scratch for the blocked FP64 GEMM, including room to handle partial
+    /// row and column tiles. The lengths are measured in FP64 elements.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn blocked_f64_scratch_lengths(
+        m: usize,
+        n: usize,
+        k: usize,
+        transpose_b: bool,
+    ) -> Option<(usize, usize)> {
+        let depth = k.min(F64_BLOCK_DEPTH);
+        let mut left = m.min(F64_BLOCK_ROWS) * depth;
+        let mut right = n.min(F64_BLOCK_COLS) * depth;
+        if m % 16 != 0 || n % 32 != 0 {
+            left = left.max(k.checked_mul(m.min(16))?);
+            if transpose_b {
+                right = right.max(k.checked_mul(n.min(32))?);
+            }
+        }
+        Some((left, right))
+    }
+
+    /// Tries the blocked FP64 GEMM on checked row-major views. The supported
+    /// options overwrite C with AB or accumulate ±AB into C.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dgemm_blocked(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f64,
+        a: &[f64],
+        b: &[f64],
+        beta: f64,
+        c: &mut [f64],
+        a_scratch: &mut [f64],
+        b_scratch: &mut [f64],
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        ta: bool,
+        tb: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let (ar, ac) = if ta { (k, m) } else { (m, k) };
+        let (br, bc) = if tb { (n, k) } else { (k, n) };
+        let (alen, blen) = Self::blocked_f64_scratch_lengths(m, n, k, tb).ok_or(ShapeMismatch)?;
+        if !matrix_fits(ar, ac, lda, a.len())
+            || !matrix_fits(br, bc, ldb, b.len())
+            || !matrix_fits(m, n, ldc, c.len())
+            || a_scratch.len() < alen
+            || b_scratch.len() < blen
+        {
+            return Err(ShapeMismatch);
+        }
+        let supported_options =
+            (alpha == 1. && beta == 0.) || ((alpha == 1. || alpha == -1.) && beta == 1.);
+        if !self.dgemm || m.min(n).min(k) < 32 || !supported_options {
+            return Ok(false);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: Span and scratch checks cover every packed block and the
+        // fringe. Tile-aligned blocks match the native layout and the OS
+        // confirmed FP64 ZA support. Writable buffers are exclusive.
+        return Ok(unsafe {
+            blas_sme2_dgemm_blocked(
+                m,
+                n,
+                k,
+                alpha,
+                a.as_ptr(),
+                b.as_ptr(),
+                beta,
+                c.as_mut_ptr(),
+                a_scratch.as_mut_ptr(),
+                b_scratch.as_mut_ptr(),
+                lda,
+                ldb,
+                ldc,
+                ta.into(),
+                tb.into(),
+                F64_BLOCK_ROWS,
+                F64_BLOCK_COLS,
+                F64_BLOCK_DEPTH,
+            ) != 0
+        });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Ok(false)
+    }
+
     /// Tries FP64 GEMM on checked row-major storage with optional transposition.
     /// Transposed B requires a reusable K-by-min(N, 32) panel. Supplying
     /// that much scratch also enables packing wide-stride untransposed B.
@@ -687,20 +934,11 @@ impl Sme {
         ta: bool,
         tb: bool,
     ) -> Result<bool, ShapeMismatch> {
-        let fits = |rows: usize, cols: usize, stride: usize, len: usize| {
-            rows == 0
-                || cols == 0
-                || (stride >= cols
-                    && (rows - 1)
-                        .checked_mul(stride)
-                        .and_then(|i| i.checked_add(cols))
-                        .is_some_and(|end| end <= len))
-        };
         let (ar, ac) = if ta { (k, m) } else { (m, k) };
         let (br, bc) = if tb { (n, k) } else { (k, n) };
-        if !fits(ar, ac, lda, a.len())
-            || !fits(br, bc, ldb, b.len())
-            || !fits(m, n, ldc, c.len())
+        if !matrix_fits(ar, ac, lda, a.len())
+            || !matrix_fits(br, bc, ldb, b.len())
+            || !matrix_fits(m, n, ldc, c.len())
             || m.checked_mul(k) != Some(scratch.len())
             || (tb
                 && !k

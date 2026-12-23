@@ -9,14 +9,28 @@ from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 import math
 from pathlib import Path
+import re
 from statistics import median
 
 
 BACKENDS = ("openblas", "portable", "native", "metal")
+ROUTES = {
+    "openblas": {"openblas", "openblas-lapacke"},
+    "portable": {"portable"},
+    "native": {"portable", "sme", "portable+sme", "mixed"},
+    "metal": {"portable", "sme", "portable+sme", "gpu", "mixed"},
+}
 FAILED = {"invalid", "failed", "unsupported", "nonconvergent", "error"}
-TIMINGS = {"routine", "include-reset", "end-to-end"}
+INTEL_WORKLOAD = "onemkl-2026.2"
+INTEL_EXAMPLE = "L3-sgemm-2048x2048x4096-nn-beta1-reset"
+INTEL_TIMING = "intel-100"
+TIMINGS = {"routine", "include-reset", "end-to-end", INTEL_TIMING}
+TIER_ROUNDS = {"small": 5, "medium": 7, "large": 9}
+CASE_LEVELS = {"L1": "1", "L2": "2", "L3": "3", "LAPACK": "LAPACK", "workflow": "workflow"}
+VALIDATION_HEADER = ("case", "backend", "actual", "input_variant", "output_index", "actual_value", "reference_value")
 IDENTITY_FIELDS = (
     "cpu", "hardware_model", "architecture", "os", "revision", "rustc", "rustflags", "encoded_rustflags", "benchmark_sha256", "seed",
     "openblas_config", "openblas_core", "openblas_sha256", "vendored_openblas_revision",
@@ -94,15 +108,127 @@ class Recording:
     evidence: list[tuple]
 
 
-def read_rows(path):
+@dataclass(frozen=True)
+class Plan:
+    path: Path
+    digest: str
+    arguments: list[str]
+    cases: frozenset[str]
+    backends: frozenset[str]
+    repeats: int
+    first_order_seed: int
+    margin: float
+    metadata: dict[str, str]
+    explicit_rounds: bool
+
+    def confirmation_blockers(self):
+        blockers = set()
+        if self.metadata["sample_ms"] == "0":
+            blockers.add("adaptive-sampling")
+        if not self.explicit_rounds:
+            blockers.add("no-planned-round-count")
+        if int(self.metadata["rounds"]) < 3:
+            blockers.add("fewer-than-three-rounds")
+        if self.repeats < 6:
+            blockers.add("fewer-than-six-planned-runs")
+        if self.metadata["scaling"] == "true":
+            blockers.add("scaling-study")
+        return blockers
+
+
+def read_plan(path):
+    contents = path.read_bytes()
+    plan = json.loads(contents)
+    if not isinstance(plan, dict):
+        raise ValueError(f"{path}: expected a plan object")
+    arguments = plan["arguments"]
+    cases = plan["cases"]
+    if not isinstance(arguments, list) or any(not isinstance(value, str) for value in arguments):
+        raise ValueError(f"{path}: expected a list of benchmark arguments")
+    if (not isinstance(cases, list) or not cases
+            or any(not isinstance(case, str) or "-" not in case or case.partition("-")[0] not in CASE_LEVELS for case in cases)
+            or len(set(cases)) != len(cases)):
+        raise ValueError(f"{path}: expected unique recognized case IDs")
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--tier", required=False, choices=TIER_ROUNDS)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--timing", choices=("routine", "include-reset"))
+    parser.add_argument("--threads", type=int)
+    parser.add_argument("--backend", choices=BACKENDS, action="append", default=[])
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument("--seconds", type=int)
+    sampling.add_argument("--sample-ms", type=int, default=0)
+    parser.add_argument("--rounds", type=int)
+    parser.add_argument("--scaling", action="store_true")
+    parser.add_argument("--all-sizes", action="store_true")
+    try:
+        options, extra = parser.parse_known_args(arguments)
+    except argparse.ArgumentError as error:
+        raise ValueError(f"{path}: {error}") from error
+    flags = [argument for argument in arguments if argument.startswith("--") and argument != "--backend"]
+    intel = plan.get("workload") == INTEL_WORKLOAD
+    if "workload" in plan and not intel:
+        raise ValueError(f"{path}: unknown workload")
+    if intel:
+        if options.tier or options.timing or options.seconds is not None or not options.sample_ms or not options.rounds:
+            raise ValueError(f"{path}: invalid Intel workload sampling options")
+    elif not options.tier or not options.timing or options.all_sizes:
+        raise ValueError(f"{path}: invalid archived sampling options")
+    if (extra or len(set(flags)) != len(flags)
+            or options.seed is None or not 0 <= options.seed < 2**64 or not options.threads or options.threads < 0
+            or options.sample_ms < 0 or ("--sample-ms" in flags and options.sample_ms == 0)
+            or (options.seconds is not None and options.seconds < 1)
+            or (options.rounds is not None and options.rounds < 1)
+            or (options.threads > 1 and not options.scaling)):
+        raise ValueError(f"{path}: invalid or incomplete planned benchmark arguments")
+    backends = frozenset(options.backend)
+    if len(backends) < 2 or len(backends) != len(options.backend) or "openblas" not in backends:
+        raise ValueError(f"{path}: expected OpenBLAS and at least one distinct Rust backend")
+
+    repeats = plan["repeats"]
+    order_seed = plan["first_order_seed"]
+    margin = plan["margin_percent"]
+    if (type(repeats) is not int or not 1 <= repeats <= 2**64 or type(order_seed) is not int or not 0 <= order_seed < 2**64
+            or type(margin) not in (int, float) or not 0 <= margin < 100):
+        raise ValueError(f"{path}: invalid repeat count, order seed, or margin")
+    rounds = TIER_ROUNDS[options.tier] if options.rounds is None else options.rounds
+    expected = {
+        "tier": "large" if intel else options.tier, "seed": str(options.seed),
+        "timing": "routine" if intel else options.timing, "case_count": str(len(cases)),
+        "cpu_workers_requested": str(options.threads), "openblas_threads": str(options.threads),
+        "scaling": str(options.scaling).lower(), "sample_ms": str(options.sample_ms), "rounds": str(rounds),
+        "workflow_rounds": str(min(5, rounds) if options.rounds is None else rounds),
+    }
+    if intel:
+        expected.update(workload=INTEL_WORKLOAD, all_sizes=str(options.all_sizes).lower(),
+                        intel_warmup_calls="1", intel_timed_calls="100")
+    for field in ("benchmark_sha256", "openblas_sha256"):
+        digest = plan[field]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"{path}: invalid planned {field}")
+        expected[field] = digest
+    for field in ("revision", "rustc"):
+        if plan.get(field):
+            if not isinstance(plan[field], str):
+                raise ValueError(f"{path}: invalid planned {field}")
+            expected[field] = plan[field]
+    return Plan(path, sha256(contents).hexdigest(), arguments, frozenset(cases), backends, repeats,
+                order_seed, margin / 100, expected, options.rounds is not None)
+
+
+def read_rows(path, delimiter=",", header=None):
     with path.open(newline="") as stream:
-        for line, row in enumerate(csv.DictReader(stream), 2):
+        reader = csv.DictReader(stream, delimiter=delimiter)
+        if header is not None and reader.fieldnames != list(header):
+            raise ValueError(f"{path}: unexpected CSV header")
+        for line, row in enumerate(reader, 2):
             if None in row or None in row.values():
                 raise ValueError(f"{path}:{line} has a malformed CSV row")
             yield row
 
 
-def verify_samples(path, attempts, floor):
+def verify_samples(path, attempts, floor, strict=False):
     cases = {case.name: case for case in attempts}
     samples = defaultdict(dict)
     for row in read_rows(path / "samples.csv"):
@@ -112,12 +238,19 @@ def verify_samples(path, attempts, floor):
         group = samples[case, backend]
         index = int(row["round"])
         calls, seconds, ns = int(row["calls"]), float(row["timed_seconds"]), float(row["ns_per_call"])
+        intel_example = case.scope.timing == INTEL_TIMING
         if (not attempt or attempt.status != "ok" or index in group or calls < 1 or seconds <= 0 or ns < 0
                 or not math.isclose(ns, seconds * 1e9 / calls, rel_tol=0., abs_tol=0.00051)
                 or row.get("timing", case.scope.timing) != case.scope.timing
                 or int(row.get("cpu_workers", case.scope.cpu_workers)) != case.scope.cpu_workers
-                or seconds + 1e-9 < floor):
+                or (calls != 100 if intel_example else seconds + 1e-9 < floor)):
             raise ValueError(f"{path}: invalid raw sample for {case.name} {backend}, round {index}")
+        if strict:
+            wall_seconds = float(row["wall_seconds"])
+            if (row["actual"] not in ROUTES[backend] or row["timing"] != case.scope.timing
+                    or int(row["cpu_workers"]) != case.scope.cpu_workers
+                    or not math.isfinite(wall_seconds) or wall_seconds < 0 or wall_seconds + 0.5e-6 < seconds):
+                raise ValueError(f"{path}: invalid raw evidence for {case.name} {backend}, round {index}")
         group[index] = (ns, seconds, calls, row["actual"])
     for case, group in attempts.items():
         counts = {entry.rounds for entry in group.values() if entry.status == "ok"}
@@ -137,10 +270,11 @@ def verify_samples(path, attempts, floor):
             if (not all(math.isclose(a, b, rel_tol=0., abs_tol=0.0011) for a, b in zip(expected, observed))
                     or route != attempt.route):
                 raise ValueError(f"{path}: summary and raw samples disagree for {case.name} {backend}")
-            yield (*case.fields(), backend, attempt.rounds, min(calls), min(seconds), max(seconds), floor)
+            sample_floor = 0. if case.scope.timing == INTEL_TIMING else floor
+            yield (*case.fields(), backend, attempt.rounds, min(calls), min(seconds), max(seconds), sample_floor)
 
 
-def read_recording(path):
+def read_recording(path, strict=False):
     path = path.resolve(strict=True)
     info = (path / "run.txt").read_text()
     metadata = dict(line.split("=", 1) for line in info.splitlines() if "=" in line)
@@ -149,6 +283,8 @@ def read_recording(path):
     tier = metadata.get("tier")
     if tier not in ("small", "medium", "large"):
         raise ValueError(f"{path} has an unknown tier {tier!r}")
+    if metadata.get("workload") == INTEL_WORKLOAD:
+        tier = INTEL_WORKLOAD
     protocol = "scaling" if metadata.get("scaling") == "true" else "comparison"
     workers = int(metadata.get("cpu_workers_requested", metadata.get("openblas_threads", "1")))
     if workers <= 0 or int(metadata.get("openblas_threads", workers)) != workers:
@@ -156,8 +292,10 @@ def read_recording(path):
 
     def case_for(row):
         fallback = "end-to-end" if row["level"] == "workflow" else metadata.get("timing", "include-reset")
-        timing = row.get("timing", fallback)
-        if timing not in TIMINGS or int(row.get("cpu_workers", workers)) != workers:
+        timing = row["timing"] if strict else row.get("timing", fallback)
+        row_workers = int(row["cpu_workers"] if strict else row.get("cpu_workers", workers))
+        if (timing not in TIMINGS or row_workers != workers
+                or (timing == INTEL_TIMING and (tier != INTEL_WORKLOAD or row["case"] != INTEL_EXAMPLE))):
             raise ValueError(f"{path}: incompatible timing or worker metadata for {row['case']}")
         return Case(Scope(tier, timing, protocol, workers), row["level"], row["case"])
 
@@ -198,6 +336,8 @@ def read_recording(path):
                     raise ValueError(f"{path}: comparison and summary disagree for {case.name} {backend}")
             elif latency or (not result and route):
                 raise ValueError(f"{path}: unexpected comparison result for {case.name} {backend}")
+            elif strict and result and route != "invalid":
+                raise ValueError(f"{path}: missing invalid result for {case.name} {backend}")
     if not seen or seen != attempts.keys() or len(seen) != int(metadata.get("case_count", len(seen))):
         raise ValueError(f"{path}: case inventory in the summary, comparison, and metadata differs")
     manifest = path / "cases.txt"
@@ -208,13 +348,13 @@ def read_recording(path):
     floor = int(metadata.get("sample_ms", "0")) / 1000
     if floor < 0:
         raise ValueError(f"{path}: negative timed sample floor")
-    evidence = list(verify_samples(path, attempts, floor))
+    evidence = list(verify_samples(path, attempts, floor, strict))
     digest = sha256(info.encode() + b"\0" + (path / "samples.csv").read_bytes()).hexdigest()
     return Recording(path, metadata, attempts, digest, evidence)
 
 
-def recordings(paths):
-    output = sorted((read_recording(path) for path in paths), key=lambda run: run.path)
+def recordings(paths, strict=False):
+    output = sorted((read_recording(path, strict) for path in paths), key=lambda run: run.path)
     if len({run.path for run in output}) != len(output) or len({run.digest for run in output}) != len(output):
         raise ValueError("duplicate input run or identical copy of an input run")
     if len(output) > 1 and any(not run.metadata.get("openblas_sha256") for run in output):
@@ -225,6 +365,65 @@ def recordings(paths):
         if different:
             raise ValueError(f"{run.path} has a different measurement configuration for {', '.join(different)}")
     return output
+
+
+def verify_validation(run):
+    path = run.path / "validation.tsv"
+    expected = {(case.name, backend) for case, attempts in run.attempts.items()
+                for backend, attempt in attempts.items() if attempt.status != "ok"}
+    observed = set()
+    for row in read_rows(path, delimiter="\t", header=VALIDATION_HEADER):
+        pair = row["case"], row["backend"]
+        if pair not in expected or pair in observed:
+            raise ValueError(f"{path}: unexpected or duplicate validation failure {pair}")
+        if row["actual"] and row["actual"] not in ROUTES[pair[1]]:
+            raise ValueError(f"{path}: unknown validation route for {pair}")
+        observed.add(pair)
+    if observed != expected or run.metadata.get("invalid_case_backend_pairs") != str(len(observed)):
+        raise ValueError(f"{path}: validation failures disagree with the measured arms or run metadata")
+
+
+def verify_plan(plan, runs):
+    if len(runs) != plan.repeats:
+        raise ValueError(f"{plan.path}: expected {plan.repeats} planned runs, got {len(runs)}")
+    remaining_seeds = {str((plan.first_order_seed + index) % 2**64) for index in range(plan.repeats)}
+    exact_rounds = plan.explicit_rounds or plan.metadata["sample_ms"] != "0"
+    for run in runs:
+        metadata = run.metadata
+        for name, expected in plan.metadata.items():
+            if metadata.get(name) != expected:
+                raise ValueError(f"{run.path}: {name} differs from the saved plan")
+        order = metadata.get("order_seed")
+        if order not in remaining_seeds:
+            raise ValueError(f"{run.path}: repeated or unplanned case-order seed {order!r}")
+        remaining_seeds.remove(order)
+        arguments = json.loads(metadata["arguments"])
+        if not isinstance(arguments, list) or arguments[:len(plan.arguments)] != plan.arguments:
+            raise ValueError(f"{run.path}: executed arguments differ from the saved plan")
+        tail = arguments[len(plan.arguments):]
+        if (len(tail) != 6 or tail[::2] != ["--case-file", "--order-seed", "--out"] or tail[3] != order
+                or any(not isinstance(value, str) or not value for value in (tail[1], tail[5]))):
+            raise ValueError(f"{run.path}: missing case manifest, order seed, or output directory in executed arguments")
+        if {case.name for case in run.attempts} != plan.cases:
+            raise ValueError(f"{run.path}: measured case list differs from the saved plan")
+        for case, attempts in run.attempts.items():
+            level = CASE_LEVELS[case.name.partition("-")[0]]
+            if plan.metadata.get("workload") == INTEL_WORKLOAD and case.name == INTEL_EXAMPLE:
+                timing = INTEL_TIMING
+            else:
+                timing = "end-to-end" if level == "workflow" else plan.metadata["timing"]
+            if case.level != level or case.scope.timing != timing:
+                raise ValueError(f"{run.path}: measurement scope differs from the plan for {case.name}")
+            if attempts.keys() != plan.backends:
+                raise ValueError(f"{run.path}: arms differ from the plan for {case.name}")
+            rounds = int(plan.metadata["workflow_rounds" if level == "workflow" else "rounds"])
+            for backend, attempt in attempts.items():
+                if attempt.status != "ok":
+                    continue
+                if (attempt.route not in ROUTES[backend] or attempt.rounds > rounds
+                        or (exact_rounds and attempt.rounds != rounds)):
+                    raise ValueError(f"{run.path}: route or round count differs from the plan for {case.name} {backend}")
+        verify_validation(run)
 
 
 def confirmation_notes(runs):
@@ -388,13 +587,24 @@ def performance_profiles(all_cases):
 
 
 def execution(row):
-    if row.routes == ("gpu",):
+    if row.backend == "openblas" and len(row.routes) == 1:
+        return row.routes[0]
+    if row.backend == "metal" and row.routes == ("gpu",):
         return "metal-gpu"
     if row.routes == ("portable",):
         return "portable-cpu" if row.backend == "portable" else "portable-cpu-fallback"
-    if row.routes and set(row.routes) <= {"sme", "portable+sme"}:
-        return "sme-cpu" if row.backend == "native" else "sme-cpu-fallback"
+    if row.routes in (("sme",), ("portable+sme",)):
+        route = row.routes[0] + "-cpu"
+        return route if row.backend == "native" else route + "-fallback"
     return "mixed" if row.routes else "unavailable"
+
+
+def comparison_kind(case):
+    if "-vs-" in case.name:
+        return "alternate-algorithm"
+    if case.name.endswith("-reuse-b"):
+        return "prepared-rhs-steady-state"
+    return "matched-operation"
 
 
 VERDICT_FIELDS = (*CASE_HEADER, "routine", "backend", "execution", "comparison", "verdict", "paired_runs",
@@ -403,7 +613,7 @@ VERDICT_FIELDS = (*CASE_HEADER, "routine", "backend", "execution", "comparison",
 VERDICTS = ("rust-faster", "rust-slower", "within-margin", "inconclusive", "pilot", "mixed-route", "invalid", "unpaired")
 
 
-def verdict_rows(summary, margin, notes=None):
+def verdict_rows(summary, margin, notes=None, confirm=False):
     notes = notes or {}
     baseline = {row.case: row for row in summary if row.backend == "openblas"}
     details, tests = [], []
@@ -429,19 +639,16 @@ def verdict_rows(summary, margin, notes=None):
             verdict = "within-margin"
         else:
             verdict = "inconclusive"
-        comparison = "matched-operation"
-        if "-vs-" in row.case.name:
-            comparison = "alternate-algorithm"
-        elif row.case.name.endswith("-reuse-b"):
-            comparison = "prepared-rhs-steady-state"
         fields = row.case.name.split("-")
         routine = "-".join(fields[1:3]) if row.case.level == "workflow" else fields[1]
-        blockers = ";".join(sorted(notes.get(row.case, ())))
-        details.append(((*row.case.fields(), routine, row.backend, route, comparison, verdict, len(row.ratios),
-                         center, low, high, ";".join(row.routes)), blockers))
+        blockers = set(notes.get(row.case, ()))
+        if row.missing or (reference and reference.missing):
+            blockers.add("incomplete-pair-coverage")
+        details.append(((*row.case.fields(), routine, row.backend, route, comparison_kind(row.case), verdict,
+                         len(row.ratios), center, low, high, ";".join(row.routes)), ";".join(sorted(blockers))))
         # Count both directions and equivalence before looking at their p-values.
         # Keep invalid, mixed and missing comparisons in the family with p = 1.
-        if not blockers and verdict in ("rust-faster", "rust-slower", "within-margin", "inconclusive"):
+        if confirm and not blockers and verdict in ("rust-faster", "rust-slower", "within-margin", "inconclusive"):
             n = len(row.ratios)
             above = lambda bound: sign_pvalue(n, sum(ratio > bound for ratio in row.ratios))
             below = lambda bound: sign_pvalue(n, sum(ratio < bound for ratio in row.ratios))
@@ -472,41 +679,58 @@ def verdict_counts(verdicts, fields, verdict_field="verdict"):
         yield (*key, *(counts[verdict] for verdict in VERDICTS))
 
 
-def markdown(runs, summary, verdicts, margin):
-    text = ["# BLAS and LAPACK comparison", "", f"{len(runs)} independent timing invocations.", "",
-            "| Tier | Timing | Protocol | Workers | Family | Backend | Cases | Valid runs | Failed runs | Unpaired runs | Median paired speedup |",
-            "| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+def markdown(runs, summary, verdicts, margin, plan, blockers):
+    confirmed = not blockers
+    text = ["# BLAS and LAPACK comparison", "", f"{len(runs)} completed timing invocations.", ""]
+    if plan is not None:
+        comparisons = len(plan.cases) * (len(plan.backends) - 1)
+        text += [f"Frozen plan SHA-256 `{plan.digest}`.",
+                 f"Verified {plan.repeats} planned runs and {comparisons} registered Rust/OpenBLAS comparisons."]
+        if confirmed:
+            text.append(f"The registered Holm family contains {comparisons * 3} tests.")
+    if blockers:
+        text.append(f"Exploratory report ({', '.join(sorted(blockers))}).")
+    text += ["", "## Matched timing coverage", "",
+             "| Tier | Timing | Protocol | Workers | Family | Backend | Execution | Comparison | Cases | Valid attempts | Failed attempts | Missing attempts | Unpaired valid attempts | Paired cases | Descriptive median speedup |",
+             "| --- | --- | --- | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     groups = defaultdict(list)
+    baseline = {row.case: row for row in summary if row.backend == "openblas"}
     for row in summary:
-        groups[row.case.scope, row.case.family, row.backend].append(row)
-    for (scope, family, backend), rows in sorted(groups.items()):
+        groups[row.case.scope, row.case.family, row.backend, execution(row), comparison_kind(row.case)].append(row)
+    for (scope, family, backend, route, comparison), rows in sorted(groups.items()):
         valid = sum(len(row.times) for row in rows)
         failed = sum(sum(row.failures.values()) for row in rows)
+        missing = sum(row.missing for row in rows)
         unpaired = sum(len(row.times) - len(row.ratios) for row in rows)
-        ratios = [median(row.ratios) for row in rows if row.ratios]
+        ratios = [median(row.ratios) for row in rows
+                  if route != "mixed" and row.ratios and len(row.ratios) == len(row.times) and not row.failures
+                  and not row.missing and not baseline[row.case].failures and not baseline[row.case].missing]
         ratio = f"{median(ratios):.3f}×" if ratios else "—"
-        values = (*scope.fields(), family, backend, len(rows), valid, failed, unpaired, ratio)
+        values = (*scope.fields(), family, backend, route, comparison, len(rows), valid, failed, missing,
+                  unpaired, len(ratios), ratio)
         text.append("| " + " | ".join(map(str, values)) + " |")
 
-    text += ["", "## Familywise-confirmed wins and losses by execution route", "",
+    title = "Familywise-confirmed wins and losses" if confirmed else "Exploratory wins and losses"
+    text += ["", f"## {title} by execution route", "",
              "| Tier | Timing | Protocol | Workers | Family | Backend | Execution | Comparison | Faster | Slower | Within margin | Inconclusive | Pilot | Mixed route | Invalid | Unpaired |",
              "| --- | --- | --- | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     fields = (*SCOPE_HEADER, "family", "backend", "execution", "comparison")
-    for row in verdict_counts(verdicts, fields, "familywise_verdict"):
+    for row in verdict_counts(verdicts, fields, "familywise_verdict" if confirmed else "verdict"):
         text.append("| " + " | ".join(map(str, row)) + " |")
     text += ["", "Use `routine-screen.csv` for exploratory counts, `routine-summary.csv` for confirmed counts,",
              "and `wins-losses.csv` for the per-case screen and adjusted verdicts.",
-             f"The practical margin is ±{margin:.1%} around a speedup of 1. The per-case screen uses an exact median interval",
+             f"The practical speedup band is [{1 - margin:.6g}, {1 + margin:.6g}]. The per-case screen uses an unadjusted exact median interval",
              "with at least 95% coverage. A confirmed verdict also requires a Holm-adjusted p-value of 0.05 or less",
-             "across the faster, slower, and within-margin hypotheses for every Rust case in this report.",
-             "Confirmation uses fixed-duration, audited samples with at least three matched rounds per process",
-             "and distinct recorded case-order seeds. `sample-evidence.csv` shows the shortest timed sample",
+             "across the faster, slower, and within-margin hypotheses for every registered Rust/OpenBLAS comparison.",
+             "Confirmation requires an audited frozen plan with fixed sample sizes or time floors and at least three",
+             "matched rounds per process. `sample-evidence.csv` shows the shortest timed sample",
              "and smallest call count for each process, case, and backend.",
              "Fewer than six paired processes produce a pilot result. Mixed routes and invalid outputs",
              "are visible in their own columns. Metal GPU rows and CPU fallbacks have distinct execution labels.",
              "", "A process contributes one median latency per case and backend. A paired",
              "speedup divides the OpenBLAS median by the backend median from the same process.",
-             "Positive ratios above 1 favor the backend. Family medians give each case one vote.",
+             "Ratios above 1 favor the backend. Descriptive family medians give each eligible case one vote",
+             "and group by execution route and comparison type.",
              "Overlapping fixtures from different tiers stay in different groups.", "",
              "The CSVs report the minimum and maximum across process medians and the exact order-statistic",
              "interval when enough independent processes are available. The adjusted verdict controls claims",
@@ -522,14 +746,19 @@ def markdown(runs, summary, verdicts, margin):
     return "\n".join(text) + "\n"
 
 
-def report(out, runs, margin=0.05):
+def report(out, runs, margin=0.05, plan=None):
+    if plan is not None:
+        verify_plan(plan, runs)
+        margin = plan.margin
+    blockers = {"no-confirmation-plan"} if plan is None else plan.confirmation_blockers()
     notes = confirmation_notes(runs)
     all_cases = defaultdict(list)
     for run in runs:
         for case, attempts in run.attempts.items():
             all_cases[case].append(attempts)
+            notes[case].update(blockers)
     summary = list(summarize(all_cases))
-    verdicts = list(verdict_rows(summary, margin, notes))
+    verdicts = list(verdict_rows(summary, margin, notes, confirm=not blockers))
     out.mkdir(parents=True, exist_ok=False)
     csv_file(out / "observations.csv", ("run", "order_seed", *CASE_HEADER, "backend", "status", "actual", "median_ns",
                                          "paired_speedup_vs_openblas", "rate_unit", "rate", "prepare_us"), observations(runs))
@@ -548,19 +777,24 @@ def report(out, runs, margin=0.05):
     csv_file(out / "performance-profiles.csv", (*SCOPE_HEADER, "family", "backend", "ratio_to_fastest", "cases_within_ratio",
                                                  "fraction_within_ratio", "profile_cases", "cases_without_matched_arms", "failed_cases"),
              performance_profiles(all_cases))
-    (out / "report.md").write_text(markdown(runs, summary, verdicts, margin))
+    (out / "report.md").write_text(markdown(runs, summary, verdicts, margin, plan, blockers))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path, help="completed blas_compare result directories")
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
-    parser.add_argument("--margin-percent", type=float, default=5, help="practical speedup margin around 1 (default: 5)")
+    parser.add_argument("--plan", type=Path, help="require every run and arm from a frozen runner plan")
+    parser.add_argument("--margin-percent", type=float, help="practical speedup margin around 1 (default: 5 without a plan)")
     args = parser.parse_args()
-    if not 0 <= args.margin_percent < 100:
+    if args.margin_percent is not None and not 0 <= args.margin_percent < 100:
         parser.error("--margin-percent must be at least 0 and less than 100")
     try:
-        report(args.out, recordings(args.runs), args.margin_percent / 100)
+        plan = read_plan(args.plan) if args.plan is not None else None
+        margin = 0.05 if args.margin_percent is None else args.margin_percent / 100
+        if plan is not None and args.margin_percent is not None and margin != plan.margin:
+            raise ValueError("--margin-percent differs from the saved plan")
+        report(args.out, recordings(args.runs, strict=plan is not None), margin, plan)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
 

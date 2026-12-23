@@ -225,14 +225,15 @@ impl AppleGemm {
     }
 
     pub(super) fn supports_f32_staging(size: GemmSize, options: GemmOptions<f32>) -> bool {
-        const MAX_ELEMENTS: usize = 4 * 1024 * 1024;
+        // The packed operands may be deeper than the output. Bound output
+        // scratch independently so a deep product can still use SME.
+        const MAX_INPUT_ELEMENTS: usize = 8 * 1024 * 1024;
+        const MAX_PRODUCT_ELEMENTS: usize = 4 * 1024 * 1024;
         let GemmSize { m, n, k } = size;
         (min_dim(size) >= 128
             || (m.min(n) >= 128 && k == 64 && options.alpha == -1. && options.beta == 1.))
-            && m.saturating_mul(k)
-                .max(n.saturating_mul(k))
-                .max(m.saturating_mul(n))
-                <= MAX_ELEMENTS
+            && m.saturating_mul(k).max(n.saturating_mul(k)) <= MAX_INPUT_ELEMENTS
+            && m.saturating_mul(n) <= MAX_PRODUCT_ELEMENTS
             && options.alpha != 0.
             && options.alpha.is_finite()
             && options.beta.is_finite()
@@ -401,6 +402,46 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(super) fn try_lower_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+        transposed: bool,
+    ) -> bool {
+        let m = a.rows();
+        let (rows, n) = if transposed {
+            (b.cols(), b.rows())
+        } else {
+            b.shape()
+        };
+        if !(32..=512).contains(&m) || a.cols() != m || rows != m || n < 128 || !self.has_f64_sme()
+        {
+            return false;
+        }
+        let left = m.div_ceil(8) * 8 * m;
+        let right = m * 64;
+        let ldb = b.row_stride();
+        grow(&mut self.a_f64, left)
+            && grow(&mut self.b_f64, right)
+            && self
+                .sme
+                .try_dtrsm_lower(
+                    m,
+                    n,
+                    a.backing_slice(),
+                    a.row_stride(),
+                    b.backing_slice_mut(),
+                    ldb,
+                    &mut self.a_f64[..left],
+                    &mut self.b_f64[..right],
+                    diagonal == crate::Diagonal::Unit,
+                    transposed,
+                )
+                .unwrap_or(false)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(super) fn try_d_rank_k(
         &mut self,
         a: MatrixRef<'_, f64>,
@@ -409,7 +450,13 @@ impl AppleGemm {
     ) -> bool {
         let (n, k) = a.op_shape(options.op);
         let size = GemmSize { m: n, n, k };
-        if n >= 128
+        let packed_update = n >= 128
+            && (64..=512).contains(&k)
+            && options.op == Transpose::None
+            && options.triangle == crate::Triangle::Lower
+            && options.alpha == -1.
+            && options.beta == 1.;
+        if (!packed_update && n >= 128)
             || k > 1024
             || !self.supports_f64(size)
             || options.alpha == 0.
@@ -423,8 +470,36 @@ impl AppleGemm {
             !a.row(i)
                 .iter()
                 .fold(true, |within, x| within & (x.abs() <= bound))
-        }) || !grow(&mut self.product_f64, n * n)
-        {
+        }) {
+            return false;
+        }
+        if packed_update {
+            let Some(left) = n
+                .div_ceil(8)
+                .checked_mul(8)
+                .and_then(|rows| rows.checked_mul(k))
+            else {
+                return false;
+            };
+            let right = 64 * k;
+            let ldc = out.row_stride();
+            return grow(&mut self.a_f64, left)
+                && grow(&mut self.b_f64, right)
+                && self
+                    .sme
+                    .try_dsyrk_lower_subtract(
+                        n,
+                        k,
+                        a.backing_slice(),
+                        a.row_stride(),
+                        out.backing_slice_mut(),
+                        ldc,
+                        &mut self.a_f64[..left],
+                        &mut self.b_f64[..right],
+                    )
+                    .unwrap_or(false);
+        }
+        if !grow(&mut self.product_f64, n * n) {
             return false;
         }
         let (op_a, op_b) = if options.op == Transpose::None {
@@ -464,6 +539,17 @@ impl AppleGemm {
         self.has_f64_sme() && min_dim(size) >= 32
     }
 
+    #[cfg(feature = "sme2-gemm")]
+    fn use_blocked_f64(size: GemmSize, options: GemmOptions<f64>) -> bool {
+        let GemmSize { m, n, k } = size;
+        (m.min(n) >= 128 && k >= 3072 && options.alpha == 1. && options.beta == 0.)
+            || (m >= 64
+                && n >= 128
+                && (32..=512).contains(&k)
+                && (options.alpha == 1. || options.alpha == -1.)
+                && options.beta == 1.)
+    }
+
     #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
     pub(super) fn plan_f64(&self, size: GemmSize, limit: usize) -> Option<RowPlan> {
         self.supports_f64(size).then(|| sme_workers(size, limit))
@@ -475,7 +561,7 @@ impl AppleGemm {
         size: GemmSize,
         options: GemmOptions<f64>,
     ) -> Option<(usize, bool)> {
-        if options.alpha == 0. || !self.supports_f64(size) {
+        if options.alpha == 0. || !self.supports_f64(size) || Self::use_blocked_f64(size, options) {
             return None;
         }
         // Keep packed A within a few MiB rather than scanning the whole
@@ -513,6 +599,35 @@ impl AppleGemm {
         let GemmSize { m, n, k } = size;
         let ta = options.op_a != Transpose::None;
         let tb = options.op_b != Transpose::None;
+        if Self::use_blocked_f64(size, options) {
+            let Some((alen, blen)) = Sme::blocked_f64_scratch_lengths(m, n, k, tb) else {
+                return false;
+            };
+            if !grow(&mut self.a_f64, alen) || !grow(&mut self.b_f64, blen) {
+                return false;
+            }
+            let ldc = out.row_stride();
+            return self
+                .sme
+                .try_dgemm_blocked(
+                    m,
+                    n,
+                    k,
+                    options.alpha,
+                    a.backing_slice(),
+                    b.backing_slice(),
+                    options.beta,
+                    out.backing_slice_mut(),
+                    &mut self.a_f64[..alen],
+                    &mut self.b_f64[..blen],
+                    a.row_stride(),
+                    b.row_stride(),
+                    ldc,
+                    ta,
+                    tb,
+                )
+                .unwrap_or(false);
+        }
         let (Some(alen), Some(blen)) = (
             m.checked_mul(k),
             Sme::recommended_f64_b_scratch_len(n, k, b.row_stride(), tb),

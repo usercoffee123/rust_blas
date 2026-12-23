@@ -196,6 +196,19 @@ impl GemmWorkspace {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_d_lower_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+        transposed: bool,
+    ) -> bool {
+        self.apple
+            .as_mut()
+            .is_some_and(|apple| apple.try_lower_solve(a, diagonal, b, transposed))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_d_rank_k(
         &mut self,
         a: MatrixRef<'_, f64>,

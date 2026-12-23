@@ -1,5 +1,8 @@
 # Profiling Metal GEMM
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](../performance/blas-comparison.md) is the current benchmark.
+
 The benchmark compares complete synchronous calls. Use an untraced run for the
 CPU/Metal crossover, then trace a single backend and shape to see where time is
 spent. The trace itself can change the timing.

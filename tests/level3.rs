@@ -451,7 +451,7 @@ fn no_op_rank_update_and_empty_output_do_not_touch_data() {
 }
 
 #[cfg(feature = "reference-blas")]
-#[path = "../benches/support/level3_ffi.rs"]
+#[path = "support/level3_ffi.rs"]
 mod cblas;
 
 #[cfg(feature = "reference-blas")]

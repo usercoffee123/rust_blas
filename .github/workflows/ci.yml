@@ -37,7 +37,21 @@ jobs:
       - run: scripts/check-packaged-ndarray.sh
       - if: runner.os == 'macOS'
         run: scripts/check-packaged-ndarray.sh --features native
-      - run: cargo bench --locked --features ndarray --bench ndarray_workflow --no-run
+
+  benchmark-inventory:
+    name: Intel workload inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - run: python3 experiments/performance/test-blas-comparison-report.py
+      - run: |
+          cargo bench --locked --features openblas-bench --bench blas_compare -- --list > /tmp/local-cases.txt
+          cargo bench --locked --features openblas-bench --bench blas_compare -- --all-sizes --list > /tmp/published-cases.txt
+          test "$(wc -l < /tmp/local-cases.txt)" -eq 21
+          test "$(wc -l < /tmp/published-cases.txt)" -eq 67
 
   reference-blas:
     name: Reference BLAS tests

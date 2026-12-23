@@ -5,7 +5,7 @@ use blas_rust::{
 
 #[test]
 fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
-    for n in [129, 193, 256, 257, 517] {
+    for n in [129, 193, 256, 257, 517, 1027] {
         check_cholesky_reconstruction(n);
     }
 }
@@ -59,7 +59,7 @@ fn check_cholesky_reconstruction(n: usize) {
 
 #[test]
 fn cholesky_reports_global_failure_index_and_preserves_rhs() {
-    for (n, failure) in [(19, 5), (193, 130), (517, 130)] {
+    for (n, failure) in [(19, 5), (193, 130), (517, 130), (1031, 519)] {
         for triangle in [Triangle::Lower, Triangle::Upper] {
             let mut a = vec![0.; n * n];
             for i in 0..n {
@@ -116,4 +116,32 @@ fn packed_lu_panel_handles_odd_order_padding_and_pivots() {
                 .all(|row| row[n..].iter().all(|&value| value == 123.)));
         }
     }
+}
+
+#[test]
+fn packed_lu_panel_divides_by_subnormal_pivots_and_reports_later_singularity() {
+    let (n, stride) = (1027, 1034);
+    let mut data = vec![123.; n * stride];
+    for (i, row) in data.chunks_exact_mut(stride).enumerate() {
+        row[..n].fill(0.);
+        row[i] = 1.;
+    }
+    let tiny = f64::from_bits(1);
+    data[17 * stride + 17] = 2. * tiny;
+    data[17 * stride + 18] = 0.75;
+    data[18 * stride + 17] = tiny;
+    data[18 * stride + 18] = 1.375;
+    data[519 * stride + 519] = 0.;
+    let mut pivots = vec![usize::MAX; n];
+    let result = getrf(
+        MatrixMut::with_stride(&mut data, n, n, stride).unwrap(),
+        &mut pivots,
+    );
+    assert_eq!(result, Err(LapackError::Singular { index: 519 }));
+    assert_eq!(data[18 * stride + 17], 0.5);
+    assert_eq!(data[18 * stride + 18], 1.);
+    assert!(pivots.into_iter().eq(0..n));
+    assert!(data
+        .chunks_exact(stride)
+        .all(|row| row[n..].iter().all(|&value| value == 123.)));
 }

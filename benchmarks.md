@@ -1,5 +1,8 @@
 # Rust BLAS benchmark report
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](experiments/performance/blas-comparison.md) is the current benchmark.
+
 **December 12, 2026 · Apple M4 · Rust BLAS versus OpenBLAS**
 
 Rust covers the classic Netlib BLAS Level 1, 2, and 3 operation families. The

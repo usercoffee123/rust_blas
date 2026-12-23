@@ -1,1171 +1,249 @@
-use super::cases::{Case, Op, Precision};
+use super::cases::{Case, Routine};
 use super::fixture_data::Data;
-use super::{ffi, Backend, Context, Route, Runner};
-#[cfg(feature = "sme2-gemv")]
-use blas_rust::GemvBackend;
-use blas_rust::{
-    level2, Complex32, Complex64, Diagonal, GemmOptions, GemvOptions, MatrixMut, MatrixRef,
-    MatrixScalar, Side, Strided, StridedMut, Transpose, Triangle,
-};
-#[cfg(feature = "metal")]
-use blas_rust::{MetalGemmBackend, MetalRhs};
+use super::{ffi, Backend, Context, Route, Runner, INTEL_TIMED_CALLS, INTEL_WARMUP_CALLS};
+use blas_rust::{GemmOptions, MatrixMut, MatrixRef, MatrixScalar, Transpose};
 use std::fmt::Debug;
 use std::hint::black_box;
-use std::time::Instant;
-
-use ffi::{LEFT, NON_UNIT, NO_TRANS, ROW_MAJOR as ROW, UPPER};
-use Transpose::{ConjugateTranspose as H, None as N, Transpose as T};
-
-#[path = "compact_kernels.rs"]
-mod compact_kernels;
-#[path = "vector_kernels.rs"]
-mod vector_kernels;
-
-#[link(name = "openblas")]
-extern "C" {
-    pub fn openblas_get_corename() -> *const std::ffi::c_char;
-    pub fn openblas_get_num_threads() -> i32;
-
-    fn cblas_sgemv(
-        layout: i32,
-        op: i32,
-        m: i32,
-        n: i32,
-        alpha: f32,
-        a: *const f32,
-        lda: i32,
-        x: *const f32,
-        ix: i32,
-        beta: f32,
-        y: *mut f32,
-        iy: i32,
-    );
-    fn cblas_dgemv(
-        layout: i32,
-        op: i32,
-        m: i32,
-        n: i32,
-        alpha: f64,
-        a: *const f64,
-        lda: i32,
-        x: *const f64,
-        ix: i32,
-        beta: f64,
-        y: *mut f64,
-        iy: i32,
-    );
-    fn cblas_cgemv(
-        layout: i32,
-        op: i32,
-        m: i32,
-        n: i32,
-        alpha: *const Complex32,
-        a: *const Complex32,
-        lda: i32,
-        x: *const Complex32,
-        ix: i32,
-        beta: *const Complex32,
-        y: *mut Complex32,
-        iy: i32,
-    );
-    fn cblas_zgemv(
-        layout: i32,
-        op: i32,
-        m: i32,
-        n: i32,
-        alpha: *const Complex64,
-        a: *const Complex64,
-        lda: i32,
-        x: *const Complex64,
-        ix: i32,
-        beta: *const Complex64,
-        y: *mut Complex64,
-        iy: i32,
-    );
-    fn cblas_dsymv(
-        layout: i32,
-        uplo: i32,
-        n: i32,
-        alpha: f64,
-        a: *const f64,
-        lda: i32,
-        x: *const f64,
-        ix: i32,
-        beta: f64,
-        y: *mut f64,
-        iy: i32,
-    );
-    fn cblas_dtrsv(
-        layout: i32,
-        uplo: i32,
-        op: i32,
-        diag: i32,
-        n: i32,
-        a: *const f64,
-        lda: i32,
-        x: *mut f64,
-        ix: i32,
-    );
-    fn cblas_dtrmv(
-        layout: i32,
-        uplo: i32,
-        op: i32,
-        diag: i32,
-        n: i32,
-        a: *const f64,
-        lda: i32,
-        x: *mut f64,
-        ix: i32,
-    );
-    fn cblas_dtbsv(
-        layout: i32,
-        uplo: i32,
-        op: i32,
-        diag: i32,
-        n: i32,
-        bandwidth: i32,
-        a: *const f64,
-        lda: i32,
-        x: *mut f64,
-        ix: i32,
-    );
-    fn cblas_dger(
-        layout: i32,
-        m: i32,
-        n: i32,
-        alpha: f64,
-        x: *const f64,
-        ix: i32,
-        y: *const f64,
-        iy: i32,
-        a: *mut f64,
-        lda: i32,
-    );
-    fn cblas_zgerc(
-        layout: i32,
-        m: i32,
-        n: i32,
-        alpha: *const Complex64,
-        x: *const Complex64,
-        ix: i32,
-        y: *const Complex64,
-        iy: i32,
-        a: *mut Complex64,
-        lda: i32,
-    );
-    fn cblas_zhemv(
-        layout: i32,
-        uplo: i32,
-        n: i32,
-        alpha: *const Complex64,
-        a: *const Complex64,
-        lda: i32,
-        x: *const Complex64,
-        ix: i32,
-        beta: *const Complex64,
-        y: *mut Complex64,
-        iy: i32,
-    );
-}
-
-macro_rules! declare_gbmv {
-    ($function:ident, $scalar:ty, $coefficient:ty) => {
-        extern "C" {
-            fn $function(
-                layout: i32,
-                trans: i32,
-                m: i32,
-                n: i32,
-                kl: i32,
-                ku: i32,
-                alpha: $coefficient,
-                a: *const $scalar,
-                lda: i32,
-                x: *const $scalar,
-                ix: i32,
-                beta: $coefficient,
-                y: *mut $scalar,
-                iy: i32,
-            );
-        }
-    };
-}
-
-declare_gbmv!(cblas_sgbmv, f32, f32);
-declare_gbmv!(cblas_dgbmv, f64, f64);
-declare_gbmv!(cblas_cgbmv, Complex32, *const Complex32);
-declare_gbmv!(cblas_zgbmv, Complex64, *const Complex64);
-
-macro_rules! declare_syrk {
-    ($function:ident, $scalar:ty, $coefficient:ty) => {
-        extern "C" {
-            fn $function(
-                layout: i32,
-                uplo: i32,
-                trans: i32,
-                n: i32,
-                k: i32,
-                alpha: $coefficient,
-                a: *const $scalar,
-                lda: i32,
-                beta: $coefficient,
-                c: *mut $scalar,
-                ldc: i32,
-            );
-        }
-    };
-}
-
-declare_syrk!(cblas_ssyrk, f32, f32);
-declare_syrk!(cblas_csyrk, Complex32, *const Complex32);
-declare_syrk!(cblas_zsyrk, Complex64, *const Complex64);
-
-fn trans(op: Transpose) -> i32 {
-    match op {
-        N => NO_TRANS,
-        T => ffi::TRANS,
-        H => ffi::CONJ_TRANS,
-    }
-}
-fn shape(rows: usize, cols: usize, op: Transpose) -> (usize, usize) {
-    if op == N {
-        (rows, cols)
-    } else {
-        (cols, rows)
-    }
-}
-
-impl Data {
-    fn vec<T: Value>(&mut self, len: usize) -> Vec<T> {
-        (0..len)
-            .map(|_| T::make(self.next(), self.next()))
-            .collect()
-    }
-    fn matrix<T: Value>(&mut self, rows: usize, cols: usize, pad: usize) -> Vec<T> {
-        let mut data = self.vec::<T>(rows * (cols + pad));
-        for row in data.chunks_exact_mut(cols + pad) {
-            row[cols..].fill(T::make(-33., 15.));
-        }
-        data
-    }
-}
-
-trait Value: MatrixScalar + Copy + Debug {
-    type Prepared<'a>;
-    fn make(re: f64, im: f64) -> Self;
-    fn close(got: Self, expected: Self) -> bool;
-    fn open_gemm(call: &Product<'_, Self>, out: &mut [Self]);
-    fn open_gemv(case: &Case, options: GemvOptions<Self>, a: &[Self], x: &[Self], y: &mut [Self]);
-    fn open_gbmv(case: &Case, a: &[Self], x: &[Self], y: &mut [Self]);
-    fn open_syrk(case: &Case, a: &[Self], c: &mut [Self]);
-
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        let _ = (ctx, backend);
-        a.mul_vec_into_with(x, y, options).unwrap();
-        Route::Portable
-    }
-    fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a>;
-    fn metal(
-        call: &Product<'_, Self>,
-        ctx: &mut Context,
-        out: &mut [Self],
-        prepared: Option<&Self::Prepared<'_>>,
-    ) -> Route;
-}
 
 struct Product<'a, T> {
-    a: &'a [T],
-    b: &'a [T],
-    av: MatrixRef<'a, T>,
-    bv: MatrixRef<'a, T>,
+    a: MatrixRef<'a, T>,
+    b: MatrixRef<'a, T>,
+    a_values: &'a [T],
+    b_values: &'a [T],
     case: &'a Case,
     options: GemmOptions<T>,
 }
-impl<T: Value> Product<'_, T> {
-    fn output<'o>(&self, c: &'o mut [T]) -> MatrixMut<'o, T> {
-        MatrixMut::with_stride(c, self.case.m, self.case.n, self.case.n + self.case.pad).unwrap()
+
+trait Real: MatrixScalar + Copy + Debug + Into<f64> {
+    fn from_f64(value: f64) -> Self;
+    fn close(got: f64, expected: f64) -> bool;
+    fn openblas(product: &Product<'_, Self>, output: &mut [Self]);
+    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route;
+}
+
+macro_rules! cblas_gemm {
+    ($name:ident) => {
+        fn openblas(product: &Product<'_, Self>, output: &mut [Self]) {
+            let (m, n, k) = (
+                product.case.m as i32,
+                product.case.n as i32,
+                product.case.k as i32,
+            );
+            unsafe {
+                ffi::$name(
+                    ffi::ROW_MAJOR,
+                    ffi::NO_TRANS,
+                    ffi::NO_TRANS,
+                    m,
+                    n,
+                    k,
+                    product.options.alpha,
+                    product.a_values.as_ptr(),
+                    k,
+                    product.b_values.as_ptr(),
+                    n,
+                    product.options.beta,
+                    output.as_mut_ptr(),
+                    n,
+                );
+            }
+        }
+    };
+}
+
+impl Real for f32 {
+    fn from_f64(value: f64) -> Self {
+        value as Self
     }
-    fn cpu(&self, ctx: &mut Context, backend: Backend, c: &mut [T]) -> Route {
-        let out = self.output(c);
-        let workspace = if backend == Backend::Portable {
+
+    fn close(got: f64, expected: f64) -> bool {
+        got.is_finite()
+            && expected.is_finite()
+            && (got - expected).abs() <= 5e-4 * (1. + expected.abs())
+    }
+
+    cblas_gemm!(cblas_sgemm);
+
+    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
+        #[cfg(feature = "metal")]
+        {
+            match ctx
+                .metal
+                .mul_mat_into_with(product.a, product.b, output, product.options)
+                .unwrap()
+            {
+                blas_rust::MetalGemmBackend::Metal => Route::Gpu,
+                blas_rust::MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
+            }
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            let _ = (product, ctx, output);
+            unreachable!("Metal was not compiled in")
+        }
+    }
+}
+
+impl Real for f64 {
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+
+    fn close(got: f64, expected: f64) -> bool {
+        got.is_finite()
+            && expected.is_finite()
+            && (got - expected).abs() <= 1e-10 * (1. + expected.abs())
+    }
+
+    cblas_gemm!(cblas_dgemm);
+
+    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
+        Route::cpu(
+            ctx.native
+                .mul_mat_into_with(product.a, product.b, output, product.options)
+                .unwrap(),
+        )
+    }
+}
+
+impl<T: Real> Product<'_, T> {
+    fn call(&self, ctx: &mut Context, mode: Backend, output: &mut [T]) -> Route {
+        if mode == Backend::OpenBlas {
+            T::openblas(self, output);
+            return Route::OpenBlas;
+        }
+        let output = MatrixMut::new(output, self.case.m, self.case.n).unwrap();
+        if mode == Backend::Metal {
+            return T::metal(self, ctx, output);
+        }
+        let workspace = if mode == Backend::Portable {
             &mut ctx.portable
         } else {
             &mut ctx.native
         };
         Route::cpu(
             workspace
-                .mul_mat_into_with(self.av, self.bv, out, self.options)
+                .mul_mat_into_with(self.a, self.b, output, self.options)
                 .unwrap(),
         )
     }
+
+    fn probes(&self) -> Vec<(usize, f64)> {
+        let mut expected = Vec::new();
+        for i in (0..5).map(|i| i * (self.case.m - 1) / 4) {
+            for j in (0..5).map(|j| j * (self.case.n - 1) / 4) {
+                let total = self
+                    .a
+                    .row(i)
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &x)| x.into() * self.b.row(k)[j].into())
+                    .sum::<f64>();
+                expected.push((i * self.case.n + j, total));
+            }
+        }
+        expected
+    }
 }
 
-// Each precision uses the corresponding CBLAS ABI. Complex scalar
-// coefficients are passed by address, and Complex32/64 have C layout.
-macro_rules! open_kernels {
-    ($gemm:path, $gemv:path, $gbmv:path, $syrk:path, $arg:expr) => {
-        fn open_gemm(call: &Product<'_, Self>, c: &mut [Self]) {
-            let Product {
-                a,
-                b,
-                av,
-                bv,
-                case,
-                options,
-            } = call;
-            unsafe {
-                $gemm(
-                    ROW,
-                    trans(case.ta),
-                    trans(case.tb),
-                    case.m as i32,
-                    case.n as i32,
-                    case.k as i32,
-                    $arg(&options.alpha),
-                    a.as_ptr(),
-                    av.row_stride() as i32,
-                    b.as_ptr(),
-                    bv.row_stride() as i32,
-                    $arg(&options.beta),
-                    c.as_mut_ptr(),
-                    (case.n + case.pad) as i32,
-                );
-            }
-        }
-        fn open_gemv(
-            case: &Case,
-            options: GemvOptions<Self>,
-            a: &[Self],
-            x: &[Self],
-            y: &mut [Self],
-        ) {
-            unsafe {
-                $gemv(
-                    ROW,
-                    trans(case.ta),
-                    case.m as i32,
-                    case.n as i32,
-                    $arg(&options.alpha),
-                    a.as_ptr(),
-                    (case.n + case.pad) as i32,
-                    x.as_ptr(),
-                    case.inc as i32,
-                    $arg(&options.beta),
-                    y.as_mut_ptr(),
-                    case.inc as i32,
-                );
-            }
-        }
-        fn open_gbmv(case: &Case, a: &[Self], x: &[Self], y: &mut [Self]) {
-            let alpha = Self::one();
-            let beta = Self::zero();
-            unsafe {
-                $gbmv(
-                    ROW,
-                    trans(case.ta),
-                    case.m as i32,
-                    case.n as i32,
-                    case.k as i32,
-                    case.k as i32,
-                    $arg(&alpha),
-                    a.as_ptr(),
-                    (2 * case.k + 1 + case.pad) as i32,
-                    x.as_ptr(),
-                    1,
-                    $arg(&beta),
-                    y.as_mut_ptr(),
-                    1,
-                );
-            }
-        }
-        fn open_syrk(case: &Case, a: &[Self], c: &mut [Self]) {
-            let alpha = Self::one();
-            let beta = Self::zero();
-            unsafe {
-                $syrk(
-                    ROW,
-                    UPPER,
-                    NO_TRANS,
-                    case.m as i32,
-                    case.k as i32,
-                    $arg(&alpha),
-                    a.as_ptr(),
-                    (case.k + case.pad) as i32,
-                    $arg(&beta),
-                    c.as_mut_ptr(),
-                    (case.m + case.pad) as i32,
-                );
-            }
-        }
+fn gemm<T: Real>(runner: &mut Runner, case: &Case) {
+    let mut data = Data::new(runner.options.seed, &case.id);
+    // Keep the prior chart-case values so old and new measurements are paired.
+    let mut samples = |len| {
+        (0..len)
+            .map(|_| {
+                let value = data.next();
+                let _ = data.next();
+                T::from_f64(value)
+            })
+            .collect::<Vec<_>>()
     };
-}
-macro_rules! cpu_metal {
-    () => {
-        type Prepared<'a> = ();
-        fn prepare(_: &Context, _: MatrixRef<'_, Self>) {}
-        fn metal(
-            call: &Product<'_, Self>,
-            ctx: &mut Context,
-            out: &mut [Self],
-            _: Option<&Self::Prepared<'_>>,
-        ) -> Route {
-            call.cpu(ctx, Backend::Native, out)
-        }
-    };
-}
-impl Value for f32 {
-    #[cfg(not(feature = "metal"))]
-    cpu_metal!();
-    #[cfg(feature = "metal")]
-    type Prepared<'a> = MetalRhs<'a>;
-    fn make(re: f64, _: f64) -> Self {
-        re as Self
-    }
-    fn close(got: Self, expected: Self) -> bool {
-        got == expected || (got - expected).abs() <= 0.0005 * (1. + expected.abs())
-    }
-    open_kernels!(
-        ffi::cblas_sgemm,
-        cblas_sgemv,
-        cblas_sgbmv,
-        cblas_ssyrk,
-        |x: &f32| *x
-    );
-    #[cfg(feature = "metal")]
-    fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
-        ctx.metal.prepare_rhs(b)
-    }
-    #[cfg(feature = "sme2-gemv")]
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        if backend == Backend::Portable {
-            a.mul_vec_into_with(x, y, options).unwrap();
-            Route::Portable
-        } else {
-            match a
-                .mul_vec_into_with_sme_f32(x, y, options, ctx.sme.as_ref())
-                .unwrap()
-            {
-                GemvBackend::Sme2 => Route::Sme,
-                GemvBackend::Portable => Route::Portable,
-            }
-        }
-    }
-    #[cfg(feature = "metal")]
-    fn metal(
-        call: &Product<'_, Self>,
-        ctx: &mut Context,
-        c: &mut [Self],
-        prepared: Option<&Self::Prepared<'_>>,
-    ) -> Route {
-        let out = call.output(c);
-        let route = if let Some(b) = prepared {
-            ctx.metal
-                .mul_mat_into_with_prepared_rhs(call.av, b, out, call.options)
-        } else {
-            ctx.metal
-                .mul_mat_into_with(call.av, call.bv, out, call.options)
-        }
-        .unwrap();
-        match route {
-            MetalGemmBackend::Metal => Route::Gpu,
-            MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
-        }
-    }
-}
-impl Value for f64 {
-    fn make(re: f64, _: f64) -> Self {
-        re
-    }
-    fn close(got: Self, expected: Self) -> bool {
-        got == expected || (got - expected).abs() <= 1e-10 * (1. + expected.abs())
-    }
-    open_kernels!(
-        ffi::cblas_dgemm,
-        cblas_dgemv,
-        cblas_dgbmv,
-        ffi::cblas_dsyrk,
-        |x: &f64| *x
-    );
-    cpu_metal!();
-    #[cfg(feature = "sme2-gemv")]
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        if backend == Backend::Portable {
-            a.mul_vec_into_with(x, y, options).unwrap();
-            Route::Portable
-        } else {
-            match a
-                .mul_vec_into_with_sme(x, y, options, ctx.sme.as_ref())
-                .unwrap()
-            {
-                GemvBackend::Sme2 => Route::Sme,
-                _ => Route::Portable,
-            }
-        }
-    }
-}
-macro_rules! complex {
-    ($ty:ty,$p:ty,$gemm:path,$gemv:path,$gbmv:path,$syrk:path) => {
-        impl Value for $ty {
-            fn make(re: f64, im: f64) -> Self {
-                Self::new(re as $p, im as $p)
-            }
-            fn close(got: Self, expected: Self) -> bool {
-                <$p as Value>::close(got.re, expected.re)
-                    && <$p as Value>::close(got.im, expected.im)
-            }
-            open_kernels!($gemm, $gemv, $gbmv, $syrk, |x: &$ty| std::ptr::from_ref(x));
-            cpu_metal!();
-        }
-    };
-}
-complex!(
-    Complex32,
-    f32,
-    ffi::cblas_cgemm,
-    cblas_cgemv,
-    cblas_cgbmv,
-    cblas_csyrk
-);
-complex!(
-    Complex64,
-    f64,
-    ffi::cblas_zgemm,
-    cblas_zgemv,
-    cblas_zgbmv,
-    cblas_zsyrk
-);
-
-fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
-    if case.batch > 0 {
-        return gemm_batch::<V>(runner, case, data);
-    }
-    let (ar, ac) = shape(case.m, case.k, case.ta);
-    let (br, bc) = shape(case.k, case.n, case.tb);
-    let a: Vec<_> = (0..case.blocks)
-        .map(|_| data.matrix::<V>(ar, ac, case.pad))
-        .collect();
-    let b = data.matrix::<V>(br, bc, case.pad);
-    let out = data.matrix::<V>(case.m, case.n, case.pad);
-    let views: Vec<_> = a
-        .iter()
-        .map(|values| MatrixRef::with_stride(values, ar, ac, ac + case.pad).unwrap())
-        .collect();
-    let bv = MatrixRef::with_stride(&b, br, bc, bc + case.pad).unwrap();
-    let start = Instant::now();
-    let prepared = (case.prepared && runner.options.backends.contains(&Backend::Metal))
-        .then(|| V::prepare(&runner.ctx, bv));
-    let setup = prepared
-        .as_ref()
-        .map_or(0., |_| start.elapsed().as_secs_f64() * 1e6);
-    let (alpha, beta) = if case.accumulate {
-        (V::one(), V::one())
-    } else if case.scaled {
-        (V::make(0.75, 0.), V::make(-0.25, 0.))
+    let (a, b) = if case.intel_example {
+        // The article stores A[i + j*m] = i + j*m + 1 and B[i + j*k] = -i - j*k - 1.
+        // Lay out those same logical matrices for our row-major APIs.
+        let a = (0..case.m * case.k)
+            .map(|p| T::from_f64((p / case.k + p % case.k * case.m + 1) as f64))
+            .collect();
+        let b = (0..case.k * case.n)
+            .map(|p| T::from_f64(-((p / case.n + p % case.n * case.k + 1) as f64)))
+            .collect();
+        (a, b)
     } else {
-        (V::make(1., 0.), V::make(0., 0.))
+        (samples(case.m * case.k), samples(case.k * case.n))
     };
-    let options = GemmOptions {
-        op_a: case.ta,
-        op_b: case.tb,
-        alpha,
-        beta,
-    };
-    runner.compare(
+    let product = Product {
+        a: MatrixRef::new(&a, case.m, case.k).unwrap(),
+        b: MatrixRef::new(&b, case.k, case.n).unwrap(),
+        a_values: &a,
+        b_values: &b,
         case,
-        &out,
-        case.accumulate || case.scaled,
-        case.blocks,
-        setup,
-        V::close,
-        |ctx, mode, out, i| {
-            let call = Product {
-                a: black_box(&a[i]),
-                b: black_box(&b),
-                av: black_box(views[i]),
-                bv: black_box(bv),
-                case,
-                options,
-            };
-            match mode {
-                Backend::OpenBlas => {
-                    V::open_gemm(&call, out);
-                    Route::OpenBlas
-                }
-                Backend::Metal => V::metal(&call, ctx, out, prepared.as_ref()),
-                _ => call.cpu(ctx, mode, out),
-            }
+        options: GemmOptions {
+            op_a: Transpose::None,
+            op_b: Transpose::None,
+            alpha: T::one(),
+            beta: if case.intel_example {
+                T::one()
+            } else {
+                T::zero()
+            },
         },
-    );
-}
+    };
 
-fn gemm_batch<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let (m, n, k) = (case.m, case.n, case.k);
-    let a = data.vec::<V>(case.batch * m * k);
-    let b = data.vec::<V>(case.batch * k * n);
-    let seed = vec![V::zero(); case.batch * m * n];
-    let products: Vec<_> = a
-        .chunks_exact(m * k)
-        .zip(b.chunks_exact(k * n))
-        .map(|(a, b)| Product {
-            a,
-            b,
-            av: MatrixRef::new(a, m, k).unwrap(),
-            bv: MatrixRef::new(b, k, n).unwrap(),
-            case,
-            options: GemmOptions::default(),
+    let probes = product.probes();
+    let mismatch = |out: &[T], repetitions: usize| {
+        probes.iter().find_map(|&(i, single)| {
+            let (got, expected) = (out[i].into(), single * repetitions as f64);
+            (!T::close(got, expected)).then(|| format!("{i}\t{got}\t{expected}"))
         })
-        .collect();
-    runner.compare(case, &seed, false, 1, 0., V::close, |ctx, mode, out, _| {
-        // Each independent problem has the same shape and dispatch choice.
-        let mut route = Route::Portable;
-        for (product, c) in products.iter().zip(out.chunks_exact_mut(m * n)) {
-            route = match mode {
-                Backend::OpenBlas => {
-                    V::open_gemm(product, c);
-                    Route::OpenBlas
-                }
-                Backend::Metal => V::metal(product, ctx, c, None),
-                _ => product.cpu(ctx, mode, c),
-            };
+    };
+    let mut reference = vec![T::zero(); case.m * case.n];
+    product.call(&mut runner.ctx, Backend::OpenBlas, &mut reference);
+    let baseline_error = mismatch(&reference, 1);
+    let mut output = vec![T::zero(); reference.len()];
+    let valid = runner.validate(case, |ctx, mode| {
+        if mode == Backend::OpenBlas {
+            return (Route::OpenBlas, baseline_error.clone());
         }
-        route
+        let route = product.call(ctx, mode, &mut output);
+        let error = mismatch(&output, 1)
+            .or_else(|| baseline_error.clone())
+            .or_else(|| {
+                output
+                    .iter()
+                    .zip(&reference)
+                    .enumerate()
+                    .find_map(|(i, (&got, &expected))| {
+                        (!T::close(got.into(), expected.into()))
+                            .then(|| format!("{i}\t{got:?}\t{expected:?}"))
+                    })
+            });
+        (route, error)
     });
-}
-
-fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let a: Vec<_> = (0..case.blocks)
-        .map(|_| data.matrix::<V>(case.m, case.n, case.pad))
-        .collect();
-    let views: Vec<_> = a
-        .iter()
-        .map(|values| MatrixRef::with_stride(values, case.m, case.n, case.n + case.pad).unwrap())
-        .collect();
-    let (y_len, x_len) = shape(case.m, case.n, case.ta);
-    let last = |len: usize| (len - 1) * case.inc.unsigned_abs();
-    let begin = |len| if case.inc < 0 { last(len) } else { 0 };
-    let x = data.vec::<V>(last(x_len) + 1);
-    let y = data.vec::<V>(last(y_len) + 1);
-    let (alpha, beta) = if case.scaled {
-        (V::make(0.75, 0.), V::make(-0.25, 0.))
-    } else {
-        (V::make(1., 0.), V::make(0., 0.))
-    };
-    let options = GemvOptions {
-        op: case.ta,
-        alpha,
-        beta,
-    };
-    runner.compare(
+    drop(reference);
+    runner.measure(
         case,
-        &y,
-        case.scaled,
-        case.blocks,
-        0.,
-        V::close,
-        |ctx, mode, out, i| {
-            if mode == Backend::OpenBlas {
-                V::open_gemv(case, options, black_box(&a[i]), black_box(&x), out);
-                Route::OpenBlas
-            } else if case.inc == 1 {
-                V::cpu_gemv(ctx, mode, black_box(views[i]), black_box(&x), out, options)
+        &valid,
+        &mut output,
+        |output, _| {
+            if case.intel_example {
+                output.fill(T::zero());
+            }
+        },
+        |ctx, mode, output| product.call(ctx, mode, black_box(output)),
+        |output| {
+            if case.intel_example {
+                mismatch(output, INTEL_WARMUP_CALLS + INTEL_TIMED_CALLS)
             } else {
-                let x = Strided::new(&x, begin(x_len), case.inc, x_len).unwrap();
-                let y = StridedMut::new(out, begin(y_len), case.inc, y_len).unwrap();
-                level2::gemv_strided(options.op, options.alpha, views[i], x, options.beta, y)
-                    .unwrap();
-                Route::Portable
+                None
             }
         },
     );
 }
 
-fn gbmv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let (m, n, k) = (case.m, case.n, case.k);
-    let width = 2 * k + 1;
-    let a = data.matrix::<V>(m, width, case.pad);
-    let av = MatrixRef::with_stride(&a, m, width, width + case.pad).unwrap();
-    let (y_len, x_len) = shape(m, n, case.ta);
-    let x = data.vec::<V>(x_len);
-    let y = data.vec::<V>(y_len);
-    runner.compare(case, &y, false, 1, 0., V::close, |_, mode, out, _| {
-        if mode == Backend::OpenBlas {
-            V::open_gbmv(case, &a, &x, out);
-            Route::OpenBlas
-        } else {
-            level2::gbmv(case.ta, V::one(), av, n, k, k, &x, V::zero(), out).unwrap();
-            Route::Portable
-        }
-    });
-}
-
-fn block_workspace(ctx: &mut Context, mode: Backend) -> &mut blas_rust::GemmWorkspace {
-    if mode == Backend::Portable {
-        &mut ctx.portable
-    } else {
-        &mut ctx.native
-    }
-}
-
-fn block_route(sme: bool) -> Route {
-    if sme {
-        Route::LapackSme
-    } else {
-        Route::Portable
-    }
-}
-
-fn syrk<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let (n, k, pad) = (case.m, case.k, case.pad);
-    let a = data.matrix::<V>(n, k, pad);
-    let av = MatrixRef::with_stride(&a, n, k, k + pad).unwrap();
-    let c = data.matrix::<V>(n, n, pad);
-    runner.compare(case, &c, false, 1, 0., V::close, |ctx, mode, out, _| {
-        if mode == Backend::OpenBlas {
-            V::open_syrk(case, &a, out);
-            Route::OpenBlas
-        } else {
-            let cv = MatrixMut::with_stride(out, n, n, n + pad).unwrap();
-            block_route(
-                block_workspace(ctx, mode)
-                    .syrk(V::one(), av, N, Triangle::Upper, V::zero(), cv)
-                    .unwrap(),
-            )
-        }
-    });
-}
-
-fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
-    let Case {
-        m, n, k, pad, op, ..
-    } = *case;
-    let a_cols = match op {
-        Op::Tbsv => k + 1,
-        Op::Syr2k => k,
-        _ => m,
-    };
-    let mut a = data.matrix::<f64>(m, a_cols, pad);
-    if op == Op::Tbsv {
-        for row in a.chunks_exact_mut(a_cols + pad) {
-            row[0] = 1.5;
-            for value in &mut row[1..a_cols] {
-                *value *= 0.5 / a_cols as f64;
-            }
-        }
-    } else if matches!(op, Op::Trmv | Op::Trsv | Op::Trmm | Op::Trsm) {
-        for (i, row) in a.chunks_exact_mut(a_cols + pad).enumerate() {
-            for v in &mut row[i + 1..m] {
-                *v *= 0.5 / m as f64;
-            }
-            row[i] = 1.5;
-        }
-    }
-    let av = MatrixRef::with_stride(&a, m, a_cols, a_cols + pad).unwrap();
-    let matrix_output = case.level() == 3 || op == Op::Ger;
-    let out_cols = if op == Op::Syr2k { m } else { n };
-    let out = if matrix_output {
-        data.matrix::<f64>(m, out_cols, pad)
-    } else {
-        data.vec::<f64>(m)
-    };
-    let x = data.vec::<f64>(m);
-    let y = (op == Op::Ger).then(|| data.vec::<f64>(n));
-    let b_cols = if op == Op::Syr2k { k } else { n };
-    let b = matches!(op, Op::Symm | Op::Syr2k).then(|| data.matrix::<f64>(m, b_cols, pad));
-    let bv = b
-        .as_ref()
-        .map(|b| MatrixRef::with_stride(b, m, b_cols, b_cols + pad).unwrap());
-    let (m, n, k, lda, ldb, ldc) = (
-        m as i32,
-        n as i32,
-        k as i32,
-        (a_cols + pad) as i32,
-        (b_cols + pad) as i32,
-        (out_cols + pad) as i32,
-    );
-    let reset = matches!(
-        op,
-        Op::Ger | Op::Trmv | Op::Trsv | Op::Tbsv | Op::Trmm | Op::Trsm
-    );
-    runner.compare(case, &out, reset, 1, 0., f64::close, |ctx, mode, out, _| {
-        if mode == Backend::OpenBlas {
-            unsafe {
-                match op {
-                    Op::Symv => cblas_dsymv(
-                        ROW,
-                        UPPER,
-                        m,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        x.as_ptr(),
-                        1,
-                        0.,
-                        out.as_mut_ptr(),
-                        1,
-                    ),
-                    Op::Trsv => cblas_dtrsv(
-                        ROW,
-                        UPPER,
-                        trans(case.ta),
-                        NON_UNIT,
-                        m,
-                        a.as_ptr(),
-                        lda,
-                        out.as_mut_ptr(),
-                        1,
-                    ),
-                    Op::Trmv => cblas_dtrmv(
-                        ROW,
-                        UPPER,
-                        trans(case.ta),
-                        NON_UNIT,
-                        m,
-                        a.as_ptr(),
-                        lda,
-                        out.as_mut_ptr(),
-                        1,
-                    ),
-                    Op::Tbsv => cblas_dtbsv(
-                        ROW,
-                        UPPER,
-                        trans(case.ta),
-                        NON_UNIT,
-                        m,
-                        k,
-                        a.as_ptr(),
-                        lda,
-                        out.as_mut_ptr(),
-                        1,
-                    ),
-                    Op::Ger => cblas_dger(
-                        ROW,
-                        m,
-                        n,
-                        1.,
-                        x.as_ptr(),
-                        1,
-                        y.as_ref().unwrap().as_ptr(),
-                        1,
-                        out.as_mut_ptr(),
-                        ldc,
-                    ),
-                    Op::Syr2k => ffi::cblas_dsyr2k(
-                        ROW,
-                        UPPER,
-                        NO_TRANS,
-                        m,
-                        k,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        b.as_ref().unwrap().as_ptr(),
-                        ldb,
-                        0.,
-                        out.as_mut_ptr(),
-                        ldc,
-                    ),
-                    Op::Symm => ffi::cblas_dsymm(
-                        ROW,
-                        LEFT,
-                        UPPER,
-                        m,
-                        n,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        b.as_ref().unwrap().as_ptr(),
-                        ldb,
-                        0.,
-                        out.as_mut_ptr(),
-                        ldc,
-                    ),
-                    Op::Trmm => ffi::cblas_dtrmm(
-                        ROW,
-                        LEFT,
-                        UPPER,
-                        NO_TRANS,
-                        NON_UNIT,
-                        m,
-                        n,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        out.as_mut_ptr(),
-                        ldc,
-                    ),
-                    Op::Trsm => ffi::cblas_dtrsm(
-                        ROW,
-                        LEFT,
-                        UPPER,
-                        NO_TRANS,
-                        NON_UNIT,
-                        m,
-                        n,
-                        1.,
-                        a.as_ptr(),
-                        lda,
-                        out.as_mut_ptr(),
-                        ldc,
-                    ),
-                    _ => unreachable!(),
-                }
-            }
-            Route::OpenBlas
-        } else {
-            let tri = Triangle::Upper;
-            let diag = Diagonal::NonUnit;
-            let output =
-                |out| MatrixMut::with_stride(out, m as usize, out_cols, ldc as usize).unwrap();
-            match op {
-                Op::Symv => level2::symv(tri, 1., av, &x, 0., out),
-                Op::Trsv => level2::trsv(tri, case.ta, diag, av, out),
-                Op::Trmv => level2::trmv(tri, case.ta, diag, av, out),
-                Op::Tbsv => level2::tbsv(tri, case.ta, diag, av, k as usize, out),
-                Op::Ger => level2::ger(1., &x, y.as_ref().unwrap(), output(out)),
-                Op::Syr2k => {
-                    return block_route(
-                        block_workspace(ctx, mode)
-                            .syr2k(1., av, bv.unwrap(), N, tri, 0., output(out))
-                            .unwrap(),
-                    )
-                }
-                Op::Symm => {
-                    return block_route(
-                        block_workspace(ctx, mode)
-                            .symm(1., av, bv.unwrap(), Side::Left, tri, 0., output(out))
-                            .unwrap(),
-                    )
-                }
-                Op::Trmm => {
-                    return block_route(
-                        block_workspace(ctx, mode)
-                            .trmm(1., av, N, Side::Left, tri, diag, output(out))
-                            .unwrap(),
-                    )
-                }
-                Op::Trsm => {
-                    return block_route(
-                        block_workspace(ctx, mode)
-                            .trsm(1., av, N, Side::Left, tri, diag, output(out))
-                            .unwrap(),
-                    )
-                }
-                _ => unreachable!(),
-            }
-            .unwrap();
-            Route::Portable
-        }
-    });
-}
-
-fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
-    use Op::{Gerc, Hemm, Hemv, Her2k, Herk};
-    type C = Complex64;
-    let (m, n, k) = (case.m, case.n, case.k);
-    let a_cols = if matches!(case.op, Herk | Her2k) {
-        k
-    } else {
-        m
-    };
-    let a = data.matrix::<C>(m, a_cols, 0);
-    let av = MatrixRef::new(&a, m, a_cols).unwrap();
-    let c_cols = if matches!(case.op, Hemm | Gerc) { n } else { m };
-    let seed = if case.op == Hemv {
-        data.vec::<C>(m)
-    } else {
-        data.matrix::<C>(m, c_cols, 0)
-    };
-    let (x, y) = if matches!(case.op, Hemv | Gerc) {
-        (data.vec::<C>(m), data.vec::<C>(n))
-    } else {
-        (vec![], vec![])
-    };
-    let b_cols = if case.op == Her2k { k } else { n };
-    let b = matches!(case.op, Hemm | Her2k).then(|| data.matrix::<C>(m, b_cols, 0));
-    let bv = b.as_ref().map(|b| MatrixRef::new(b, m, b_cols).unwrap());
-    let (mi, ni, ki, lda, ldb, ldc) = (
-        m as i32,
-        n as i32,
-        k as i32,
-        a_cols as i32,
-        b_cols as i32,
-        c_cols as i32,
-    );
-    let one = C::one();
-    let alpha = C::new(0.75, 0.125);
-    let zero = C::zero();
-    runner.compare(
-        case,
-        &seed,
-        case.op == Gerc,
-        1,
-        0.,
-        C::close,
-        |ctx, mode, out, _| {
-            if mode == Backend::OpenBlas {
-                unsafe {
-                    match case.op {
-                        Hemv => cblas_zhemv(
-                            ROW,
-                            UPPER,
-                            mi,
-                            &one,
-                            a.as_ptr(),
-                            lda,
-                            x.as_ptr(),
-                            1,
-                            &zero,
-                            out.as_mut_ptr(),
-                            1,
-                        ),
-                        Gerc => cblas_zgerc(
-                            ROW,
-                            mi,
-                            ni,
-                            &alpha,
-                            x.as_ptr(),
-                            1,
-                            y.as_ptr(),
-                            1,
-                            out.as_mut_ptr(),
-                            ldc,
-                        ),
-                        Hemm => ffi::cblas_zhemm(
-                            ROW,
-                            LEFT,
-                            UPPER,
-                            mi,
-                            ni,
-                            &one,
-                            a.as_ptr(),
-                            lda,
-                            b.as_ref().unwrap().as_ptr(),
-                            ldb,
-                            &zero,
-                            out.as_mut_ptr(),
-                            ldc,
-                        ),
-                        Herk => ffi::cblas_zherk(
-                            ROW,
-                            UPPER,
-                            NO_TRANS,
-                            mi,
-                            ki,
-                            1.,
-                            a.as_ptr(),
-                            lda,
-                            0.,
-                            out.as_mut_ptr(),
-                            ldc,
-                        ),
-                        Her2k => ffi::cblas_zher2k(
-                            ROW,
-                            UPPER,
-                            NO_TRANS,
-                            mi,
-                            ki,
-                            &alpha,
-                            a.as_ptr(),
-                            lda,
-                            b.as_ref().unwrap().as_ptr(),
-                            ldb,
-                            0.,
-                            out.as_mut_ptr(),
-                            ldc,
-                        ),
-                        _ => unreachable!(),
-                    }
-                }
-                Route::OpenBlas
-            } else {
-                let tri = Triangle::Upper;
-                let output = |out| MatrixMut::new(out, m, c_cols).unwrap();
-                match case.op {
-                    Hemv => level2::hemv(tri, one, av, &x, zero, out),
-                    Gerc => level2::gerc(alpha, &x, &y, output(out)),
-                    Hemm => {
-                        return block_route(
-                            block_workspace(ctx, mode)
-                                .hemm(one, av, bv.unwrap(), Side::Left, tri, zero, output(out))
-                                .unwrap(),
-                        )
-                    }
-                    Herk => {
-                        return block_route(
-                            block_workspace(ctx, mode)
-                                .herk(1., av, N, tri, 0., output(out))
-                                .unwrap(),
-                        )
-                    }
-                    Her2k => {
-                        return block_route(
-                            block_workspace(ctx, mode)
-                                .her2k(alpha, av, bv.unwrap(), N, tri, 0., output(out))
-                                .unwrap(),
-                        )
-                    }
-                    _ => unreachable!(),
-                }
-                .unwrap();
-                Route::Portable
-            }
-        },
-    );
-}
-
-pub fn run(runner: &mut Runner, case: &Case) {
-    // Derive each fixture seed from the case ID so filters and tiers
-    // keep identical inputs. Use a fixed hash instead of RandomState.
-    let mut data = Data::new(runner.options.seed, case.id());
-    match (case.op, case.precision) {
-        (Op::Gemm, Precision::S) => gemm::<f32>(runner, case, &mut data),
-        (Op::Gemm, Precision::D) => gemm::<f64>(runner, case, &mut data),
-        (Op::Gemm, Precision::C) => gemm::<Complex32>(runner, case, &mut data),
-        (Op::Gemm, Precision::Z) => gemm::<Complex64>(runner, case, &mut data),
-        (Op::Gemv, Precision::S) => gemv::<f32>(runner, case, &mut data),
-        (Op::Gemv, Precision::D) => gemv::<f64>(runner, case, &mut data),
-        (Op::Gemv, Precision::C) => gemv::<Complex32>(runner, case, &mut data),
-        (Op::Gemv, Precision::Z) => gemv::<Complex64>(runner, case, &mut data),
-        (Op::Gbmv, Precision::S) => gbmv::<f32>(runner, case, &mut data),
-        (Op::Gbmv, Precision::D) => gbmv::<f64>(runner, case, &mut data),
-        (Op::Gbmv, Precision::C) => gbmv::<Complex32>(runner, case, &mut data),
-        (Op::Gbmv, Precision::Z) => gbmv::<Complex64>(runner, case, &mut data),
-        (Op::Syrk, Precision::S) => syrk::<f32>(runner, case, &mut data),
-        (Op::Syrk, Precision::D) => syrk::<f64>(runner, case, &mut data),
-        (Op::Syrk, Precision::C) => syrk::<Complex32>(runner, case, &mut data),
-        (Op::Syrk, Precision::Z) => syrk::<Complex64>(runner, case, &mut data),
-        (Op::Sbmv | Op::Spmv, Precision::D) => compact_kernels::symmetric(runner, case, &mut data),
-        (Op::Hbmv | Op::Hpmv, Precision::Z) => compact_kernels::hermitian(runner, case, &mut data),
-        (Op::Tbmv | Op::Tpmv | Op::Tpsv, Precision::D) => {
-            compact_kernels::triangular(runner, case, &mut data)
-        }
-        (Op::Tbsv, Precision::D) if case.triangle == Triangle::Lower => {
-            compact_kernels::triangular(runner, case, &mut data)
-        }
-        (_, Precision::Z) if case.level() > 1 => structured_complex(runner, case, &mut data),
-        (_, _) if case.level() == 1 => vector_kernels::run(runner, case, &mut data),
-        (_, Precision::D) => structured(runner, case, &mut data),
+pub(super) fn run(runner: &mut Runner, case: &Case) {
+    match case.routine {
+        Routine::Sgemm => gemm::<f32>(runner, case),
+        Routine::Dgemm => gemm::<f64>(runner, case),
         _ => unreachable!(),
     }
 }

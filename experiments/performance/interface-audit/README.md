@@ -1,5 +1,8 @@
 # Rust application interface audit
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](../blas-comparison.md) is the current benchmark.
+
 Use `LinearAlgebraWorkspace` as the main entry point for applications that
 repeat CPU operations. A caller should be able to go from a one-shot solve
 to reusable factors and caller-owned buffers through the same workspace.

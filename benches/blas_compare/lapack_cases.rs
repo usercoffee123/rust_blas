@@ -1,1219 +1,273 @@
-use super::fixture_data::{column_major, Data};
-use super::{Backend, Route, Runner, Workload};
-use blas_rust::{lapack, Complex32, Complex64, MatrixMut, MatrixScalar, Transpose, Triangle};
+use super::cases::{Case, Routine};
+use super::fixture_data::Data;
+use super::lapacke::{Lapacke, COL};
+use super::{Backend, Route, Runner};
+use blas_rust::{lapack, MatrixMut, Triangle};
 use std::ffi::c_char;
 use std::hint::black_box;
-use std::io::Write;
-
-use super::lapacke::{lapacke_fn, Lapacke, COL};
 
 const LOWER: c_char = b'L' as c_char;
-const NORMAL: c_char = b'N' as c_char;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Routine {
-    Gesv,
-    Sgesv,
-    Cgesv,
-    Zgesv,
-    Posv,
-    Dposv,
-    Zposv,
-    Cposv,
-    Getrf,
-    Getrs,
-    Potrf,
-    Potrs,
-    Geqrf,
-    Geqp3,
-    Ormqr,
-    Gels,
-    Cgels,
-    Zgels,
-    Gelsy,
-    Gelss,
-    Gtsv,
-    Gttrf,
-    Gttrs,
-    Gbsv,
-    Gbtrf,
-    Gbtrs,
-    Sysv,
-    Hesv,
-    Gecon,
-    Gerfs,
-    Syev,
-    Syevd,
-    Heev,
-    Gesvd,
-    Gesdd,
-    Geev,
-    Ggev,
-    Gees,
-    Gges,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fixture {
-    Standard,
-    Pivot,
-    Cond2,
-    Cond1e3,
-    Cond1e6,
-    Noisy,
-    Cutoff,
-    Clustered,
-    Infinite,
-}
-
-impl Fixture {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "",
-            Self::Pivot => "-pivot",
-            Self::Cond2 => "-cond2",
-            Self::Cond1e3 => "-cond1e3",
-            Self::Cond1e6 => "-cond1e6",
-            Self::Noisy => "-noisy",
-            Self::Cutoff => "-rank-cutoff",
-            Self::Clustered => "-clustered",
-            Self::Infinite => "-infinite",
+fn fixture(case: &Case, data: &mut Data) -> Vec<f64> {
+    let (n, ld) = (case.n, case.leading_dimension);
+    let mut a = vec![0.; n * ld];
+    if case.routine == Routine::Potrf {
+        for i in 0..n {
+            a[i * ld + i] = 2_f64.powf(-(i as f64) / (n - 1) as f64);
         }
-    }
-
-    fn condition(self) -> Option<f64> {
-        match self {
-            Self::Cond2 => Some(2.),
-            Self::Cond1e3 => Some(1e3),
-            Self::Cond1e6 => Some(1e6),
-            _ => None,
-        }
-    }
-}
-
-pub(super) struct Case {
-    pub id: String,
-    routine: Routine,
-    m: usize,
-    n: usize,
-    rhs: usize,
-    vectors: bool,
-    full: bool,
-    fixture: Fixture,
-    bandwidth: (usize, usize),
-}
-
-pub(super) fn inventory(tier: usize) -> Vec<Case> {
-    use Routine::*;
-    let mut cases = Vec::new();
-    for scale in 0..=tier {
-        let dense = [64, 256, 512][scale];
-        let spectral = [32, 64, 128][scale];
-        let banded = [256, 1024, 4096][scale];
-        let rhs = [1, 4, 8][scale];
-        let mut push = |routine, name, m, n, rhs, vectors| {
-            let suffix = if matches!(routine, Gecon) {
-                String::new()
-            } else if rhs != 0 {
-                format!("-{rhs}rhs-reset")
-            } else if vectors {
-                "-vectors-reset".to_owned()
-            } else {
-                "-values-reset".to_owned()
-            };
-            cases.push(Case {
-                id: format!("LAPACK-{name}-{m}x{n}{suffix}"),
-                routine,
-                m,
-                n,
-                rhs,
-                vectors,
-                full: false,
-                fixture: Fixture::Standard,
-                bandwidth: (5, 3),
-            });
-        };
-        push(Gesv, "dgesv", dense, dense, rhs, false);
-        push(Posv, "sposv", dense, dense, rhs, false);
-        push(Gels, "dgels", dense * 2, dense, rhs, false);
-        push(Cgels, "cgels", dense, dense, rhs, false);
-        push(Zgels, "zgels", dense, dense, rhs, false);
-        push(Gelsy, "dgelsy-rank-deficient", dense, dense * 2, rhs, false);
-        push(
-            Gelss,
-            "dgelss-rank-deficient",
-            spectral * 2,
-            spectral,
-            rhs,
-            false,
-        );
-        push(Gtsv, "dgtsv", banded, banded, rhs, false);
-        push(Gbsv, "dgbsv-kl5-ku3", banded, banded, rhs, false);
-        push(Sysv, "dsysv", dense, dense, rhs, false);
-        push(Gecon, "dgecon-reused-lu", dense, dense, 0, false);
-        push(Gerfs, "dgerfs-reused-lu", dense, dense, rhs, false);
-        push(Syev, "dsyev", spectral, spectral, 0, true);
-        push(Heev, "zheev", spectral, spectral, 0, true);
-        push(Gesvd, "dgesvd", spectral * 2, spectral, 0, false);
-        push(Gesvd, "dgesvd", spectral, spectral * 2, 0, true);
-        push(Geev, "zgeev", spectral, spectral, 0, false);
-        push(Ggev, "zggev", spectral, spectral, 0, false);
-        push(Gees, "zgees", spectral, spectral, 0, true);
-        push(Gges, "zgges", spectral, spectral, 0, true);
-    }
-    extend_inventory(&mut cases, tier);
-    cases
-}
-
-fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
-    use Fixture::*;
-    use Routine::*;
-    let mut push = |routine, name: &str, m, n, rhs, job, fixture: Fixture, bandwidth| {
-        let suffix = if rhs > 0 {
-            format!("-{rhs}rhs")
-        } else {
-            match job {
-                'v' => "-vectors".into(),
-                'f' => "-full-vectors".into(),
-                'n' => "-values".into(),
-                _ => String::new(),
+        // Apply the same orthogonal rotations on both sides to keep condition number 2.
+        let mut rotations = Vec::new();
+        let mut step = 1;
+        while step < n {
+            for base in (0..n).step_by(step * 2) {
+                for i in base..(base + step).min(n.saturating_sub(step)) {
+                    let (sin, cos) = (data.next() + 0.5).sin_cos();
+                    rotations.push((i, i + step, cos, sin));
+                }
             }
-        };
-        cases.push(Case {
-            id: format!("LAPACK-{name}-{m}x{n}{}{suffix}", fixture.label()),
-            routine,
-            m,
-            n,
-            rhs,
-            vectors: matches!(job, 'v' | 'f'),
-            full: job == 'f',
-            fixture,
-            bandwidth,
-        });
-    };
-    let no_band = (0, 0);
-    for (n, rhs) in [(16, 1), (128, 8), (512, 32)][..tier + 1].iter().copied() {
-        for (routine, name, fixture) in [
-            (Cgesv, "cgesv", Pivot),
-            (Zgesv, "zgesv", Pivot),
-            (Cposv, "cposv", Cond2),
-            (Zposv, "zposv", Cond2),
-        ] {
-            push(routine, name, n, n, rhs, '-', fixture, no_band);
+            step *= 2;
         }
-    }
-    if tier >= 1 {
-        for n in [127, 129, 255, 256, 257] {
-            push(Potrf, "dpotrf", n, n, 0, '-', Cond2, no_band);
-        }
-    }
-    for n in [32, 128, 512, 1024, 2048][..[2, 4, 5][tier]]
-        .iter()
-        .copied()
-    {
-        for (routine, name, fixture) in [(Getrf, "dgetrf", Pivot), (Potrf, "dpotrf", Cond2)] {
-            push(routine, name, n, n, 0, '-', fixture, no_band);
-        }
-        for (routine, name, fixture) in [
-            (Gesv, "dgesv", Pivot),
-            (Dposv, "dposv", Cond2),
-            (Getrs, "dgetrs", Pivot),
-            (Potrs, "dpotrs", Cond2),
-        ] {
-            push(routine, name, n, n, 1, '-', fixture, no_band);
-        }
-    }
-    for n in [100, 1000][..[1, 2, 2][tier]].iter().copied() {
-        push(Gesv, "dgesv", n, n, 1, '-', Standard, no_band);
-        push(Sgesv, "sgesv", n, n, 1, '-', Standard, no_band);
-    }
-    for fixture in [Cond2, Cond1e3][..[1, 2, 2][tier]].iter().copied() {
-        for (routine, name) in [
-            (Gesv, "dgesv"),
-            (Sgesv, "sgesv"),
-            (Dposv, "dposv"),
-            (Posv, "sposv"),
-        ] {
-            if routine == Dposv && fixture == Cond2 {
-                // The LU/Cholesky order sweep already contains this anchor.
-                continue;
-            }
-            push(routine, name, 128, 128, 1, '-', fixture, no_band);
-        }
-    }
-    for n in [128, 1024][..[1, 1, 2][tier]].iter().copied() {
-        for rhs in [8, 32, 128][..[1, 2, 3][tier]].iter().copied() {
-            for (routine, name, fixture) in [
-                (Gesv, "dgesv", Pivot),
-                (Dposv, "dposv", Cond2),
-                (Getrs, "dgetrs", Pivot),
-                (Potrs, "dpotrs", Cond2),
-            ] {
-                push(routine, name, n, n, rhs, '-', fixture, no_band);
+        for &(i, j, c, s) in &rotations {
+            let (left, right) = a.split_at_mut(j * ld);
+            for (x, y) in left[i * ld..i * ld + n].iter_mut().zip(right) {
+                (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
             }
         }
-    }
-    if tier > 0 {
-        for fixture in [Cond1e3, Cond1e6][..tier].iter().copied() {
-            for (routine, name) in [(Gesv, "dgesv"), (Dposv, "dposv"), (Zposv, "zposv")] {
-                push(routine, name, 128, 128, 8, '-', fixture, no_band);
+        for (i, j, c, s) in rotations {
+            for row in a.chunks_exact_mut(ld) {
+                (row[i], row[j]) = (c * row[i] - s * row[j], s * row[i] + c * row[j]);
             }
         }
-    }
-    for (m, n) in [(256, 256), (1024, 256), (1024, 1024), (4096, 256)][..[1, 2, 4][tier]]
-        .iter()
-        .copied()
-    {
-        for (routine, name) in [(Geqrf, "dgeqrf"), (Geqp3, "dgeqp3")] {
-            push(routine, name, m, n, 0, '-', Standard, no_band);
-        }
-        push(Ormqr, "dormqr", m, n, 8, '-', Standard, no_band);
-    }
-    if tier > 0 {
-        for rhs in [1, 8, 32][..[0, 2, 3][tier]].iter().copied() {
-            push(Gels, "dgels", 1024, 256, rhs, '-', Noisy, no_band);
-            push(Gels, "dgels", 256, 1024, rhs, '-', Standard, no_band);
-            push(Gelsy, "dgelsy", 256, 512, rhs, '-', Cutoff, no_band);
-            push(Gelss, "dgelss", 512, 256, rhs, '-', Cutoff, no_band);
-        }
-        for rhs in [1, 32] {
-            push(Ormqr, "dormqr", 1024, 256, rhs, '-', Standard, no_band);
-        }
-    }
-    for n in [32, 128, 256, 512][..[1, 2, 4][tier]].iter().copied() {
-        for job in ['n', 'v'] {
-            push(Gesvd, "dgesvd", n, n, 0, job, Clustered, no_band);
-            push(Syev, "dsyev", n, n, 0, job, Clustered, no_band);
-            push(Heev, "zheev", n, n, 0, job, Clustered, no_band);
-            push(Geev, "zgeev", n, n, 0, job, Standard, no_band);
-            push(Ggev, "zggev", n, n, 0, job, Standard, no_band);
-        }
-    }
-    if tier > 0 {
-        for (m, n) in [(256, 64), (64, 256), (1024, 128), (128, 1024)][..tier * 2]
-            .iter()
-            .copied()
-        {
-            for job in ['n', 'v'] {
-                push(Gesvd, "dgesvd", m, n, 0, job, Clustered, no_band);
-            }
-        }
-        push(Gesvd, "dgesvd", 64, 32, 0, 'f', Clustered, no_band);
-        for (routine, name) in [(Ggev, "zggev"), (Gges, "zgges")] {
-            push(routine, name, 128, 128, 0, 'v', Infinite, no_band);
-        }
-    }
-    if tier > 1 {
-        for n in [128, 512] {
-            for job in ['n', 'v'] {
-                push(Syevd, "dsyev-vs-dsyevd", n, n, 0, job, Clustered, no_band);
-                push(Gesdd, "dgesvd-vs-dgesdd", n, n, 0, job, Clustered, no_band);
-            }
-        }
-    }
-    for n in [256, 1024, 4096][..=tier].iter().copied() {
-        push(Gttrf, "dgttrf", n, n, 0, '-', Pivot, no_band);
-        for rhs in [1, 8][..[1, 2, 2][tier]].iter().copied() {
-            push(Gttrs, "dgttrs", n, n, rhs, '-', Pivot, no_band);
-            push(Gtsv, "dgtsv", n, n, rhs, '-', Pivot, no_band);
-        }
-        for (bandwidth, suffix) in [((1, 1), "kl1-ku1"), ((8, 5), "kl8-ku5")][..[1, 2, 2][tier]]
-            .iter()
-            .copied()
-        {
-            push(
-                Gbtrf,
-                &format!("dgbtrf-{suffix}"),
-                n,
-                n,
-                0,
-                '-',
-                Standard,
-                bandwidth,
-            );
-            push(
-                Gbtrs,
-                &format!("dgbtrs-{suffix}"),
-                n,
-                n,
-                8,
-                '-',
-                Standard,
-                bandwidth,
-            );
-            push(
-                Gbsv,
-                &format!("dgbsv-{suffix}"),
-                n,
-                n,
-                1,
-                '-',
-                Standard,
-                bandwidth,
-            );
-            if n == 1024 {
-                push(
-                    Gbsv,
-                    &format!("dgbsv-{suffix}"),
-                    n,
-                    n,
-                    8,
-                    '-',
-                    Standard,
-                    bandwidth,
-                );
-                push(
-                    Gbtrs,
-                    &format!("dgbtrs-{suffix}"),
-                    n,
-                    n,
-                    1,
-                    '-',
-                    Standard,
-                    bandwidth,
-                );
-            }
-        }
-    }
-    if tier > 0 {
-        for (routine, name, rhs) in [
-            (Gbsv, "dgbsv-kl8-ku5", 8),
-            (Gbtrf, "dgbtrf-kl8-ku5", 0),
-            (Gbtrs, "dgbtrs-kl8-ku5", 8),
-        ] {
-            push(routine, name, 1024, 1024, rhs, '-', Pivot, (8, 5));
-        }
-    }
-    for n in [64, 256, 512][..=tier].iter().copied() {
-        push(Hesv, "zhesv", n, n, 8, '-', Standard, no_band);
-    }
-}
-
-impl Data {
-    fn for_case(runner: &Runner, case: &Case) -> Self {
-        use Routine::*;
-        let family = match case.routine {
-            Gesv | Sgesv | Cgesv | Zgesv | Getrf | Getrs => "lu",
-            Posv | Dposv | Cposv | Zposv | Potrf | Potrs => "chol",
-            Gels | Cgels | Zgels | Geqrf | Geqp3 | Ormqr => "qr",
-            Gelsy | Gelss => "rank",
-            Gtsv | Gttrf | Gttrs => "tridiagonal",
-            Gbsv | Gbtrf | Gbtrs => "banded",
-            Sysv | Hesv => "indefinite",
-            Gecon | Gerfs => "expert",
-            Syev | Syevd | Heev => "hermitian",
-            Gesvd | Gesdd => "svd",
-            Geev | Gees => "nonsymmetric",
-            Ggev | Gges => "generalized",
-        };
-        let (kl, ku) = case.bandwidth;
-        let key = format!(
-            "{family}-{}x{}-{kl}x{ku}{}",
-            case.m,
-            case.n,
-            case.fixture.label()
-        );
-        Self::new(runner.options.seed, &key)
-    }
-
-    fn make<T: Value>(&mut self) -> T {
-        T::from_parts(self.next(), self.next())
-    }
-}
-
-trait Value: MatrixScalar {
-    fn from_parts(re: f64, im: f64) -> Self;
-    fn complex(self) -> Complex64;
-}
-
-impl Value for f32 {
-    fn from_parts(re: f64, _: f64) -> Self {
-        re as f32
-    }
-    fn complex(self) -> Complex64 {
-        Complex64::new(f64::from(self), 0.)
-    }
-}
-
-impl Value for f64 {
-    fn from_parts(re: f64, _: f64) -> Self {
-        re
-    }
-    fn complex(self) -> Complex64 {
-        Complex64::new(self, 0.)
-    }
-}
-
-impl Value for Complex64 {
-    fn from_parts(re: f64, im: f64) -> Self {
-        Self::new(re, im)
-    }
-    fn complex(self) -> Complex64 {
-        self
-    }
-}
-
-impl Value for Complex32 {
-    fn from_parts(re: f64, im: f64) -> Self {
-        Self::new(re as f32, im as f32)
-    }
-
-    fn complex(self) -> Complex64 {
-        Complex64::new(f64::from(self.re), f64::from(self.im))
-    }
-}
-
-struct Buffers<T> {
-    row: Vec<T>,
-    col: Vec<T>,
-    work: Vec<T>,
-}
-
-impl<T: Copy> Buffers<T> {
-    fn new(row: Vec<T>, rows: usize, cols: usize) -> Self {
-        let col = column_major(&row, rows, cols);
-        Self {
-            work: row.clone(),
-            row,
-            col,
-        }
-    }
-
-    fn reset(&mut self, mode: Backend) {
-        let source = if mode == Backend::OpenBlas {
-            &self.col
-        } else {
-            &self.row
-        };
-        self.work.copy_from_slice(source);
-    }
-}
-
-#[derive(Debug)]
-enum Failure {
-    Rust(lapack::LapackError),
-    Vendor(i32),
-    Rank(usize),
-}
-
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rust(error) => write!(f, "{error}"),
-            Self::Vendor(info) => write!(f, "LAPACKE info {info}"),
-            Self::Rank(rank) => write!(f, "effective rank {rank}"),
-        }
-    }
-}
-
-impl From<lapack::LapackError> for Failure {
-    fn from(error: lapack::LapackError) -> Self {
-        Self::Rust(error)
-    }
-}
-
-fn info(status: i32) -> Result<(), Failure> {
-    if status == 0 {
-        Ok(())
     } else {
-        Err(Failure::Vendor(status))
-    }
-}
-
-fn check_rank(actual: usize, expected: usize) -> Result<(), Failure> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(Failure::Rank(actual))
-    }
-}
-
-#[path = "lapack_cases/expert.rs"]
-mod expert;
-#[path = "lapack_cases/factors.rs"]
-mod factors;
-#[path = "lapack_cases/fixtures.rs"]
-mod fixtures;
-#[path = "lapack_cases/spectral.rs"]
-mod spectral;
-#[path = "lapack_cases/structured.rs"]
-mod structured;
-
-fn close(a: Complex64, b: Complex64, tol: f64) -> bool {
-    let difference = a - b;
-    let error = difference.re.hypot(difference.im);
-    let scale = b.re.hypot(b.im);
-    error.is_finite() && scale.is_finite() && error <= tol * (1. + scale)
-}
-
-#[derive(Clone, Copy)]
-enum Comparison {
-    Ordered,
-    Unordered,
-    Projective,
-}
-
-fn magnitude(value: Complex64) -> f64 {
-    value.re.hypot(value.im)
-}
-
-fn measure<T>(
-    runner: &mut Runner,
-    case: &Case,
-    mut state: T,
-    mut prepare: impl FnMut(Backend, &mut T),
-    mut call: impl FnMut(Backend, &mut T) -> Result<(), Failure>,
-    output: impl Fn(Backend, &T) -> Vec<Complex64>,
-    expected: Option<&[Complex64]>,
-    comparison: Comparison,
-    tolerance: f64,
-) {
-    let mut execute = |mode: Backend, state: &mut T| {
-        if mode == Backend::OpenBlas {
-            (call(mode, state), Route::Lapacke)
-        } else {
-            let (result, sme) =
-                lapack::benchmark::with_qr_backend(mode == Backend::Portable, || call(mode, state));
-            (
-                result,
-                if sme {
-                    Route::LapackSme
-                } else {
-                    Route::Portable
-                },
-            )
-        }
-    };
-
-    let mismatch = |actual: &[Complex64],
-                    expected: &[Complex64]|
-     -> Option<(usize, Complex64, Complex64)> {
-        if matches!(comparison, Comparison::Projective) {
-            let mut remaining: Vec<_> = expected.chunks_exact(2).collect();
-            for (index, pair) in actual.chunks_exact(2).enumerate() {
-                let distance = |other: &[Complex64]| {
-                    magnitude(pair[0] * other[1] - pair[1] * other[0])
-                        / (magnitude(pair[0]).hypot(magnitude(pair[1]))
-                            * magnitude(other[0]).hypot(magnitude(other[1])))
-                };
-                let best = remaining
-                    .iter()
-                    .enumerate()
-                    .map(|(i, other)| (i, distance(other)))
-                    .min_by(|a, b| a.1.total_cmp(&b.1));
-                if let Some((best, _)) = best.filter(|&(_, error)| error <= tolerance) {
-                    remaining.swap_remove(best);
-                } else {
-                    return Some((index, pair[0], expected[2 * index]));
-                }
+        let scale = 1. / (n as f64).sqrt();
+        for (i, row) in a.chunks_exact_mut(ld).enumerate() {
+            for value in &mut row[..n] {
+                *value = data.next() * scale;
+                let _ = data.next();
             }
-            None
-        } else if matches!(comparison, Comparison::Unordered) {
-            let mut remaining = expected.to_vec();
-            for (index, &value) in actual.iter().enumerate() {
-                let best = remaining
-                    .iter()
-                    .position(|&other| close(value, other, tolerance));
-                if let Some(best) = best {
-                    remaining.swap_remove(best);
-                } else {
-                    return Some((index, value, expected[index]));
-                }
-            }
-            None
-        } else {
-            actual
-                .iter()
-                .zip(expected)
-                .enumerate()
-                .find_map(|(index, (&a, &b))| (!close(a, b, tolerance)).then_some((index, a, b)))
+            row[i] += 2.;
         }
-    };
-    let format_mismatch = |(index, got, wanted)| format!("{index}\t{got:?}\t{wanted:?}");
-    prepare(Backend::OpenBlas, &mut state);
-    let (reference, baseline_invalid) = match execute(Backend::OpenBlas, &mut state).0 {
-        Err(error) => (Vec::new(), Some(format!("\t{error}\tsuccess"))),
-        Ok(()) => {
-            let values = output(Backend::OpenBlas, &state);
-            let invalid = if values
-                .iter()
-                .any(|v| !v.re.is_finite() || !v.im.is_finite())
-            {
-                Some("\tnonfinite result\tsuccess".into())
-            } else {
-                expected
-                    .and_then(|wanted| mismatch(&values, wanted))
-                    .map(format_mismatch)
-            };
-            (values, invalid)
-        }
-    };
-    let mut valid = vec![true; runner.options.backends.len()];
-    for (index, &mode) in runner.options.backends.iter().enumerate() {
-        let (invalid, route) = if mode == Backend::OpenBlas {
-            (baseline_invalid.clone(), Route::Lapacke)
-        } else if baseline_invalid.is_some() && expected.is_none() {
-            (
-                Some("\tOpenBLAS reference failed\tsuccess".into()),
-                Route::Portable,
-            )
-        } else {
-            prepare(mode, &mut state);
-            let (result, route) = execute(mode, &mut state);
-            let invalid = match result {
-                Ok(()) => mismatch(&output(mode, &state), expected.unwrap_or(&reference))
-                    .map(format_mismatch),
-                Err(error) => Some(format!("\t{error}\tsuccess")),
-            };
-            (invalid, route)
-        };
-        if let Some(details) = invalid {
-            valid[index] = false;
-            runner.invalid += 1;
-            writeln!(
-                runner.validation,
-                "{}\t{}\t{}\t0\t{details}",
-                case.id,
-                mode.name(),
-                Route::name(route as u8)
-            )
-            .unwrap();
-        }
-    }
-    runner.measure_with_prepare(
-        Workload {
-            id: &case.id,
-            level: "LAPACK",
-            work: 0.,
-            unit: "",
-        },
-        &valid,
-        0.,
-        &mut state,
-        |state, mode, _| prepare(mode, state),
-        |_, mode, state, _| {
-            let (result, route) = execute(mode, black_box(state));
-            result.unwrap_or_else(|error| panic!("{}: {error}", case.id));
-            route
-        },
-    );
-}
-
-struct Solve<T> {
-    a: Buffers<T>,
-    b: Buffers<T>,
-}
-
-fn solve<T: Value>(
-    runner: &mut Runner,
-    case: &Case,
-    data: &mut Data,
-    a: Buffers<T>,
-    mut row_product: impl FnMut(usize, usize, &[T]) -> T,
-    x: Option<Vec<T>>,
-    tolerance: f64,
-    mut run: impl FnMut(Backend, &mut [T], &mut [T]) -> Result<(), Failure>,
-) {
-    let Case { m, n, rhs, .. } = *case;
-    let x = x.unwrap_or_else(|| (0..n * rhs).map(|_| data.make()).collect());
-    let mut b = vec![T::zero(); m.max(n) * rhs];
-    let mut column = vec![T::zero(); n];
-    for j in 0..rhs {
-        for (i, value) in column.iter_mut().enumerate() {
-            *value = x[i * rhs + j];
-        }
-        for i in 0..m {
-            b[i * rhs + j] = row_product(i, j, &column);
-        }
-    }
-    let expected = x.into_iter().map(Value::complex).collect::<Vec<_>>();
-    let state = Solve {
-        a,
-        b: Buffers::new(b, m.max(n), rhs),
-    };
-    measure(
-        runner,
-        case,
-        state,
-        |mode, state| {
-            state.a.reset(mode);
-            state.b.reset(mode);
-        },
-        |mode, state| run(mode, &mut state.a.work, &mut state.b.work),
-        |mode, state| {
-            (0..n * rhs)
-                .map(|p| {
-                    let index = if mode == Backend::OpenBlas {
-                        (p % rhs) * m.max(n) + p / rhs
-                    } else {
-                        p
-                    };
-                    state.b.work[index].complex()
-                })
-                .collect()
-        },
-        Some(&expected),
-        Comparison::Ordered,
-        tolerance,
-    );
-}
-
-fn dense<T: Value>(case: &Case, data: &mut Data) -> Vec<T> {
-    let Case {
-        m,
-        n,
-        routine,
-        fixture,
-        ..
-    } = *case;
-    let k = m.min(n);
-    if fixture.condition().is_some() || fixture == Fixture::Cutoff {
-        let mut a = vec![T::zero(); m * n];
-        fixtures::diagonal(&mut a, m, n, |i| {
-            if fixture == Fixture::Cutoff && i >= k - 2 {
-                if i == k - 1 {
-                    1e-9 / 16.
-                } else {
-                    1e-9 * 16.
-                }
-            } else {
-                fixtures::condition_value(i, k, fixture.condition().unwrap_or(1e3))
-            }
-        });
-        let left = fixtures::Rotations::new(m, data);
-        left.rows(&mut a, n);
-        if matches!(
-            routine,
-            Routine::Posv
-                | Routine::Dposv
-                | Routine::Cposv
-                | Routine::Zposv
-                | Routine::Potrf
-                | Routine::Potrs
-        ) {
-            left.columns(&mut a, n);
-        } else {
-            fixtures::Rotations::new(n, data).columns(&mut a, n);
-        }
-        return a;
-    }
-    let scale = T::from_parts(1. / (m.max(n) as f64).sqrt(), 0.);
-    let mut a: Vec<_> = (0..m * n)
-        .map(|p| {
-            let (i, j) = (p / n, p % n);
-            let off = data.make::<T>() * scale;
-            if i == j {
-                off + T::from_parts(2., 0.)
-            } else {
-                off
-            }
-        })
-        .collect();
-    match routine {
-        Routine::Gelsy => a.copy_within(..n, (m - 1) * n),
-        Routine::Gelss => {
-            for row in a.chunks_exact_mut(n) {
-                row[n - 1] = row[0];
-            }
-        }
-        _ => {}
-    }
-    if fixture == Fixture::Pivot {
-        for j in 0..n {
-            a.swap(j, (m - 1) * n + j);
+        if case.routine == Routine::Getrf {
+            let (front, last) = a.split_at_mut((n - 1) * ld);
+            front[..n].swap_with_slice(&mut last[..n]);
         }
     }
     a
 }
 
-fn matrix<T>(a: &mut [T], m: usize, n: usize) -> MatrixMut<'_, T> {
-    MatrixMut::new(a, m, n).unwrap()
+struct Factors {
+    work: Vec<f64>,
+    pivots: Vec<usize>,
+    vendor_pivots: Vec<i32>,
+    tau: Vec<f64>,
+    qr_work: Vec<f64>,
 }
 
-fn dot<T: MatrixScalar>(a: &[T], b: &[T]) -> T {
-    a.iter().zip(b).fold(T::zero(), |sum, (&a, &b)| sum + a * b)
+fn dot(x: &[f64], y: &[f64]) -> f64 {
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
-fn dense_solve<T: Value>(
-    runner: &mut Runner,
+fn check(
     case: &Case,
-    data: &mut Data,
-    mut a: Vec<T>,
-    tolerance: f64,
-    run: impl FnMut(Backend, &mut [T], &mut [T]) -> Result<(), Failure>,
-) {
-    let Case {
-        m,
-        n,
-        rhs,
-        routine,
-        fixture,
-        ..
-    } = *case;
-    if matches!(routine, Routine::Posv | Routine::Sysv | Routine::Hesv)
-        && fixture.condition().is_none()
-    {
-        for i in 0..n {
-            for j in 0..i {
-                a[i * n + j] = a[j * n + i].conj();
+    mode: Backend,
+    factors: &Factors,
+    probe: &[f64],
+    projection: &[f64],
+) -> Option<String> {
+    let n = case.n;
+    let ld = case.leading_dimension;
+    let entry = |i, j| {
+        let index = if mode == Backend::OpenBlas {
+            j * ld + i
+        } else {
+            i * ld + j
+        };
+        factors.work[index]
+    };
+    let chol = case.routine == Routine::Potrf;
+    let mut actual: Vec<f64> = (0..n)
+        .map(|i| {
+            (i..n)
+                .map(|j| (if chol { entry(j, i) } else { entry(i, j) }) * probe[j])
+                .sum()
+        })
+        .collect();
+    let mut expected = projection.to_vec();
+    if case.routine == Routine::Geqrf {
+        // Q is the product of the stored Householder reflectors.
+        for (j, &tau) in factors.tau.iter().enumerate().rev() {
+            let mut inner = actual[j];
+            for (i, &value) in actual.iter().enumerate().skip(j + 1) {
+                inner += entry(i, j) * value;
             }
-            let sign = if matches!(routine, Routine::Sysv | Routine::Hesv) && i % 2 == 0 {
-                -1.
-            } else {
-                1.
-            };
-            a[i * n + i] = T::from_parts(sign * (n as f64).sqrt(), 0.);
+            inner *= tau;
+            actual[j] -= inner;
+            for (i, value) in actual.iter_mut().enumerate().skip(j + 1) {
+                *value -= entry(i, j) * inner;
+            }
         }
-        if matches!(routine, Routine::Sysv | Routine::Hesv) {
-            a[0] = T::zero();
-            a[n * n - 1] = T::zero();
-            a[n - 1] = T::from_parts(2., 0.);
-            a[(n - 1) * n] = a[n - 1];
+    } else {
+        if !chol {
+            // LAPACKE pivots are one-based, Rust's pivots are zero-based.
+            for i in 0..n {
+                let pivot = if mode == Backend::OpenBlas {
+                    factors.vendor_pivots[i].wrapping_sub(1) as usize
+                } else {
+                    factors.pivots[i]
+                };
+                if !(i..n).contains(&pivot) {
+                    return Some(format!("{i}\tinvalid pivot {pivot}\t{}..{n}", i));
+                }
+                expected.swap(i, pivot);
+            }
+        }
+        // Work backwards so the input entries that later rows need stay intact.
+        for i in (0..n).rev() {
+            let lower = (0..i).map(|j| entry(i, j) * actual[j]).sum::<f64>();
+            let diagonal = if chol { entry(i, i) } else { 1. };
+            actual[i] = lower + diagonal * actual[i];
         }
     }
-    let noise = (fixture == Fixture::Noisy).then(|| {
-        assert!(m > n);
-        fixtures::diagonal(&mut a, m, n, |i| fixtures::condition_value(i, n, 2.));
-        let left = fixtures::Rotations::new(m, data);
-        left.rows(&mut a, n);
-        fixtures::Rotations::new(n, data).columns(&mut a, n);
-        let mut noise = vec![T::zero(); m * rhs];
-        for j in 0..rhs {
-            noise[(n + j % (m - n)) * rhs + j] = T::from_parts(0.125, 0.);
-        }
-        left.rows(&mut noise, rhs);
-        noise
-    });
-    let x = (m < n || matches!(routine, Routine::Gelss | Routine::Gelsy)).then(|| {
-        // AᴴY lies in the row space of A, so it is the minimum-norm
-        // solution to A X = A (AᴴY), including for deficient rank.
-        let y: Vec<T> = (0..m * rhs).map(|_| data.make()).collect();
-        (0..n * rhs)
-            .map(|p| {
-                let (i, j) = (p / rhs, p % rhs);
-                (0..m).fold(T::zero(), |sum, k| {
-                    sum + a[k * n + i].conj() * y[k * rhs + j]
-                })
-            })
-            .collect()
-    });
-    let owned = Buffers::new(a.clone(), m, n);
-    solve(
-        runner,
-        case,
-        data,
-        owned,
-        |i, j, x| {
-            dot(&a[i * n..(i + 1) * n], x) + noise.as_ref().map_or(T::zero(), |v| v[i * rhs + j])
-        },
-        x,
-        tolerance,
-        run,
-    );
+    actual
+        .iter()
+        .zip(&expected)
+        .enumerate()
+        .find_map(|(index, (&got, &reference))| {
+            (!(got - reference).abs().is_finite() || (got - reference).abs() > 1e-8)
+                .then(|| format!("{index}\t{got}\t{reference}"))
+        })
 }
 
 pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
-    let Case {
-        m, n, rhs, routine, ..
-    } = *case;
-    let (mi, ni, ri, ldb) = (m as i32, n as i32, rhs as i32, m.max(n) as i32);
-    let mut data = Data::for_case(runner, case);
-    let mut pivots = vec![0; n];
-    let mut vendor_pivots = vec![0; n];
-    use Routine::*;
-    match routine {
-        Gesv | Sgesv | Cgesv | Zgesv => {
-            macro_rules! gesv {
-                ($ty:ty, $symbol:literal, $tolerance:expr) => {{
-                    let vendor = lapacke_fn!(
-                        lib,
-                        $symbol,
-                        i32,
-                        i32,
-                        i32,
-                        *mut $ty,
-                        i32,
-                        *mut i32,
-                        *mut $ty,
-                        i32
-                    );
-                    let a = dense(case, &mut data);
-                    dense_solve(runner, case, &mut data, a, $tolerance, |mode, a, b| {
-                        if mode == Backend::OpenBlas {
-                            info(unsafe {
-                                vendor(
-                                    COL,
-                                    ni,
-                                    ri,
-                                    a.as_mut_ptr(),
-                                    ni,
-                                    vendor_pivots.as_mut_ptr(),
-                                    b.as_mut_ptr(),
-                                    ldb,
-                                )
-                            })
-                        } else {
-                            Ok(lapack::gesv(
-                                matrix(a, n, n),
-                                &mut pivots,
-                                matrix(b, n, rhs),
-                            )?)
-                        }
-                    });
-                }};
-            }
-            match routine {
-                Gesv => gesv!(f64, c"LAPACKE_dgesv", 1e-8),
-                Sgesv => gesv!(f32, c"LAPACKE_sgesv", 2e-4),
-                Cgesv => gesv!(Complex32, c"LAPACKE_cgesv", 2e-4),
-                Zgesv => gesv!(Complex64, c"LAPACKE_zgesv", 1e-8),
-                _ => unreachable!(),
-            }
-        }
-        Posv | Dposv | Cposv | Zposv => {
-            macro_rules! posv {
-                ($ty:ty, $symbol:literal, $tolerance:expr) => {{
-                    let vendor = lapacke_fn!(
-                        lib,
-                        $symbol,
-                        i32,
-                        c_char,
-                        i32,
-                        i32,
-                        *mut $ty,
-                        i32,
-                        *mut $ty,
-                        i32
-                    );
-                    let a = dense(case, &mut data);
-                    dense_solve(runner, case, &mut data, a, $tolerance, |mode, a, b| {
-                        if mode == Backend::OpenBlas {
-                            info(unsafe {
-                                vendor(COL, LOWER, ni, ri, a.as_mut_ptr(), ni, b.as_mut_ptr(), ldb)
-                            })
-                        } else {
-                            Ok(lapack::posv(
-                                Triangle::Lower,
-                                matrix(a, n, n),
-                                matrix(b, n, rhs),
-                            )?)
-                        }
-                    });
-                }};
-            }
-            match routine {
-                Posv => posv!(f32, c"LAPACKE_sposv", 2e-4),
-                Dposv => posv!(f64, c"LAPACKE_dposv", 1e-8),
-                Cposv => posv!(Complex32, c"LAPACKE_cposv", 2e-4),
-                Zposv => posv!(Complex64, c"LAPACKE_zposv", 1e-8),
-                _ => unreachable!(),
-            }
-        }
-        Gels | Cgels | Zgels => {
-            macro_rules! gels {
-                ($ty:ty, $name:literal, $rust:path, $tolerance:expr) => {{
-                    let vendor = lapacke_fn!(
-                        lib,
-                        $name,
-                        i32,
-                        c_char,
-                        i32,
-                        i32,
-                        i32,
-                        *mut $ty,
-                        i32,
-                        *mut $ty,
-                        i32
-                    );
-                    let a = dense(case, &mut data);
-                    dense_solve(runner, case, &mut data, a, $tolerance, |mode, a, b| {
-                        if mode == Backend::OpenBlas {
-                            info(unsafe {
-                                vendor(
-                                    COL,
-                                    NORMAL,
-                                    mi,
-                                    ni,
-                                    ri,
-                                    a.as_mut_ptr(),
-                                    mi,
-                                    b.as_mut_ptr(),
-                                    ldb,
-                                )
-                            })
-                        } else {
-                            Ok($rust(
-                                Transpose::None,
-                                matrix(a, m, n),
-                                matrix(b, m.max(n), rhs),
-                            )?)
-                        }
-                    });
-                }};
-            }
-            match routine {
-                Gels => gels!(f64, c"LAPACKE_dgels", lapack::gels, 1e-9),
-                Cgels => gels!(Complex32, c"LAPACKE_cgels", lapack::complex_qr::gels, 5e-5),
-                Zgels => gels!(Complex64, c"LAPACKE_zgels", lapack::complex_qr::gels, 1e-9),
-                _ => unreachable!(),
-            }
-        }
-        Gelsy | Gelss => {
-            let cutoff = 1e-9;
-            let mut singular = vec![0.; m.min(n)];
-            let mut rank = 0;
-            let (gelsy, gelss) = (
-                lapacke_fn!(
-                    lib,
-                    c"LAPACKE_dgelsy",
-                    i32,
-                    i32,
-                    i32,
-                    i32,
-                    *mut f64,
-                    i32,
-                    *mut f64,
-                    i32,
-                    *mut i32,
-                    f64,
-                    *mut i32
-                ),
-                lapacke_fn!(
-                    lib,
-                    c"LAPACKE_dgelss",
-                    i32,
-                    i32,
-                    i32,
-                    i32,
-                    *mut f64,
-                    i32,
-                    *mut f64,
-                    i32,
-                    *mut f64,
-                    f64,
-                    *mut i32
-                ),
-            );
-            let a = dense(case, &mut data);
-            let tolerance = if case.fixture == Fixture::Cutoff {
-                1e-6
-            } else {
-                1e-8
-            };
-            dense_solve(runner, case, &mut data, a, tolerance, |mode, a, b| {
-                let actual = match (mode, routine) {
-                    (Backend::OpenBlas, Gelsy) => {
-                        vendor_pivots.fill(0);
-                        info(unsafe {
-                            gelsy(
-                                COL,
-                                mi,
-                                ni,
-                                ri,
-                                a.as_mut_ptr(),
-                                mi,
-                                b.as_mut_ptr(),
-                                ldb,
-                                vendor_pivots.as_mut_ptr(),
-                                cutoff,
-                                &mut rank,
-                            )
-                        })?;
-                        rank as usize
-                    }
-                    (Backend::OpenBlas, _) => {
-                        info(unsafe {
-                            gelss(
-                                COL,
-                                mi,
-                                ni,
-                                ri,
-                                a.as_mut_ptr(),
-                                mi,
-                                b.as_mut_ptr(),
-                                ldb,
-                                singular.as_mut_ptr(),
-                                cutoff,
-                                &mut rank,
-                            )
-                        })?;
-                        rank as usize
-                    }
-                    (_, Gelsy) => lapack::gelsy(
-                        matrix(a, m, n),
-                        matrix(b, m.max(n), rhs),
-                        &mut pivots,
-                        cutoff,
-                    )?,
-                    _ => lapack::gelss(
-                        matrix(a, m, n).as_ref(),
-                        matrix(b, m.max(n), rhs),
-                        &mut singular,
-                        cutoff,
-                    )?,
-                };
-                check_rank(actual, m.min(n) - 1)
-            });
-        }
-        Sysv | Hesv => {
-            macro_rules! indefinite {
-                ($ty:ty, $symbol:literal, $rust:path) => {{
-                    let vendor = lapacke_fn!(
-                        lib,
-                        $symbol,
-                        i32,
-                        c_char,
-                        i32,
-                        i32,
-                        *mut $ty,
-                        i32,
-                        *mut i32,
-                        *mut $ty,
-                        i32
-                    );
-                    let mut pivots = vec![lapack::SymmetricPivot::default(); n];
-                    let a = dense(case, &mut data);
-                    dense_solve(runner, case, &mut data, a, 1e-9, |mode, a, b| {
-                        if mode == Backend::OpenBlas {
-                            info(unsafe {
-                                vendor(
-                                    COL,
-                                    LOWER,
-                                    ni,
-                                    ri,
-                                    a.as_mut_ptr(),
-                                    ni,
-                                    vendor_pivots.as_mut_ptr(),
-                                    b.as_mut_ptr(),
-                                    ldb,
-                                )
-                            })
-                        } else {
-                            Ok($rust(
-                                Triangle::Lower,
-                                matrix(a, n, n),
-                                &mut pivots,
-                                matrix(b, n, rhs),
-                            )?)
-                        }
-                    });
-                }};
-            }
-            if routine == Sysv {
-                indefinite!(f64, c"LAPACKE_dsysv", lapack::sysv);
-            } else {
-                indefinite!(Complex64, c"LAPACKE_zhesv", lapack::hesv);
-            }
-        }
-        Getrf | Getrs | Potrf | Potrs | Geqrf | Geqp3 | Ormqr => {
-            factors::run(runner, case, lib, &mut data)
-        }
-        Gtsv | Gttrf | Gttrs | Gbsv | Gbtrf | Gbtrs => {
-            structured::run(runner, case, lib, &mut data)
-        }
-        Gecon | Gerfs => expert::run(runner, case, lib, &mut data),
-        Syev | Syevd | Heev | Gesvd | Gesdd | Geev | Ggev | Gees | Gges => {
-            spectral::run(runner, case, lib, &mut data)
-        }
+    let (n, ld) = (case.n, case.leading_dimension);
+    let (ni, ldi) = (n as i32, ld as i32);
+    let key = match case.routine {
+        Routine::Getrf => format!("lu-{n}x{n}-0x0-pivot"),
+        Routine::Potrf => format!("chol-{n}x{n}-0x0-cond2"),
+        Routine::Geqrf => format!("qr-{n}x{n}-0x0"),
+        _ => unreachable!(),
+    };
+    let mut data = Data::new(runner.options.seed, &key);
+    let row = fixture(case, &mut data);
+    let column = super::fixture_data::column_major(&row, n, ld);
+    let probe: Vec<_> = (0..n).map(|_| data.next()).collect();
+    let projection: Vec<_> = row.chunks_exact(ld).map(|r| dot(r, &probe)).collect();
+    let mut factors = Factors {
+        work: vec![0.; n * ld],
+        pivots: vec![0; n],
+        vendor_pivots: vec![0; n],
+        tau: vec![0.; n],
+        qr_work: Vec::new(),
+    };
+
+    // Resolve once, before measurement. Query vendor-owned QR workspace capacity.
+    let getrf = lib.dgetrf();
+    let potrf = lib.dpotrf();
+    let geqrf = lib.dgeqrf();
+    if case.routine == Routine::Geqrf {
+        let mut size = 0.;
+        let info = unsafe {
+            geqrf(
+                COL,
+                ni,
+                ni,
+                factors.work.as_mut_ptr(),
+                ldi,
+                factors.tau.as_mut_ptr(),
+                &mut size,
+                -1,
+            )
+        };
+        assert!(
+            info == 0 && size.is_finite() && size >= 1. && size <= i32::MAX as f64,
+            "invalid LAPACKE_dgeqrf_work workspace query: info={info}, size={size}"
+        );
+        factors.qr_work.resize(size as usize, 0.);
     }
+
+    let reset = |state: &mut Factors, mode| {
+        let input = if mode == Backend::OpenBlas {
+            &column
+        } else {
+            &row
+        };
+        state.work.copy_from_slice(input);
+    };
+    let exec = |mode, state: &mut Factors| {
+        if mode == Backend::OpenBlas {
+            let info = unsafe {
+                match case.routine {
+                    Routine::Getrf => getrf(
+                        COL,
+                        ni,
+                        ni,
+                        state.work.as_mut_ptr(),
+                        ldi,
+                        state.vendor_pivots.as_mut_ptr(),
+                    ),
+                    Routine::Potrf => potrf(COL, LOWER, ni, state.work.as_mut_ptr(), ldi),
+                    Routine::Geqrf => geqrf(
+                        COL,
+                        ni,
+                        ni,
+                        state.work.as_mut_ptr(),
+                        ldi,
+                        state.tau.as_mut_ptr(),
+                        state.qr_work.as_mut_ptr(),
+                        state.qr_work.len() as i32,
+                    ),
+                    _ => unreachable!(),
+                }
+            };
+            (
+                Route::Lapacke,
+                (info != 0).then(|| format!("\tLAPACKE info={info}\tsuccess")),
+            )
+        } else {
+            let (result, sme) =
+                lapack::benchmark::with_qr_backend(mode == Backend::Portable, || {
+                    let a = MatrixMut::with_stride(&mut state.work, n, n, ld).unwrap();
+                    match case.routine {
+                        Routine::Getrf => lapack::getrf(a, &mut state.pivots),
+                        Routine::Potrf => lapack::potrf(Triangle::Lower, a),
+                        Routine::Geqrf => lapack::geqrf(a, &mut state.tau),
+                        _ => unreachable!(),
+                    }
+                });
+            let route = if sme {
+                Route::LapackSme
+            } else {
+                Route::Portable
+            };
+            (
+                route,
+                result.err().map(|error| format!("\t{error}\tsuccess")),
+            )
+        }
+    };
+    let valid = runner.validate(case, |_, mode| {
+        reset(&mut factors, mode);
+        let (route, error) = exec(mode, &mut factors);
+        (
+            route,
+            error.or_else(|| check(case, mode, &factors, &probe, &projection)),
+        )
+    });
+    runner.measure(
+        case,
+        &valid,
+        &mut factors,
+        reset,
+        |_, mode, state| {
+            let (route, error) = exec(mode, black_box(state));
+            assert!(
+                error.is_none(),
+                "{}: {}",
+                case.id,
+                error.unwrap_or_default()
+            );
+            route
+        },
+        |_| None,
+    );
 }

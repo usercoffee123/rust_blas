@@ -1,5 +1,8 @@
 # Grouped-B SME prototype
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](../../performance/blas-comparison.md) is the current benchmark.
+
 This directory records the experimental build for large FP32 GEMM. It
 packs bounded groups of B's column tiles and reuses each group across A's
 row panels without splitting the accumulation depth. It is not compiled

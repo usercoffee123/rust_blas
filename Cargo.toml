@@ -7,6 +7,7 @@ build = "build.rs"
 repository = "https://github.com/usercoffee123/rust_blas"
 license-file.workspace = true
 publish = false
+autobenches = false
 include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md"]
 
 [workspace]
@@ -40,78 +41,7 @@ reference-blas = []
 reference-lapack = ["reference-blas"]
 
 [[bench]]
-name = "level1"
-harness = false
-
-[[bench]]
-name = "reference_level1"
-harness = false
-required-features = ["reference-blas"]
-
-[[bench]]
-name = "openblas_level1"
-path = "benches/openblas_level1.rs"
-harness = false
-required-features = ["openblas-bench"]
-
-[[bench]]
-name = "level2"
-harness = false
-
-[[bench]]
-name = "level3"
-harness = false
-
-[[bench]]
-name = "threaded_gemm"
-harness = false
-required-features = ["threading", "openblas-bench"]
-
-[[bench]]
-name = "metal_gemm"
-harness = false
-required-features = ["metal"]
-
-[[bench]]
-name = "parity_probe"
-harness = false
-required-features = ["openblas-bench", "sme2-gemv", "sme2-gemm"]
-
-[[bench]]
 name = "blas_compare"
 path = "benches/blas_compare/main.rs"
 harness = false
 required-features = ["openblas-bench"]
-
-[[bench]]
-name = "lapack"
-harness = false
-
-[[bench]]
-name = "ndarray_workflow"
-harness = false
-required-features = ["ndarray"]
-
-[[bench]]
-name = "lapack_qr"
-harness = false
-
-[[bench]]
-name = "lapack_symmetric_eigen"
-harness = false
-
-[[bench]]
-name = "lapack_complex_qr"
-harness = false
-
-[[bench]]
-name = "lapack_svd"
-harness = false
-
-[[bench]]
-name = "lapack_structured"
-harness = false
-
-[[bench]]
-name = "lapack_general_eigen"
-harness = false

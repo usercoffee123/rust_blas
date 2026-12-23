@@ -12,12 +12,7 @@ pub const UNIT: i32 = 132;
 pub const LEFT: i32 = 141;
 pub const RIGHT: i32 = 142;
 
-#[cfg_attr(feature = "openblas-bench", link(name = "openblas"))]
 extern "C" {
-    #[cfg(feature = "openblas-bench")]
-    pub fn openblas_set_num_threads(threads: i32);
-    #[cfg(feature = "openblas-bench")]
-    pub fn openblas_get_config() -> *const std::ffi::c_char;
     pub fn cblas_sgemm(
         layout: i32,
         op_a: i32,

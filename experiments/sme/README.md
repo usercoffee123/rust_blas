@@ -1,5 +1,8 @@
 # Apple M4 SME SGEMM experiment
 
+This document records an earlier measurement suite and its original commands.
+The [Intel oneMKL workload comparison](../performance/blas-comparison.md) is the current benchmark.
+
 This prototype executes Arm SME's FP32 `FMOPA` instruction directly. It
 accumulates one output tile in ZA, uses predicates for partial tiles, and
 transposes A into a reusable scratch buffer. It supports contiguous row-major

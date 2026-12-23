@@ -406,6 +406,15 @@ fn factor_with_workspace<T: LapackReal>(
         factor_panel(a, tau, 0, n, v, work);
         return;
     }
+    let mut fallback = None;
+    let gemm = gemm_or_default(gemm, &mut fallback);
+    if std::mem::size_of::<T>() == std::mem::size_of::<f64>()
+        && m.min(n) >= 1024
+        && gemm.has_f64_sme()
+        && factor_compact_blocks(a, tau, v, work, panels, gemm)
+    {
+        return;
+    }
     let [vectors, weights, product] = panels;
     let sizes = (m.checked_mul(BLOCK), n.checked_mul(BLOCK));
     let Some((vectors_len, product_len)) = sizes.0.zip(sizes.1) else {
@@ -419,8 +428,6 @@ fn factor_with_workspace<T: LapackReal>(
         factor_panel(a, tau, 0, n, v, work);
         return;
     }
-    let mut fallback = None;
-    let gemm = gemm_or_default(gemm, &mut fallback);
     for start in (0..tau.len()).step_by(BLOCK) {
         let end = start + BLOCK;
         if end >= tau.len() || n - end < BLOCK {
@@ -471,6 +478,131 @@ fn factor_with_workspace<T: LapackReal>(
             )
             .expect("QR block update shapes agree"),
         );
+    }
+}
+
+fn factor_compact_blocks<T: LapackReal>(
+    a: &mut MatrixMut<'_, T>,
+    tau: &mut [T],
+    v: &mut [T],
+    work: &mut [T],
+    panels: &mut [Vec<T>; 3],
+    gemm: &mut GemmWorkspace,
+) -> bool {
+    let (m, n) = a.shape();
+    // Use the cache-blocked projection kernel when the reduction is deep.
+    let block = if m.min(n) >= 3072 { 128 } else { 64 };
+    let [vectors, transform, products] = panels;
+    let Some((vectors_len, products_len)) = m.checked_mul(block).zip(n.checked_mul(2 * block))
+    else {
+        return false;
+    };
+    if resize_workspace(vectors, vectors_len, T::zero()).is_err()
+        || resize_workspace(transform, block * block, T::zero()).is_err()
+        || resize_workspace(products, products_len, T::zero()).is_err()
+    {
+        return false;
+    }
+
+    for start in (0..tau.len()).step_by(block) {
+        let end = start + block;
+        if end >= tau.len() || n - end < block {
+            factor_panel(a, &mut tau[start..], start, n, v, work);
+            break;
+        }
+        let (rows, cols) = (m - start, n - end);
+        let scalars = &mut tau[start..end];
+        let mut input = subview(a, start, start, rows, block);
+        let mut panel = pack_columns(&input, vectors).expect("allocated packed QR panel");
+        for (j, scalar) in scalars.iter_mut().enumerate() {
+            *scalar = factor_column(&mut panel, j, v);
+        }
+        unpack_columns(&mut input, panel.as_ref());
+        // Reuse the packed columns as Vᵀ after writing back the factors.
+        for (j, &scalar) in scalars.iter().enumerate() {
+            let column = panel.row_mut(j);
+            if scalar == T::zero() {
+                column.fill(T::zero());
+            } else {
+                column[..j].fill(T::zero());
+                column[j] = T::one();
+            }
+        }
+
+        let panel = panel.as_ref();
+        let mut gram = MatrixMut::new(products, block, block).expect("allocated QR Gram matrix");
+        super::report_gemm_backend(
+            gemm.mul_mat_into_with(
+                panel,
+                panel,
+                gram.reborrow(),
+                GemmOptions {
+                    op_b: Transpose::Transpose,
+                    ..Default::default()
+                },
+            )
+            .expect("QR block Gram shapes agree"),
+        );
+        let mut transform =
+            MatrixMut::new(transform, block, block).expect("allocated QR transform");
+        form_triangular_transform(gram.as_ref(), scalars, &mut transform, work);
+
+        // Apply C ← C − V(Tᵀ(VᵀC)) with dense products on the native workspace.
+        let trailing = subview(a, start, end, rows, cols);
+        let (projected, transformed) = products.split_at_mut(block * cols);
+        let mut projected = MatrixMut::new(projected, block, cols).unwrap();
+        let mut transformed = MatrixMut::new(transformed, block, cols).unwrap();
+        super::report_gemm_backend(
+            gemm.mul_mat_into(panel, trailing.as_ref(), projected.reborrow())
+                .expect("QR block projection shapes agree"),
+        );
+        super::report_gemm_backend(
+            gemm.mul_mat_into_with(
+                transform.as_ref(),
+                projected.as_ref(),
+                transformed.reborrow(),
+                GemmOptions {
+                    op_a: Transpose::Transpose,
+                    ..Default::default()
+                },
+            )
+            .expect("QR block transform shapes agree"),
+        );
+        super::report_gemm_backend(
+            gemm.mul_mat_into_with(
+                panel,
+                transformed.as_ref(),
+                trailing,
+                GemmOptions {
+                    alpha: -T::one(),
+                    beta: T::one(),
+                    op_a: Transpose::Transpose,
+                    ..Default::default()
+                },
+            )
+            .expect("QR block update shapes agree"),
+        );
+    }
+    true
+}
+
+fn form_triangular_transform<T: LapackReal>(
+    gram: MatrixRef<'_, T>,
+    tau: &[T],
+    transform: &mut MatrixMut<'_, T>,
+    work: &mut [T],
+) {
+    // The product of the reflectors is I − V T Vᵀ. Form each column of T
+    // using the already-computed triangular part and the Gram matrix.
+    for (j, &scalar) in tau.iter().enumerate() {
+        transform.row_mut(j)[..j].fill(T::zero());
+        transform[(j, j)] = scalar;
+        for i in 0..j {
+            work[i] = -scalar * gram[(i, j)];
+        }
+        for i in 0..j {
+            transform[(i, j)] = matrix_dot(&transform.row(i)[i..j], &work[i..j]);
+        }
     }
 }
 
