@@ -6,11 +6,25 @@ use blas_rust::{
 #[test]
 fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
     for n in [129, 193, 256, 257, 517, 1027] {
-        check_cholesky_reconstruction(n);
+        check_cholesky_reconstruction(n, potrf);
     }
 }
 
-fn check_cholesky_reconstruction(n: usize) {
+#[cfg(feature = "threading")]
+#[test]
+fn threaded_cholesky_preserves_the_unused_triangle_and_padding() {
+    let mut workspace = blas_rust::LinearAlgebraWorkspace::portable();
+    workspace
+        .gemm_workspace()
+        .set_num_threads(std::num::NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    check_cholesky_reconstruction(1027, |triangle, a| workspace.potrf(triangle, a));
+}
+
+fn check_cholesky_reconstruction(
+    n: usize,
+    mut factorize: impl FnMut(Triangle, MatrixMut<'_, f64>) -> Result<(), LapackError>,
+) {
     let stride = n + 2;
     let sentinel = -19.;
     let factor = |i: usize, j: usize| {
@@ -39,7 +53,7 @@ fn check_cholesky_reconstruction(n: usize) {
                 }
             }
         }
-        potrf(
+        factorize(
             triangle,
             MatrixMut::with_stride(&mut a, n, n, stride).unwrap(),
         )
@@ -116,6 +130,48 @@ fn packed_lu_panel_handles_odd_order_padding_and_pivots() {
                 .all(|row| row[n..].iter().all(|&value| value == 123.)));
         }
     }
+}
+
+#[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+#[test]
+fn threaded_lu_solves_padded_dense_matrix_with_partial_tiles() {
+    let (n, stride) = (1025, 1032);
+    let solution: Vec<_> = (0..n).map(|j| (j % 7) as f64 - 3.).collect();
+    let mut data = vec![123.; n * stride];
+    let mut rhs = vec![0.; n];
+    for (i, row) in data.chunks_exact_mut(stride).enumerate() {
+        let pivot = n - 1 - i;
+        for (j, (entry, &x)) in row[..n].iter_mut().zip(&solution).enumerate() {
+            *entry = ((i * 11 + j * 17 + i * j) % 31) as f64 / (64 * n) as f64;
+            if j == pivot {
+                *entry += 4.;
+            }
+            rhs[i] += *entry * x;
+        }
+    }
+    let mut lu = blas_rust::LinearAlgebraWorkspace::new();
+    lu.gemm_workspace()
+        .set_num_threads(std::num::NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    let mut pivots = vec![0; n];
+    lu.getrf(
+        MatrixMut::with_stride(&mut data, n, n, stride).unwrap(),
+        &mut pivots,
+    )
+    .unwrap();
+    assert_eq!(pivots[0], n - 1);
+    lu.getrs(
+        Transpose::None,
+        MatrixRef::with_stride(&data, n, n, stride).unwrap(),
+        &pivots,
+        MatrixMut::new(&mut rhs, n, 1).unwrap(),
+    )
+    .unwrap();
+    assert!(rhs
+        .iter()
+        .zip(solution)
+        .all(|(x, expected)| (x - expected).abs() < 1e-11));
+    assert!(data.chunks_exact(stride).all(|row| row[n..] == [123.; 7]));
 }
 
 #[test]

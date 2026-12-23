@@ -1,7 +1,7 @@
 use super::cases::{Case, Routine};
 use super::fixture_data::Data;
 use super::lapacke::{Lapacke, COL};
-use super::{Backend, Route, Runner};
+use super::{Backend, Context, Route, Runner};
 use blas_rust::{lapack, MatrixMut, Triangle};
 use std::ffi::c_char;
 use std::hint::black_box;
@@ -193,7 +193,10 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         };
         state.work.copy_from_slice(input);
     };
-    let exec = |mode, state: &mut Factors| {
+    // Use the same reusable workspace at every worker limit in a sweep.
+    // The ordinary benchmark keeps its standalone LAPACK entry points.
+    let threaded = runner.options.threaded;
+    let exec = |ctx: &mut Context, mode, state: &mut Factors| {
         if mode == Backend::OpenBlas {
             let info = unsafe {
                 match case.routine {
@@ -224,16 +227,30 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
                 (info != 0).then(|| format!("\tLAPACKE info={info}\tsuccess")),
             )
         } else {
-            let (result, sme) =
-                lapack::benchmark::with_qr_backend(mode == Backend::Portable, || {
-                    let a = MatrixMut::with_stride(&mut state.work, n, n, ld).unwrap();
+            let portable = mode == Backend::Portable;
+            let (result, sme) = lapack::benchmark::with_qr_backend(portable, || {
+                let a = MatrixMut::with_stride(&mut state.work, n, n, ld).unwrap();
+                if threaded {
+                    let workspace = if portable {
+                        &mut ctx.portable
+                    } else {
+                        &mut ctx.native
+                    };
+                    match case.routine {
+                        Routine::Getrf => workspace.getrf(a, &mut state.pivots),
+                        Routine::Potrf => workspace.potrf(Triangle::Lower, a),
+                        Routine::Geqrf => workspace.geqrf(a, &mut state.tau),
+                        _ => unreachable!(),
+                    }
+                } else {
                     match case.routine {
                         Routine::Getrf => lapack::getrf(a, &mut state.pivots),
                         Routine::Potrf => lapack::potrf(Triangle::Lower, a),
                         Routine::Geqrf => lapack::geqrf(a, &mut state.tau),
                         _ => unreachable!(),
                     }
-                });
+                }
+            });
             let route = if sme {
                 Route::LapackSme
             } else {
@@ -245,9 +262,9 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
             )
         }
     };
-    let valid = runner.validate(case, |_, mode| {
+    let valid = runner.validate(case, |ctx, mode| {
         reset(&mut factors, mode);
-        let (route, error) = exec(mode, &mut factors);
+        let (route, error) = exec(ctx, mode, &mut factors);
         (
             route,
             error.or_else(|| check(case, mode, &factors, &probe, &projection)),
@@ -258,8 +275,8 @@ pub(super) fn run(runner: &mut Runner, case: &Case, lib: &Lapacke) {
         &valid,
         &mut factors,
         reset,
-        |_, mode, state| {
-            let (route, error) = exec(mode, black_box(state));
+        |ctx, mode, state| {
+            let (route, error) = exec(ctx, mode, black_box(state));
             assert!(
                 error.is_none(),
                 "{}: {}",

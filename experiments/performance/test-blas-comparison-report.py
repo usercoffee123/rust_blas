@@ -1,7 +1,7 @@
 """Regression checks for headline claims without running timing cases."""
 
 from collections import Counter
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 from io import StringIO
 import json
@@ -13,6 +13,36 @@ from unittest.mock import patch
 
 
 REPORT = runpy.run_path(str(Path(__file__).with_name("report-blas-comparison.py")))
+RUNNER = runpy.run_path(str(Path(__file__).with_name("run-blas-comparison.py")))
+
+
+class SweepTests(unittest.TestCase):
+    def test_cpu_speedup_excludes_gpu_and_route_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            reports = {}
+            for workers in (1, 2, 4, 8):
+                report = out / str(workers)
+                report.mkdir()
+                reports[workers] = report
+                rows = [
+                    ("L3-sgemm-test-nn", "openblas", "openblas", 100 / workers, "1", 0, 1),
+                    ("L3-sgemm-test-nn", "metal", "gpu", 80, "1.25", 0, 1),
+                    ("L3-dgemm-test-nn", "openblas", "openblas", 200 / workers, "1", 0, 1),
+                    ("L3-dgemm-test-nn", "metal", "sme" if workers == 1 else "portable", 180, "1.11", 0, 1),
+                ]
+                REPORT["csv_file"](report / "case-results.csv",
+                                   "case backend actual median_ns median_speedup failed_runs valid_runs".split(), rows)
+            with redirect_stdout(StringIO()):
+                RUNNER["write_sweep"](out, reports, "metal")
+            with (out / "thread-sweep.csv").open(newline="") as stream:
+                rows = {(row["case"], row["backend"], row["cpu_worker_cap"]): row for row in csv.DictReader(stream)}
+            self.assertEqual(len(rows), 16)
+            gpu = rows["L3-sgemm-test-nn", "metal", "8"]
+            self.assertEqual(gpu["configured_cpu_workers"], "")
+            self.assertEqual(gpu["speedup_vs_one_worker"], "")
+            self.assertEqual(rows["L3-sgemm-test-nn", "openblas", "8"]["speedup_vs_one_worker"], "8.0")
+            self.assertEqual(rows["L3-dgemm-test-nn", "metal", "8"]["speedup_vs_one_worker"], "")
 
 
 class VerdictTests(unittest.TestCase):

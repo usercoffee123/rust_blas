@@ -208,6 +208,61 @@ impl GemmWorkspace {
             .is_some_and(|apple| apple.try_lower_solve(a, diagonal, b, transposed))
     }
 
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub(crate) fn try_lu_packed(
+        &mut self,
+        diagonal: MatrixRef<'_, f64>,
+        left: MatrixRef<'_, f64>,
+        upper: &mut MatrixMut<'_, f64>,
+        trailing: &mut MatrixMut<'_, f64>,
+    ) -> bool {
+        let (Some(apple), Some(pool)) = (self.apple.as_mut(), self.parallel.as_mut()) else {
+            return false;
+        };
+        let (m, n) = trailing.shape();
+        let k = left.cols();
+        if m < 64 || n < 128 || !(32..=512).contains(&k) {
+            return false;
+        }
+        let size = GemmSize { m, n, k };
+        let Some(plan) = apple
+            .plan_f64(size, pool.workers.len())
+            .filter(|plan| plan.workers > 1)
+        else {
+            return false;
+        };
+        let Some(packed_rhs) = apple.solve_lu_upper_packed(diagonal, upper) else {
+            return false;
+        };
+
+        let options = GemmOptions {
+            alpha: -1.,
+            beta: 1.,
+            ..Default::default()
+        };
+        pool.run(
+            left,
+            upper.as_ref(),
+            trailing.reborrow(),
+            options,
+            plan,
+            |worker, a, b, mut out, opts| {
+                if worker
+                    .apple
+                    .as_mut()
+                    .is_some_and(|apple| apple.try_lu_subtract_packed(a, b, &mut out, packed_rhs))
+                {
+                    GemmBackend::Sme
+                } else {
+                    // The solve already wrote U. Even without packed scratch, this
+                    // shard only needs to apply its trailing update.
+                    worker.multiply_f64_checked(size.with_rows(out.rows()), a, b, out, opts)
+                }
+            },
+        );
+        true
+    }
+
     #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_d_rank_k(
         &mut self,

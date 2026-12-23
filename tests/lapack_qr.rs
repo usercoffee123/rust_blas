@@ -74,6 +74,24 @@ fn qr_reconstructs_and_forms_orthogonal_q_with_padding() {
 #[cfg(feature = "sme2-gemm")]
 #[test]
 fn qr_reconstructs_a_padded_native_panel_with_an_identity_reflector() {
+    check_qr_identity_reflector(geqrf);
+}
+
+#[cfg(feature = "threading")]
+#[test]
+fn threaded_qr_reconstructs_a_padded_panel_with_an_identity_reflector() {
+    let mut workspace = blas_rust::LinearAlgebraWorkspace::portable();
+    workspace
+        .gemm_workspace()
+        .set_num_threads(std::num::NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    check_qr_identity_reflector(|a, tau| workspace.geqrf(a, tau));
+}
+
+#[cfg(any(feature = "sme2-gemm", feature = "threading"))]
+fn check_qr_identity_reflector(
+    mut factorize: impl FnMut(MatrixMut<'_, f64>, &mut [f64]) -> Result<(), LapackError>,
+) {
     let (m, n) = (1081, 1043);
     let stride = n + 7;
     let mut factors = vec![77.; m * stride];
@@ -88,7 +106,7 @@ fn qr_reconstructs_a_padded_native_panel_with_an_identity_reflector() {
     }
 
     let mut tau = vec![0.; n];
-    geqrf(
+    factorize(
         MatrixMut::with_stride(&mut factors, m, n, stride).unwrap(),
         &mut tau,
     )

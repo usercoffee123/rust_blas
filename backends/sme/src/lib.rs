@@ -155,6 +155,23 @@ extern "C" {
         right: *mut f64,
         unit: std::ffi::c_int,
         transposed: std::ffi::c_int,
+        retain_right: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    #[cfg(feature = "threading")]
+    fn blas_sme2_lu_subtract_packed(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f64,
+        lda: usize,
+        b: *const f64,
+        ldb: usize,
+        c: *mut f64,
+        ldc: usize,
+        apack: *mut f64,
+        packed_rhs: *const f64,
+        row_block: usize,
+        col_block: usize,
     ) -> std::ffi::c_int;
     fn blas_sme2_dsyrk_lower_subtract(
         n: usize,
@@ -732,14 +749,61 @@ impl Sme {
         unit: bool,
         transposed: bool,
     ) -> Result<bool, ShapeMismatch> {
+        self.dtrsm_lower(m, n, a, lda, b, ldb, left, right, unit, transposed, false)
+    }
+
+    /// Length in FP64 elements of the solved upper panel's packed strips.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn packed_lu_rhs_len(cols: usize, depth: usize) -> Option<usize> {
+        cols.div_ceil(64).checked_mul(64)?.checked_mul(depth)
+    }
+
+    /// Solves a unit-lower system in place and keeps the solved RHS packed.
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_lu_solve_packed(
+        &self,
+        k: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        b: &mut [f64],
+        ldb: usize,
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> Result<bool, ShapeMismatch> {
+        self.dtrsm_lower(k, n, a, lda, b, ldb, left, right, true, false, true)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    fn dtrsm_lower(
+        &self,
+        m: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        b: &mut [f64],
+        ldb: usize,
+        left: &mut [f64],
+        right: &mut [f64],
+        unit: bool,
+        transposed: bool,
+        retain_right: bool,
+    ) -> Result<bool, ShapeMismatch> {
         if m == 0 || n == 0 || m > 512 || !self.dgemm {
             return Ok(false);
         }
+        let rhs_len = if retain_right {
+            Self::packed_lu_rhs_len(n, m).ok_or(ShapeMismatch)?
+        } else {
+            m * 64
+        };
         let (rows, cols) = if transposed { (n, m) } else { (m, n) };
         if !matrix_fits(m, m, lda, a.len())
             || !matrix_fits(rows, cols, ldb, b.len())
             || m.div_ceil(8) * 8 * m > left.len()
-            || m * 64 > right.len()
+            || rhs_len > right.len()
         {
             return Err(ShapeMismatch);
         }
@@ -758,6 +822,7 @@ impl Sme {
                 right.as_mut_ptr(),
                 unit.into(),
                 transposed.into(),
+                retain_right.into(),
             )
         } != 0);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -765,6 +830,65 @@ impl Sme {
             let _ = unit;
             Ok(false)
         }
+    }
+
+    /// Scratch length in FP64 elements for the left operand of a packed LU update.
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub fn packed_lu_left_len(rows: usize, depth: usize) -> Option<usize> {
+        rows.min(F64_BLOCK_ROWS).checked_mul(depth)
+    }
+
+    /// Subtracts a product using the packed RHS from the LU triangular solve.
+    /// The solved strided RHS supplies the remainder tiles.
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_lu_subtract_packed(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f64],
+        lda: usize,
+        b: &[f64],
+        ldb: usize,
+        c: &mut [f64],
+        ldc: usize,
+        scratch: &mut [f64],
+        packed: &[f64],
+    ) -> Result<bool, ShapeMismatch> {
+        if m == 0 || n == 0 || k == 0 || k > 512 || !self.dgemm {
+            return Ok(false);
+        }
+        if !matrix_fits(m, k, lda, a.len())
+            || !matrix_fits(k, n, ldb, b.len())
+            || !matrix_fits(m, n, ldc, c.len())
+            || scratch.len() < Self::packed_lu_left_len(m, k).ok_or(ShapeMismatch)?
+            || packed.len() < Self::packed_lu_rhs_len(n, k).ok_or(ShapeMismatch)?
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The validated views cover the packed strips and strided remainder
+        // tiles, and the mutable output and packing scratch are disjoint.
+        return Ok(unsafe {
+            blas_sme2_lu_subtract_packed(
+                m,
+                n,
+                k,
+                a.as_ptr(),
+                lda,
+                b.as_ptr(),
+                ldb,
+                c.as_mut_ptr(),
+                ldc,
+                scratch.as_mut_ptr(),
+                packed.as_ptr(),
+                F64_BLOCK_ROWS,
+                F64_BLOCK_COLS,
+            ) != 0
+        });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Ok(false)
     }
 
     /// Subtracts `A A^T` from the stored lower triangle of `C`.

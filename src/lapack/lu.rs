@@ -216,28 +216,42 @@ fn update_lu_trailing<T: LapackScalar>(
     let diagonal = MatrixRef::new(diagonal, width, width).expect("square LU diagonal");
     let left = MatrixRef::new(left, rows - end, width).expect("packed LU panel");
     let (mut before, mut after) = a.split_rows(end);
-    let upper = MatrixMut::with_stride(
+    let mut upper = MatrixMut::with_stride(
         &mut before.backing_slice_mut()[start * stride + end..],
         width,
         trailing_cols,
         stride,
     )
     .expect("LU upper panel within the matrix");
-    blocks
-        .solve_lower(diagonal, Diagonal::Unit, upper)
-        .expect("LU solves a unit-triangular system of matching shape");
     if rows == end {
+        blocks
+            .solve_lower(diagonal, Diagonal::Unit, upper)
+            .expect("LU solves a unit-triangular system of matching shape");
         return;
     }
-    let upper = before.as_ref().submatrix(start..end, end..cols);
-    let trailing = MatrixMut::with_stride(
+    #[allow(unused_mut)]
+    let mut trailing = MatrixMut::with_stride(
         &mut after.backing_slice_mut()[end..],
         rows - end,
         trailing_cols,
         stride,
     )
     .expect("LU trailing block within the matrix");
-    blocks.multiply(-T::one(), left, upper, Transpose::None, T::one(), trailing);
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    if blocks.try_lu_packed(diagonal, left, &mut upper, &mut trailing) {
+        return;
+    }
+    blocks
+        .solve_lower(diagonal, Diagonal::Unit, upper.reborrow())
+        .expect("LU solves a unit-triangular system of matching shape");
+    blocks.multiply(
+        -T::one(),
+        left,
+        upper.as_ref(),
+        Transpose::None,
+        T::one(),
+        trailing,
+    );
 }
 
 /// Solves `op(A) × X = B` using LU factors and pivots from [`getrf`].

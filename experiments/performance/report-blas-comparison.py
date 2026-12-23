@@ -161,6 +161,7 @@ def read_plan(path):
     sampling.add_argument("--sample-ms", type=int, default=0)
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--scaling", action="store_true")
+    parser.add_argument("--threaded", action="store_true")
     parser.add_argument("--all-sizes", action="store_true")
     try:
         options, extra = parser.parse_known_args(arguments)
@@ -173,14 +174,15 @@ def read_plan(path):
     if intel:
         if options.tier or options.timing or options.seconds is not None or not options.sample_ms or not options.rounds:
             raise ValueError(f"{path}: invalid Intel workload sampling options")
-    elif not options.tier or not options.timing or options.all_sizes:
+    elif not options.tier or not options.timing or options.all_sizes or options.threaded:
         raise ValueError(f"{path}: invalid archived sampling options")
     if (extra or len(set(flags)) != len(flags)
             or options.seed is None or not 0 <= options.seed < 2**64 or not options.threads or options.threads < 0
             or options.sample_ms < 0 or ("--sample-ms" in flags and options.sample_ms == 0)
             or (options.seconds is not None and options.seconds < 1)
             or (options.rounds is not None and options.rounds < 1)
-            or (options.threads > 1 and not options.scaling)):
+            or (options.scaling and options.threaded)
+            or (options.threads > 1 and not (options.scaling or options.threaded))):
         raise ValueError(f"{path}: invalid or incomplete planned benchmark arguments")
     backends = frozenset(options.backend)
     if len(backends) < 2 or len(backends) != len(options.backend) or "openblas" not in backends:
@@ -197,12 +199,14 @@ def read_plan(path):
         "tier": "large" if intel else options.tier, "seed": str(options.seed),
         "timing": "routine" if intel else options.timing, "case_count": str(len(cases)),
         "cpu_workers_requested": str(options.threads), "openblas_threads": str(options.threads),
-        "scaling": str(options.scaling).lower(), "sample_ms": str(options.sample_ms), "rounds": str(rounds),
+        "scaling": str(options.scaling or options.threaded).lower(), "sample_ms": str(options.sample_ms), "rounds": str(rounds),
         "workflow_rounds": str(min(5, rounds) if options.rounds is None else rounds),
     }
     if intel:
         expected.update(workload=INTEL_WORKLOAD, all_sizes=str(options.all_sizes).lower(),
                         intel_warmup_calls="1", intel_timed_calls="100")
+    if options.threaded:
+        expected["threaded_workspaces"] = "true"
     for field in ("benchmark_sha256", "openblas_sha256"):
         digest = plan[field]
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):

@@ -35,6 +35,7 @@ of SGEMM, DGEMM, LU, Cholesky, and QR.
 ./scripts/benchmark
 ./scripts/benchmark --full
 ./scripts/benchmark --case dgemm --mode native
+./scripts/benchmark --thread-sweep
 ```
 
 The terminal table reports median latency in milliseconds, paired speedup
@@ -74,6 +75,26 @@ RUSTFLAGS="-L native=$lib" DYLD_LIBRARY_PATH="$lib" \
 Use `LD_LIBRARY_PATH` on Linux. Select `--scaling --threads N` with
 a portable or native mode and a thread-enabled OpenBLAS for the GEMM CPU
 worker sweep.
+
+## Thread sweep
+
+`./scripts/benchmark --thread-sweep` runs the selected cases at CPU worker
+limits of 1, 2, 4, and 8. On Apple M4 it defaults to OpenBLAS, portable Rust,
+SME Rust, and Metal. It uses the same eight-worker-capable OpenBLAS library
+at every limit. The existing workload and output options still apply,
+including `--full` for the larger local suite and `--repeats N` for fresh
+processes at each limit. Run a single setting with `--threaded --threads N`.
+
+The results directory contains `thread-sweep.md` and `thread-sweep.csv`,
+with the validated plans and raw timing rounds under `1-threads`,
+`2-threads`, `4-threads`, and `8-threads`. The table labels each actual
+execution route. CPU worker counts are configured limits. Algorithms may
+use fewer workers for individual operations. Rust LAPACK uses the same
+reusable workspace at each limit. Metal's CPU fallback uses the matching
+CPU cap, and GPU dispatch has its own scheduling.
+
+The [Apple M4 profiling guide](blas-profiling.md) shows how to collect CPU
+hotspots, cache and TLB counters, and Metal GPU intervals for the same cases.
 
 ## Timing and validation
 

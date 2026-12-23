@@ -1,5 +1,56 @@
 # BLAS and LAPACK benchmark progress
 
+## Apple M4 comparison at 1, 2, 4, and 8 CPU workers
+
+Run the four-backend comparison with the timing settings used here.
+
+```sh
+./scripts/benchmark --thread-sweep --mode all --sample-ms 150 --rounds 3 --repeats 2 --order-start 20261268
+```
+
+This run used the five 2,000-square Intel oneMKL workloads, the pinned OpenBLAS VORTEXM4 build capable of eight workers, and an Apple M4 with four performance cores, six efficiency cores, and 16 KiB pages. The before run used the production code from `0a12995` with the same threaded harness. Each timed round covered at least 150 ms, the backend order rotated across three rounds, and the updated results use two fresh processes per cap. [Benchmark guide](experiments/performance/blas-comparison.md)
+
+The portable Rust arm forces the non-SME CPU route. It uses AArch64 NEON on the M4. Its GEMM now reuses wider packed strips for eligible large products. Portable FP64 Cholesky gives larger off-diagonal rank-k updates to the GEMM pool, and portable FP64 QR splits the transposed projection across trailing columns. Native FP64 GEMM prefetches upcoming strided rows in its deep, unpacked RHS panels.
+
+Median latency in milliseconds, with the lowest measured latency in bold. The worker cap is the configured CPU limit. Metal runs SGEMM on the GPU and uses the native CPU route for DGEMM and LAPACK.
+
+| CPU cap | Routine | OpenBLAS | Rust portable | Rust SME | Rust Metal |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | SGEMM | 9.87 | 149.30 | 10.07 | **7.75** |
+| 1 | DGEMM | **35.92** | 298.68 | 37.54 | 37.51 |
+| 1 | LU | **21.35** | 147.19 | 28.71 | 28.64 |
+| 1 | Cholesky | 10.13 | 102.18 | **9.19** | 9.29 |
+| 1 | QR | 59.44 | 365.99 | **52.69** | 52.83 |
+| 2 | SGEMM | 9.89 | 76.78 | 15.50 | **7.95** |
+| 2 | DGEMM | 35.79 | 153.26 | **34.91** | 34.92 |
+| 2 | LU | **21.37** | 85.12 | 28.22 | 28.17 |
+| 2 | Cholesky | 10.11 | 60.13 | **9.20** | 9.73 |
+| 2 | QR | 58.34 | 185.56 | **53.34** | 53.40 |
+| 4 | SGEMM | 9.94 | 45.86 | 12.44 | **7.90** |
+| 4 | DGEMM | **35.94** | 94.64 | 38.97 | 38.65 |
+| 4 | LU | **21.30** | 61.30 | 29.18 | 28.50 |
+| 4 | Cholesky | 10.23 | 55.25 | 9.38 | **9.30** |
+| 4 | QR | 58.86 | 161.34 | **53.76** | 54.05 |
+| 8 | SGEMM | 9.93 | 36.83 | 8.78 | **7.86** |
+| 8 | DGEMM | 36.07 | 72.40 | 35.69 | **35.28** |
+| 8 | LU | **21.35** | 55.93 | 29.39 | 29.00 |
+| 8 | Cholesky | 10.19 | 55.89 | 9.42 | **9.34** |
+| 8 | QR | 58.82 | 130.69 | 54.22 | **53.85** |
+
+Portable Cholesky improved by 41–46% at caps 2–8 and QR by 39–53%. At cap 1, latency fell 20% for portable SGEMM and 16% for portable DGEMM. The portable GEMM medians at caps 4 and 8 varied by up to 4% from the previous code. Native DGEMM improved by 2–5% and was close to OpenBLAS at every cap. OpenBLAS still led LU by 24–26% in latency against the faster of the two accelerated Rust arms. Metal led SGEMM at every cap, and the accelerated CPU paths led Cholesky and QR.
+
+All 160 updated and 80 before-run backend validations passed. The before run used one fresh process per cap. [Updated timings and routes](target/worker-study.eOtcDf/final/thread-sweep.md) · [Updated CSV](target/worker-study.eOtcDf/final/thread-sweep.csv) · [Before-run CSV](target/worker-study.eOtcDf/baseline-results/thread-sweep.csv)
+
+### Cache, TLB, and worker profiles
+
+The M4 has a 128 KiB L1 data cache per performance core and a 16 MiB shared performance-cluster L2. The efficiency cores have 64 KiB of L1 data cache each and share a 4 MiB L2. In 2,000-square FP64 GEMM, an unpacked 32-column RHS tile spans roughly 1,954 pages across the row-major matrix. Packing the same data contiguously reduces its span to about 32 pages. OpenBLAS blocks GEMM by depth and reuses packed panels. The Rust direct kernel's prefetch targets the page-strided reads. [OpenBLAS SME GEMM source](vendor/openblas/kernel/arm64/sme2_gemm_impl.h) · [Goto and van de Geijn's GEMM analysis](https://www.cs.utexas.edu/~flame/pubs/GotoTOMS.pdf#page=7)
+
+The OpenBLAS direct SME GEMM dispatcher derives its worker count from the number of performance-core clusters. This M4 has one. At cap 1, the measured portable SGEMM reached about 107 GFLOP/s and OpenBLAS reached about 1,621 GFLOP/s. Published M4 measurements also show a much higher FP32 throughput for SME than for NEON and shared SME throughput among a cluster's cores. [OpenBLAS worker selection](vendor/openblas/kernel/arm64/sme2_gemm_impl.h#L579) · [Apple M4 SME measurements](https://scalable.uni-jena.de/opt/sme/micro.html#multicore-performance)
+
+Instruments observed one OpenBLAS thread in both DGEMM and LU at every cap. Both Rust CPU paths used 1, 2, 4, and 8 sampled threads for DGEMM and 1, 3, 5, and 9 for LU, including the LU caller. A thread had to contribute at least five running samples to count. At cap 1, native DGEMM recorded 85.0 L1 data-TLB misses and 71.4 L1 data-cache load misses per 1,000 retired instructions. OpenBLAS recorded 9.7 and 21.7. The native LU panel accounted for 27.2% of cap-1 running samples. [CPU profiling table](target/worker-study.eOtcDf/cpu-final/thread-counters.md) · [CPU counters by cap and core](target/worker-study.eOtcDf/cpu-final/cpu-counters.csv) · [CPU hotspots](target/worker-study.eOtcDf/cpu-final/cpu-hotspots.csv) · [Profiling guide](experiments/performance/blas-profiling.md)
+
+Metal System Trace recorded 56 SGEMM calls at host cap 8. GPU compute occupied 419 ms of 550 ms of instrumented call intervals, or 7.47 ms of active GPU compute per call. The timing table uses the uninstrumented calls. [GPU activity CSV](target/worker-study.eOtcDf/metal-gpu-profile/metal-intervals.csv)
+
 ## December 23 follow-up tuning
 
 SGEMM uses a cache-blocked 16-by-64 SME2 tile for eligible medium-sized products and accumulates directly into the output for the unscaled `C += A B` case. DGEMM uses grouped vector loads on the direct path. Cholesky uses a smaller panel at medium orders and reuses its packed factors. QR applies reflectors to batches of trailing columns and computes normal-range reflector lengths directly.

@@ -173,6 +173,22 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     };
     let contiguous = op == Transpose::None;
     let native = blocks.native();
+    #[cfg(feature = "threading")]
+    if size_of::<T>() == size_of::<f64>()
+        && size_of::<T::Real>() == size_of::<f64>()
+        && !native
+        && b.is_none()
+        && contiguous
+        && alpha != T::zero()
+        && n >= 512
+        && k >= 64
+        && blocks
+            .workspace
+            .as_deref()
+            .is_some_and(|workspace| workspace.num_threads().get() > 1)
+    {
+        return split_rank_k(alpha, a, triangle, beta, c, hermitian, blocks);
+    }
     if native && contiguous && alpha != T::zero() {
         if let Some(b) = b {
             if native_rank_2k(blocks, a, b, alpha, beta, triangle, hermitian, &mut c)? {
@@ -334,6 +350,78 @@ pub(crate) fn rank_update<T: MatrixScalar>(
             }
             combine_rank(value, &mut out[j], beta, hermitian && i == j);
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "threading")]
+fn split_rank_k<T: MatrixScalar>(
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    triangle: Triangle,
+    beta: T,
+    c: MatrixMut<'_, T>,
+    hermitian: bool,
+    blocks: &mut BlockGemm<'_>,
+) -> Result<(), MatrixError> {
+    let (n, k) = a.shape();
+    // A large off-diagonal rectangle can use the GEMM worker pool. The two
+    // diagonal blocks recurse until the usual cache-sized tiles take over.
+    let middle = (n / 2).next_multiple_of(64);
+    let remainder = n - middle;
+    let top = a.submatrix(0..middle, 0..k);
+    let bottom = a.submatrix(middle..n, 0..k);
+    let stride = c.row_stride();
+    let (mut c_top, mut c_bottom) = c.into_split_rows(middle);
+    let (left, right, out) = match triangle {
+        Triangle::Lower => (
+            bottom,
+            top,
+            MatrixMut::with_stride(c_bottom.backing_slice_mut(), remainder, middle, stride)?,
+        ),
+        Triangle::Upper => (
+            top,
+            bottom,
+            MatrixMut::with_stride(
+                &mut c_top.backing_slice_mut()[middle..],
+                middle,
+                remainder,
+                stride,
+            )?,
+        ),
+    };
+    let adjoint = if hermitian {
+        Transpose::ConjugateTranspose
+    } else {
+        Transpose::Transpose
+    };
+    blocks.multiply(alpha, left, right, adjoint, beta, out);
+    for (factor, diagonal) in [
+        (
+            top,
+            MatrixMut::with_stride(c_top.backing_slice_mut(), middle, middle, stride)?,
+        ),
+        (
+            bottom,
+            MatrixMut::with_stride(
+                &mut c_bottom.backing_slice_mut()[middle..],
+                remainder,
+                remainder,
+                stride,
+            )?,
+        ),
+    ] {
+        rank_update(
+            alpha,
+            factor,
+            None,
+            Transpose::None,
+            triangle,
+            beta,
+            diagonal,
+            hermitian,
+            blocks,
+        )?;
     }
     Ok(())
 }

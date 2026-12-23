@@ -182,7 +182,7 @@ static inline __attribute__((always_inline)) void lower_solve_tile(
 __arm_new("za") __arm_locally_streaming
 int blas_sme2_dtrsm_lower(size_t m, size_t n, const double *a, size_t lda,
                         double *b, size_t ldb, double *left,
-                        double *right, int unit, int transposed) {
+                        double *right, int unit, int transposed, int retain_right) {
     if (svcntsd() != 8 || m > 512) return 0;
     double inverse[512];
     for (size_t i = 0; i < m; ++i) {
@@ -201,14 +201,15 @@ int blas_sme2_dtrsm_lower(size_t m, size_t n, const double *a, size_t lda,
     }
     for (size_t j = 0; j < n; j += 64) {
         const size_t cols = n - j < 64 ? n - j : 64;
+        double *packed_rhs = retain_right ? right + j * m : right;
         for (size_t i = 0; i < m; i += 8) {
             const size_t rows = m - i < 8 ? m - i : 8;
             if (transposed)
                 lower_solve_tile(rows, cols, i, left + i * m, inverse + i,
-                                 b + j * ldb + i, ldb, right, 1);
+                                 b + j * ldb + i, ldb, packed_rhs, 1);
             else
                 lower_solve_tile(rows, cols, i, left + i * m, inverse + i,
-                                 b + i * ldb + j, ldb, right, 0);
+                                 b + i * ldb + j, ldb, packed_rhs, 0);
         }
     }
     return 1;

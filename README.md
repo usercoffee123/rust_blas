@@ -317,8 +317,9 @@ Run the five 2,000-square GEMM and LAPACK comparisons against OpenBLAS.
 
 The command selects Rust backends for the host, prints timings and speedups,
 and saves the report under `target/benchmarks`. Add `--full` for the 21-case
-sweep through 8,000. The first run can build the pinned OpenBLAS when GNU
-Fortran and the build tools are installed. [Benchmark options](experiments/performance/blas-comparison.md)
+sweep through 8,000, or `--thread-sweep` for worker caps of 1, 2, 4, and 8.
+The first run can build the pinned OpenBLAS when GNU Fortran and the build
+tools are installed. [Benchmark options](experiments/performance/blas-comparison.md)
 
 ### Find the implementation
 

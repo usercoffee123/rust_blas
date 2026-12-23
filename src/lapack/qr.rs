@@ -427,6 +427,12 @@ fn factor_with_workspace<T: LapackReal>(
     {
         return;
     }
+    #[cfg(feature = "threading")]
+    let transpose_projection = std::mem::size_of::<T>() == std::mem::size_of::<f64>()
+        && !gemm.has_f64_sme()
+        && gemm.num_threads().get() > 1;
+    #[cfg(not(feature = "threading"))]
+    let transpose_projection = false;
     let [vectors, weights, product] = panels;
     let sizes = (m.checked_mul(BLOCK), n.checked_mul(BLOCK));
     let Some((vectors_len, product_len)) = sizes.0.zip(sizes.1) else {
@@ -461,14 +467,30 @@ fn factor_with_workspace<T: LapackReal>(
             v,
             work,
         );
-        let mut product = MatrixMut::new(product, BLOCK, cols).expect("allocated QR product");
         // The forward product of reflectors is I - W Vᵀ. Factorizing
         // applies its transpose, so the trailing update is C - V(Wᵀ C).
         let trailing = subview(a, start, end, rows, cols);
-        super::report_gemm_backend(
-            gemm.mul_mat_into_with(
+        // A transposed projection lets portable GEMM distribute the trailing
+        // columns among workers even though the reflector panel is narrow.
+        let (left, right, mut product, product_op) = if transpose_projection {
+            (
+                trailing.as_ref(),
+                transform.as_ref(),
+                MatrixMut::new(product, cols, BLOCK).expect("allocated QR product"),
+                Transpose::Transpose,
+            )
+        } else {
+            (
                 transform.as_ref(),
                 trailing.as_ref(),
+                MatrixMut::new(product, BLOCK, cols).expect("allocated QR product"),
+                Transpose::None,
+            )
+        };
+        super::report_gemm_backend(
+            gemm.mul_mat_into_with(
+                left,
+                right,
                 product.reborrow(),
                 GemmOptions {
                     op_a: Transpose::Transpose,
@@ -485,6 +507,7 @@ fn factor_with_workspace<T: LapackReal>(
                 GemmOptions {
                     alpha: -T::one(),
                     beta: T::one(),
+                    op_b: product_op,
                     ..Default::default()
                 },
             )

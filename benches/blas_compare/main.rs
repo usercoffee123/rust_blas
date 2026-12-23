@@ -1,6 +1,8 @@
+#[cfg(all(feature = "metal", feature = "threading"))]
+use blas_rust::GemmWorkspace;
 #[cfg(feature = "metal")]
 use blas_rust::MetalWorkspace;
-use blas_rust::{GemmBackend, GemmWorkspace};
+use blas_rust::{GemmBackend, LinearAlgebraWorkspace};
 use cases::Case;
 use std::env;
 use std::ffi::CStr;
@@ -16,6 +18,7 @@ mod fixture_data;
 mod kernels;
 mod lapack_cases;
 mod lapacke;
+mod profile;
 
 const INTEL_WARMUP_CALLS: usize = 1;
 const INTEL_TIMED_CALLS: usize = 100;
@@ -84,8 +87,8 @@ impl Route {
 }
 
 struct Context {
-    portable: GemmWorkspace,
-    native: GemmWorkspace,
+    portable: LinearAlgebraWorkspace,
+    native: LinearAlgebraWorkspace,
     #[cfg(feature = "metal")]
     metal: MetalWorkspace,
 }
@@ -101,6 +104,7 @@ struct Options {
     order_seed: u64,
     all_sizes: bool,
     scaling: bool,
+    threaded: bool,
     workers: NonZeroUsize,
     list: bool,
     validate_only: bool,
@@ -119,6 +123,7 @@ impl Options {
             order_seed: 20261212,
             all_sizes: false,
             scaling: false,
+            threaded: false,
             workers: NonZeroUsize::MIN,
             list: false,
             validate_only: false,
@@ -171,6 +176,7 @@ impl Options {
                 "--order-seed" => options.order_seed = value().parse().expect("integer order seed"),
                 "--all-sizes" => options.all_sizes = true,
                 "--scaling" => options.scaling = true,
+                "--threaded" => options.threaded = true,
                 "--threads" => {
                     options.workers = value().parse().expect("positive CPU worker count")
                 }
@@ -178,7 +184,7 @@ impl Options {
                 "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_compare [--list | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling --threads N for GEMM CPU arms]");
+                    println!("blas_compare [--list | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling for CPU GEMM | --threaded for all cases] [--threads N]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -198,8 +204,12 @@ impl Options {
             );
         }
         assert!(
-            options.workers.get() == 1 || options.scaling,
-            "multiple CPU workers require --scaling"
+            options.workers.get() == 1 || options.scaling || options.threaded,
+            "multiple CPU workers require --scaling or --threaded"
+        );
+        assert!(
+            !options.scaling || !options.threaded,
+            "--scaling and --threaded select different protocols"
         );
         assert!(
             !options.scaling || !options.backends.contains(&Backend::Metal),
@@ -266,6 +276,7 @@ struct Runner {
     comparison: BufWriter<File>,
     validation: BufWriter<File>,
     invalid: usize,
+    profile: Option<profile::Markers>,
 }
 
 impl Runner {
@@ -343,19 +354,24 @@ impl Runner {
                     for _ in 0..INTEL_WARMUP_CALLS {
                         call(&mut self.ctx, mode, state);
                     }
+                    let marker = self.profile.as_ref().map(|markers| markers.begin(&case.id));
                     let start = Instant::now();
                     for _ in 0..INTEL_TIMED_CALLS {
                         routes |= call(&mut self.ctx, mode, state) as u8;
                     }
-                    (start.elapsed().as_secs_f64(), INTEL_TIMED_CALLS)
+                    let elapsed = start.elapsed();
+                    drop(marker);
+                    (elapsed.as_secs_f64(), INTEL_TIMED_CALLS)
                 } else {
                     let mut timed = Duration::ZERO;
                     let mut calls = 0;
                     while timed < floor {
                         reset(state, mode);
+                        let marker = self.profile.as_ref().map(|markers| markers.begin(&case.id));
                         let start = Instant::now();
                         routes |= call(&mut self.ctx, mode, state) as u8;
                         timed += start.elapsed();
+                        drop(marker);
                         calls += 1;
                     }
                     (timed.as_secs_f64(), calls)
@@ -488,20 +504,27 @@ fn main() -> std::process::ExitCode {
     }
 
     let start = Instant::now();
-    let (portable, native) = (GemmWorkspace::portable(), GemmWorkspace::new());
+    let (portable, native) = (
+        LinearAlgebraWorkspace::portable(),
+        LinearAlgebraWorkspace::new(),
+    );
     #[cfg(feature = "threading")]
     let (portable, native) = {
         let (mut portable, mut native) = (portable, native);
         if options.workers.get() > 1 {
             if options.backends.contains(&Backend::Portable) {
                 portable
+                    .gemm_workspace()
                     .set_num_threads(options.workers)
-                    .expect("initialize portable GEMM workers");
+                    .expect("initialize portable CPU workers");
             }
-            if options.backends.contains(&Backend::Native) {
+            if options.backends.contains(&Backend::Native)
+                || options.backends.contains(&Backend::Metal)
+            {
                 native
+                    .gemm_workspace()
                     .set_num_threads(options.workers)
-                    .expect("initialize native GEMM workers");
+                    .expect("initialize native CPU workers");
             }
         }
         (portable, native)
@@ -510,7 +533,20 @@ fn main() -> std::process::ExitCode {
         portable,
         native,
         #[cfg(feature = "metal")]
-        metal: MetalWorkspace::new(),
+        metal: {
+            #[cfg(feature = "threading")]
+            {
+                let mut fallback = GemmWorkspace::new();
+                if options.backends.contains(&Backend::Metal) {
+                    fallback
+                        .set_num_threads(options.workers)
+                        .expect("initialize Metal fallback CPU workers");
+                }
+                MetalWorkspace::with_cpu_fallback(fallback)
+            }
+            #[cfg(not(feature = "threading"))]
+            MetalWorkspace::new()
+        },
     };
     #[cfg(feature = "sme")]
     if options.backends.contains(&Backend::Native) {
@@ -593,8 +629,9 @@ fn main() -> std::process::ExitCode {
         command_info("git", &["status", "--porcelain"]), cfg!(feature = "sme2-gemm"),
         cfg!(feature = "metal"), cfg!(feature = "threading")).unwrap();
     writeln!(metadata,
-        "workflow_rounds={}\norder_seed={}\ntiming=routine\ncpu_workers_requested={}\nscaling={}\nsample_ms={}\nintel_warmup_calls={INTEL_WARMUP_CALLS}\nintel_timed_calls={INTEL_TIMED_CALLS}",
-        options.rounds, options.order_seed, options.workers, options.scaling, options.sample_ms).unwrap();
+        "workflow_rounds={}\norder_seed={}\ntiming=routine\ncpu_workers_requested={}\nscaling={}\nthreaded_workspaces={}\nsample_ms={}\nintel_warmup_calls={INTEL_WARMUP_CALLS}\nintel_timed_calls={INTEL_TIMED_CALLS}",
+        options.rounds, options.order_seed, options.workers, options.scaling || options.threaded,
+        options.threaded, options.sample_ms).unwrap();
 
     let mut raw = BufWriter::new(File::create(out.join("samples.csv")).unwrap());
     let mut summary = BufWriter::new(File::create(out.join("summary.csv")).unwrap());
@@ -621,6 +658,7 @@ fn main() -> std::process::ExitCode {
         comparison,
         validation,
         invalid: 0,
+        profile: profile::Markers::from_env(),
     };
     for (index, case) in cases.iter().enumerate() {
         if case.routine.is_gemm() {

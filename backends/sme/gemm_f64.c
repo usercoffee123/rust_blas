@@ -174,7 +174,7 @@ static void pack_b_wide(size_t n, size_t k, const double *b, size_t ldb, int tb,
 
 static inline __attribute__((always_inline))
 void update_packed_tile(size_t k, const double *a, const double *b, double *c,
-                        size_t ldc, int accumulate, int subtract)
+                        size_t ldc, size_t packed_stride, int accumulate, int subtract)
     __arm_streaming __arm_inout("za") {
     const svbool_t all = svptrue_b64();
     const svcount_t multivector = svptrue_c64();
@@ -209,15 +209,15 @@ void update_packed_tile(size_t k, const double *a, const double *b, double *c,
     size_t p = 0;                                                           \
     for (; k - p >= 2; p += 2) {                                             \
         const svfloat64x4_t av = svld1_f64_x4(multivector, a + p * 16);        \
-        const svfloat64x4_t b0 = svld1_f64_x4(multivector, b + p * 32);        \
-        const svfloat64x4_t b1 = svld1_f64_x4(multivector, b + (p + 1) * 32);  \
+        const svfloat64x4_t b0 = svld1_f64_x4(multivector, b + p * packed_stride); \
+        const svfloat64x4_t b1 = svld1_f64_x4(multivector, b + (p + 1) * packed_stride); \
         UPDATE(OP, svget4_f64(av, 0), svget4_f64(av, 1), b0);                  \
         UPDATE(OP, svget4_f64(av, 2), svget4_f64(av, 3), b1);                  \
     }                                                                       \
     if (p < k) {                                                            \
         const svfloat64_t a0 = svld1_f64(all, a + p * 16);                    \
         const svfloat64_t a1 = svld1_f64(all, a + p * 16 + 8);                \
-        const svfloat64x4_t bv = svld1_f64_x4(multivector, b + p * 32);        \
+        const svfloat64x4_t bv = svld1_f64_x4(multivector, b + p * packed_stride); \
         UPDATE(OP, a0, a1, bv);                                              \
     }                                                                       \
 } while (0)
@@ -268,7 +268,7 @@ int blas_sme2_dgemm_blocked(size_t m, size_t n, size_t k, double alpha,
                 for (size_t j = 0; j < cols; j += 32)
                     for (size_t i = 0; i < rows; i += 16)
                         update_packed_tile(depth, apack + i * depth, bpack + j * depth,
-                                           c + (i0 + i) * ldc + j0 + j, ldc,
+                                           c + (i0 + i) * ldc + j0 + j, ldc, 32,
                                            p0 != 0 || beta != 0., alpha < 0.);
             }
         }
@@ -279,6 +279,39 @@ int blas_sme2_dgemm_blocked(size_t m, size_t n, size_t k, double alpha,
     if (mw < m)
         fringe(m - mw, nw, k, alpha, a + (ta ? mw : mw * lda), b, beta,
                c + mw * ldc, apack, bpack, lda, ldb, ldc, ta, tb);
+    return 1;
+}
+
+// Each 64-column strip from the triangular solve supplies two 32-column tiles.
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
+                                const double *a, size_t lda, const double *b, size_t ldb,
+                                double *c, size_t ldc, double *apack, const double *packed_rhs,
+                                size_t row_block, size_t col_block) {
+    if (svcntsd() != 8)
+        return 0;
+    const size_t mw = m / 16 * 16;
+    const size_t nw = n / 32 * 32;
+    for (size_t j0 = 0; j0 < nw; j0 += col_block) {
+        const size_t cols = nw - j0 < col_block ? nw - j0 : col_block;
+        for (size_t i0 = 0; i0 < mw; i0 += row_block) {
+            const size_t rows = mw - i0 < row_block ? mw - i0 : row_block;
+            pack_a_wide(rows, k, a + i0 * lda, lda, 0, apack);
+            for (size_t i = 0; i < rows; i += 16)
+                for (size_t j = 0; j < cols; j += 32) {
+                    const size_t col = j0 + j;
+                    const double *rhs = packed_rhs + (col / 64) * (64 * k) + col % 64;
+                    update_packed_tile(k, apack + i * k, rhs, c + (i0 + i) * ldc + col,
+                                       ldc, 64, 1, 1);
+                }
+        }
+    }
+    if (nw < n)
+        fringe(m, n - nw, k, -1., a, b + nw, 1., c + nw, apack, NULL,
+               lda, ldb, ldc, 0, 0);
+    if (mw < m)
+        fringe(m - mw, nw, k, -1., a + mw * lda, b, 1., c + mw * ldc, apack, NULL,
+               lda, ldb, ldc, 0, 0);
     return 1;
 }
 
@@ -314,8 +347,17 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
             const double *rhs = use_packed ? bpbuf : b + j;
             const size_t stride = use_packed ? 32 : ldb;
             const double *panel = scratch + i * k;
+            const int prefetch = !use_packed && stride >= 1024 && k >= 1024;
             svzero_za();
             for (size_t p = 0; p < k; ++p) {
+                // A strided panel can touch a new page on each depth step.
+                // Start the next group of row loads ahead of the SME loop.
+                if (prefetch && (p & 3) == 0 && k - p > 24)
+                    for (size_t q = 16; q < 20; ++q) {
+                        const double *next = rhs + (p + q) * stride;
+                        __builtin_prefetch(next, 0, 2);
+                        __builtin_prefetch(next + 16, 0, 2);
+                    }
                 const svfloat64x2_t av = svld1_f64_x2(vectors, panel + p * 16);
                 const svfloat64_t av0 = svget2_f64(av, 0);
                 const svfloat64_t av1 = svget2_f64(av, 1);

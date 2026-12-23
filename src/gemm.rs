@@ -82,11 +82,21 @@ macro_rules! packed_gemm {
             beta: $scalar,
             c: &mut MatrixMut<'_, $scalar>,
         ) -> bool {
-            $packed::<false, false>(alpha, a, ta, b, tb, beta, c, Triangle::Upper)
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if c.rows().min(c.cols()).min(a.op_shape(ta).1) >= 512
+                && $packed::<false, false, { 256 / (4 * $lanes) }>(
+                    alpha, a, ta, b, tb, beta, c, Triangle::Upper,
+                )
+            {
+                return true;
+            }
+            $packed::<false, false, { 64 / (4 * $lanes) }>(
+                alpha, a, ta, b, tb, beta, c, Triangle::Upper,
+            )
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn $packed<const MIRROR_A: bool, const MIRROR_B: bool>(
+        fn $packed<const MIRROR_A: bool, const MIRROR_B: bool, const N_TILES: usize>(
             alpha: $scalar,
             a: MatrixRef<'_, $scalar>,
             ta: Transpose,
@@ -104,7 +114,7 @@ macro_rules! packed_gemm {
             };
             const NR: usize = 4 * $lanes;
             const M_TILES: usize = 32_usize.div_ceil(MR);
-            const N_TILES: usize = 64 / NR;
+            const STACK_TILES: usize = 64 / NR;
             const KC: usize = 256;
             let (m, n) = (c.rows(), c.cols());
             let (ta, tb) = (ta != Transpose::None, tb != Transpose::None);
@@ -121,6 +131,16 @@ macro_rules! packed_gemm {
                 $lanes == 4 && !MIRROR_A && !MIRROR_B && !ta && !tb && n >= NR && m.min(k) >= 128;
             if m.min(n).min(k) < packing_min && !narrow_f32 {
                 return false;
+            }
+
+            let mut stack_b = [[[<$vec>::ZERO; 4]; KC]; STACK_TILES];
+            let mut heap_b = Vec::new();
+            let wide_strip = N_TILES > STACK_TILES;
+            if wide_strip {
+                if heap_b.try_reserve_exact(N_TILES).is_err() {
+                    return false;
+                }
+                heap_b.resize(N_TILES, [[<$vec>::ZERO; 4]; KC]);
             }
 
             let pack_a = |row: usize, p: usize, panel: &mut [[$scalar; MR]]| {
@@ -146,9 +166,12 @@ macro_rules! packed_gemm {
             };
             let mut cached_a = Vec::new();
             let a_elements = m.div_ceil(MR).saturating_mul(k);
+            // Reusing the full left operand avoids visiting its source rows
+            // again for every strip, even when it exceeds the shared L2.
+            let left_cache_bytes = if wide_strip { 32 } else { 8 } * 1024 * 1024;
             if n >= 128
                 && m >= 64
-                && a_elements <= 8 * 1024 * 1024 / size_of::<[$scalar; MR]>()
+                && a_elements <= left_cache_bytes / size_of::<[$scalar; MR]>()
                 && cached_a.try_reserve_exact(a_elements).is_ok()
             {
                 cached_a.resize(a_elements, [0.0; MR]);
@@ -157,15 +180,19 @@ macro_rules! packed_gemm {
                 }
             }
             let mut packed_a = [[[0.0; MR]; KC]; M_TILES];
-            let mut packed_b = [[[<$vec>::ZERO; 4]; KC]; N_TILES];
-            // Cache a 64-column RHS strip when it will serve multiple row
-            // blocks. Keep scratch bounded (up to 2 MiB in FP64) and keep
-            // the full inner sum as in the single-panel path.
+            // Cache the RHS strip when it will serve multiple row blocks.
+            // The wide path is bounded at 8 MiB of RHS scratch in FP64.
             let mut cached_b = Vec::new();
+            let mut cached_wide_b = Vec::new();
             if k > KC && k <= 16 * KC && m >= 2 * MR * M_TILES {
                 let planes = k.div_ceil(KC);
-                if cached_b.try_reserve_exact(planes).is_ok() {
-                    cached_b.resize(planes, packed_b);
+                if wide_strip {
+                    let tiles = planes * N_TILES;
+                    if cached_wide_b.try_reserve_exact(tiles).is_ok() {
+                        cached_wide_b.resize(tiles, [[<$vec>::ZERO; 4]; KC]);
+                    }
+                } else if cached_b.try_reserve_exact(planes).is_ok() {
+                    cached_b.resize(planes, stack_b);
                 }
             }
             for j in (0..n).step_by(NR * N_TILES) {
@@ -178,11 +205,17 @@ macro_rules! packed_gemm {
                     let pa = &mut packed_a[..rows.div_ceil(MR)];
                     for p in (0..k).step_by(KC) {
                         let depth = (k - p).min(KC);
-                        let reuse = !cached_b.is_empty();
-                        let panel = if reuse {
-                            &mut cached_b[p / KC]
+                        let (reuse, panel) = if wide_strip {
+                            if cached_wide_b.is_empty() {
+                                (false, heap_b.as_mut_slice())
+                            } else {
+                                let first = p / KC * N_TILES;
+                                (true, &mut cached_wide_b[first..first + N_TILES])
+                            }
+                        } else if cached_b.is_empty() {
+                            (false, &mut stack_b[..])
                         } else {
-                            &mut packed_b
+                            (true, &mut cached_b[p / KC][..])
                         };
                         let pb = &mut panel[..cols.div_ceil(NR)];
                         if cached_a.is_empty() {
@@ -224,15 +257,27 @@ macro_rules! packed_gemm {
                                 }
                             }
                         }
-                        for (u, acc_row) in tile[..pa.len()].iter_mut().enumerate() {
-                            let a = if cached_a.is_empty() {
+                        let a_panel = |u: usize| {
+                            if cached_a.is_empty() {
                                 &pa[u][..depth]
                             } else {
                                 let offset = (i / MR + u) * k + p;
                                 &cached_a[offset..offset + depth]
-                            };
-                            for (b, acc) in pb.iter().zip(acc_row) {
-                                $kernel(a, &b[..depth], acc);
+                            }
+                        };
+                        if wide_strip {
+                            // Consume each RHS tile across a row block while
+                            // its working set is still in the private cache.
+                            for (v, b) in pb.iter().enumerate() {
+                                for (u, acc_row) in tile[..pa.len()].iter_mut().enumerate() {
+                                    $kernel(a_panel(u), &b[..depth], &mut acc_row[v]);
+                                }
+                            }
+                        } else {
+                            for (u, acc_row) in tile[..pa.len()].iter_mut().enumerate() {
+                                for (b, acc) in pb.iter().zip(acc_row) {
+                                    $kernel(a_panel(u), &b[..depth], acc);
+                                }
                             }
                         }
                     }
@@ -368,8 +413,8 @@ pub(crate) fn symm_f64(
 ) -> bool {
     let n = Transpose::None;
     match side {
-        Side::Left => packed_f64::<true, false>(alpha, a, n, b, n, beta, c, triangle),
-        Side::Right => packed_f64::<false, true>(alpha, b, n, a, n, beta, c, triangle),
+        Side::Left => packed_f64::<true, false, 8>(alpha, a, n, b, n, beta, c, triangle),
+        Side::Right => packed_f64::<false, true, 8>(alpha, b, n, a, n, beta, c, triangle),
     }
 }
 

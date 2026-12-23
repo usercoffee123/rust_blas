@@ -486,6 +486,74 @@ impl AppleGemm {
                 .unwrap_or(false)
     }
 
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub(super) fn solve_lu_upper_packed(
+        &mut self,
+        diagonal: MatrixRef<'_, f64>,
+        upper: &mut MatrixMut<'_, f64>,
+    ) -> Option<&[f64]> {
+        const MAX_PACKED_ELEMENTS: usize = 16 * 1024 * 1024 / size_of::<f64>();
+        let (k, n) = upper.shape();
+        let rhs_len = Sme::packed_lu_rhs_len(n, k)?;
+        if rhs_len > MAX_PACKED_ELEMENTS {
+            return None;
+        }
+        let diagonal_len = k.div_ceil(8) * 8 * k;
+        let ldu = upper.row_stride();
+        if !grow(&mut self.a_f64, diagonal_len)
+            || !grow(&mut self.b_f64, rhs_len)
+            || !self
+                .sme
+                .try_lu_solve_packed(
+                    k,
+                    n,
+                    diagonal.backing_slice(),
+                    diagonal.row_stride(),
+                    upper.backing_slice_mut(),
+                    ldu,
+                    &mut self.a_f64[..diagonal_len],
+                    &mut self.b_f64[..rhs_len],
+                )
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(&self.b_f64[..rhs_len])
+    }
+
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub(super) fn try_lu_subtract_packed(
+        &mut self,
+        left: MatrixRef<'_, f64>,
+        upper: MatrixRef<'_, f64>,
+        out: &mut MatrixMut<'_, f64>,
+        packed_rhs: &[f64],
+    ) -> bool {
+        let (m, n) = out.shape();
+        let k = left.cols();
+        let Some(left_len) = Sme::packed_lu_left_len(m, k) else {
+            return false;
+        };
+        let ldc = out.row_stride();
+        grow(&mut self.a_f64, left_len)
+            && self
+                .sme
+                .try_lu_subtract_packed(
+                    m,
+                    n,
+                    k,
+                    left.backing_slice(),
+                    left.row_stride(),
+                    upper.backing_slice(),
+                    upper.row_stride(),
+                    out.backing_slice_mut(),
+                    ldc,
+                    &mut self.a_f64[..left_len],
+                    packed_rhs,
+                )
+                .unwrap_or(false)
+    }
+
     #[cfg(feature = "sme2-gemm")]
     pub(super) fn try_d_rank_k(
         &mut self,

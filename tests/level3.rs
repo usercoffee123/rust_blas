@@ -783,6 +783,45 @@ fn packed_real_gemm_handles_panels_tails_and_padded_storage() {
 }
 
 #[test]
+fn wide_portable_gemm_handles_depth_and_output_tails() {
+    let (m, n, k) = (515, 519, 523);
+    let (lda, ldb, ldc) = (m + 2, n + 1, n + 3);
+    let left_row = |i: usize| (i % 7) as f64 - 3.0;
+    let right_col = |j: usize| (j % 11) as f64 - 5.0;
+    let left_depth = |p: usize| (p % 5) as f64 - 2.0;
+    let right_depth = |p: usize| (p % 3) as f64 - 1.0;
+    let mut a = vec![f64::NAN; k * lda];
+    let mut b = vec![f64::NAN; k * ldb];
+    for p in 0..k {
+        for i in 0..m {
+            a[p * lda + i] = left_row(i) * left_depth(p);
+        }
+        for j in 0..n {
+            b[p * ldb + j] = right_depth(p) * right_col(j);
+        }
+    }
+    let initial = 4.0;
+    let mut c = vec![initial; m * ldc];
+    gemm(
+        1.25,
+        MatrixRef::with_stride(&a, k, m, lda).unwrap(),
+        T,
+        MatrixRef::with_stride(&b, k, n, ldb).unwrap(),
+        N,
+        -0.5,
+        MatrixMut::with_stride(&mut c, m, n, ldc).unwrap(),
+    )
+    .unwrap();
+    let inner: f64 = (0..k).map(|p| left_depth(p) * right_depth(p)).sum();
+    for (i, row) in c.chunks_exact(ldc).enumerate() {
+        for (j, &result) in row[..n].iter().enumerate() {
+            assert_eq!(result, 1.25 * left_row(i) * inner * right_col(j) - 2.0);
+        }
+        assert_eq!(row[n..], [initial; 3]);
+    }
+}
+
+#[test]
 fn contiguous_rank_updates_use_the_correct_conjugation_and_triangle() {
     let (n, k) = (5, 19);
     let a: Vec<_> = (0..n * k)

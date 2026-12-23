@@ -70,6 +70,16 @@ pub trait Scalar: Sized {
     ) -> bool {
         false
     }
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    fn workspace_lu_packed(
+        _workspace: &mut GemmWorkspace,
+        _diagonal: MatrixRef<'_, Self>,
+        _left: MatrixRef<'_, Self>,
+        _upper: &mut MatrixMut<'_, Self>,
+        _trailing: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
     const TILED_TRIANGULAR_LEFT: bool = false;
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline(always)]
@@ -204,6 +214,17 @@ impl Scalar for f32 {
 }
 
 impl Scalar for f64 {
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    fn workspace_lu_packed(
+        workspace: &mut GemmWorkspace,
+        diagonal: MatrixRef<'_, Self>,
+        left: MatrixRef<'_, Self>,
+        upper: &mut MatrixMut<'_, Self>,
+        trailing: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        workspace.try_lu_packed(diagonal, left, upper, trailing)
+    }
+
     #[cfg(feature = "sme2-gemm")]
     fn workspace_lower_solve(
         workspace: &mut GemmWorkspace,

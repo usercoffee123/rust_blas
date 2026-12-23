@@ -46,6 +46,21 @@ impl<'a> BlockGemm<'a> {
             .is_some_and(GemmWorkspace::has_sme)
     }
 
+    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    pub(crate) fn try_lu_packed<T: MatrixScalar>(
+        &mut self,
+        diagonal: MatrixRef<'_, T>,
+        left: MatrixRef<'_, T>,
+        upper: &mut MatrixMut<'_, T>,
+        trailing: &mut MatrixMut<'_, T>,
+    ) -> bool {
+        let used = self.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_lu_packed(workspace, diagonal, left, upper, trailing)
+        });
+        self.used_sme |= used;
+        used
+    }
+
     pub(crate) fn multiply<T: MatrixScalar>(
         &mut self,
         alpha: T,

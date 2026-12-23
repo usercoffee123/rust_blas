@@ -21,11 +21,13 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SUITES = {"blas3": "L3-", "lapack": "LAPACK-"}
 WORKER_ENV = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS")
+THREAD_SWEEP = (1, 2, 4, 8)
 BACKENDS = {
     "portable": ("openblas", "portable"),
     "native": ("openblas", "native"),
     "accelerated": ("openblas", "native", "metal"),
     "all": ("openblas", "portable", "native", "metal"),
+    "portable-metal": ("openblas", "portable", "metal"),
     "metal": ("openblas", "metal"),
 }
 
@@ -37,24 +39,26 @@ def positive(value):
     return number
 
 
-def build_features(mode, scaling):
+def build_features(mode, threading):
     features = ["openblas-bench"]
     if "native" in BACKENDS[mode]:
         features.append("sme2-gemm")
     if "metal" in BACKENDS[mode]:
         features.append("metal")
-    if scaling:
+    if threading:
         features.append("threading")
     return features
 
 
-def automatic_mode(scaling):
+def automatic_mode(scaling, threaded=False):
     if sys.platform == "darwin" and platform.machine() == "arm64":
         if all(command_info(["sysctl", "-n", f"hw.optional.arm.FEAT_{feature}"]) == "1"
                for feature in ("SME2", "SME_F64F64")):
+            if threaded:
+                return "all"
             return "native" if scaling else "accelerated"
         if not scaling:
-            return "metal"
+            return "portable-metal" if threaded else "metal"
     return "portable"
 
 
@@ -258,27 +262,28 @@ def print_comparison(report, mode):
         print("  ".join(columns))
 
 
-def run(args):
-    # A library probe can initialize OpenBLAS in this process before timing starts.
-    for name in WORKER_ENV:
-        os.environ[name] = "1"
-    shared, env = environment(resolve_openblas(args))
-    print(f"Comparing {', '.join(BACKENDS[args.mode])} using {shared}", flush=True)
+def result_directory(args):
     if args.out is None:
         results = REPO / "target" / "benchmarks"
         results.mkdir(parents=True, exist_ok=True)
-        out = Path(mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=results))
-    else:
-        out = args.out.resolve()
+        return Path(mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=results))
+    out = args.out.resolve()
     if args.resume:
-        previous = json.loads((out / "plan.json").read_text())
+        if not out.is_dir():
+            raise ValueError(f"results directory does not exist: {out}")
     else:
-        previous = None
-        if args.out is not None:
-            out.mkdir(parents=True, exist_ok=False)
+        out.mkdir(parents=True, exist_ok=False)
+    return out
+
+
+def run(args, show_comparison=True):
+    shared, env = environment(resolve_openblas(args))
+    print(f"Comparing {', '.join(BACKENDS[args.mode])} using {shared}", flush=True)
+    out = result_directory(args)
+    previous = json.loads((out / "plan.json").read_text()) if args.resume else None
     for name in WORKER_ENV:
         env[name] = str(args.threads)
-    features = build_features(args.mode, args.scaling)
+    features = build_features(args.mode, args.scaling or args.threaded)
     binary = build(out, features, env)
     common = ["--seed", str(args.seed), "--threads", str(args.threads),
               "--sample-ms", str(args.sample_ms), "--rounds", str(args.rounds)]
@@ -288,6 +293,8 @@ def run(args):
         common.append("--all-sizes")
     if args.scaling:
         common.append("--scaling")
+    if args.threaded:
+        common.append("--threaded")
     cases = selected_cases(binary, common, args, env)
     digest = sha256(shared.read_bytes()).hexdigest()
     env["BLAS_COMPARE_OPENBLAS_SHA256"] = digest
@@ -357,12 +364,89 @@ def run(args):
         invalid += int(info["invalid_case_backend_pairs"])
 
     report = write_report(out, runs)
-    print_comparison(report, args.mode)
-    comparison = runs[0] / "comparison.csv" if len(runs) == 1 else report / "case-results.csv"
-    print(f"\nComparison CSV saved to {comparison}")
+    if show_comparison:
+        print_comparison(report, args.mode)
+        comparison = runs[0] / "comparison.csv" if len(runs) == 1 else report / "case-results.csv"
+        print(f"\nComparison CSV saved to {comparison}")
     print(f"Report saved to {report / 'report.md'}", flush=True)
-    if invalid:
+    if invalid and show_comparison:
         raise ValueError(f"{invalid} case/backend validation failures. See {report / 'report.md'}")
+    return report
+
+
+def write_sweep(out, reports, mode):
+    table = {}
+    for workers, report in reports.items():
+        with (report / "case-results.csv").open(newline="") as data:
+            for row in csv.DictReader(data):
+                table.setdefault((row["case"], row["backend"]), {})[workers] = row
+    if any(rows.keys() != reports.keys() for rows in table.values()):
+        raise ValueError("case inventories differ across worker limits")
+
+    headings = ["Case", "Backend", *(f"{workers} CPU cap" for workers in reports)]
+    lines = ["# CPU worker sweep", "",
+             "Median latencies in milliseconds. Columns show requested CPU worker limits. "
+             "GPU entries run on Metal. Routes and limits describe dispatch and configuration; "
+             "the measurements do not count active OS threads.", "",
+             "| " + " | ".join(headings) + " |",
+             "| " + " | ".join(["---", "---", *["---:"] * len(reports)]) + " |"]
+    backends = BACKENDS[mode]
+    csv_path = out / "thread-sweep.csv"
+    invalid = 0
+    with csv_path.with_suffix(".tmp").open("w", newline="") as data:
+        writer = csv.writer(data)
+        writer.writerow(["case", "backend", "cpu_worker_cap", "configured_cpu_workers", "execution_route",
+                         "median_ms", "paired_speedup_vs_openblas", "speedup_vs_one_worker",
+                         "valid_runs", "failed_runs"])
+        for case, backend in sorted(table, key=lambda key: (key[0], backends.index(key[1]))):
+            cells = []
+            rows = table[case, backend]
+            baseline = rows[1]
+            for workers, row in rows.items():
+                route = row["actual"]
+                failures = int(row["failed_runs"])
+                invalid += failures
+                valid = row["median_ns"] and not failures
+                ms = float(row["median_ns"]) / 1_000_000 if valid else None
+                cells.append(f"{ms:,.2f} ({route})" if valid else "invalid")
+                configured = workers if valid and "gpu" not in route and "mixed" not in route else None
+                same_cpu_path = configured is not None and route == baseline["actual"]
+                one_worker_speedup = None
+                if same_cpu_path and baseline["median_ns"] and not int(baseline["failed_runs"]):
+                    one_worker_speedup = float(baseline["median_ns"]) / float(row["median_ns"])
+                writer.writerow([case, backend, workers, configured, route, ms, row["median_speedup"] if valid else "",
+                                 one_worker_speedup, row["valid_runs"], failures])
+            lines.append("| " + " | ".join([case, backend, *cells]) + " |")
+    csv_path.with_suffix(".tmp").replace(csv_path)
+    path = out / "thread-sweep.md"
+    path.with_suffix(".tmp").write_text("\n".join(lines) + "\n")
+    path.with_suffix(".tmp").replace(path)
+    print("\n".join(lines), flush=True)
+    print(f"\nThread sweep CSV saved to {csv_path}\nThread sweep report saved to {path}", flush=True)
+    if invalid:
+        raise ValueError(f"{invalid} case/backend validation failures; see the per-cap reports in {out}")
+
+
+def run_sweep(args):
+    out = result_directory(args)
+    # Resolve for the largest cap before making any measurements. Each worker
+    # limit must use the same library build, including one-worker runs.
+    shared = resolve_openblas(argparse.Namespace(**(vars(args) | {"threads": max(THREAD_SWEEP)})))
+    if not usable_openblas(shared, max(THREAD_SWEEP)):
+        raise ValueError(f"{shared} needs a LAPACKE-enabled LP64 OpenBLAS build with at least 8 workers")
+    reports = {}
+    for workers in THREAD_SWEEP:
+        path = out / f"{workers}-threads"
+        if args.resume and path.exists() and not (path / "plan.json").is_file():
+            path.rename(out / f"{path.name}-interrupted-{time.time_ns()}")
+        child = argparse.Namespace(**(vars(args) | {
+            "out": path, "openblas_dir": shared, "threads": workers,
+            "threaded": True, "resume": args.resume and path.exists(),
+        }))
+        print(f"\nCPU worker cap {workers}", flush=True)
+        reports[workers] = run(child, show_comparison=False)
+    if not (args.plan or args.validate_only):
+        write_sweep(out, reports, args.mode)
 
 
 def main():
@@ -383,7 +467,10 @@ def main():
     parser.add_argument("--seed", type=int, default=20261212)
     parser.add_argument("--order-start", type=int, help="first case-order seed, independent of the fixture seed")
     parser.add_argument("--threads", type=positive, default=1)
-    parser.add_argument("--scaling", action="store_true", help="select the real GEMM CPU scaling cases")
+    protocols = parser.add_mutually_exclusive_group()
+    protocols.add_argument("--scaling", action="store_true", help="select the real GEMM CPU scaling cases")
+    protocols.add_argument("--threaded", action="store_true", help="apply --threads to CPU GEMM and LAPACK workspaces")
+    protocols.add_argument("--thread-sweep", action="store_true", help="compare all selected cases at 1, 2, 4, and 8 CPU workers")
     parser.add_argument("--margin-percent", type=float, default=5)
     parser.add_argument("--resume", action="store_true", help="reuse completed runs from the same plan")
     actions = parser.add_mutually_exclusive_group()
@@ -391,7 +478,7 @@ def main():
     actions.add_argument("--validate-only", action="store_true", help="check numerical results without timing")
     args = parser.parse_args()
     if args.mode == "auto":
-        args.mode = automatic_mode(args.scaling)
+        args.mode = automatic_mode(args.scaling, args.threaded or args.thread_sweep)
     if not 0 <= args.seed < 2**64 or not 0 <= args.margin_percent < 100:
         parser.error("seed must fit in u64 and margin-percent must be in [0, 100)")
     if args.order_start is not None and not 0 <= args.order_start < 2**64:
@@ -402,14 +489,20 @@ def main():
         parser.error("--resume requires --out pointing to the original results directory")
     if args.scaling and "metal" in BACKENDS[args.mode]:
         parser.error("--scaling requires --mode portable or native")
-    if args.threads != 1 and not args.scaling:
-        parser.error("multiple workers require --scaling")
+    if args.threads != 1 and not (args.scaling or args.threaded):
+        parser.error("multiple workers require --scaling or --threaded; --thread-sweep sets the limits automatically")
     if args.suite and args.scaling and set(args.suite) != {"blas3"}:
         parser.error("--scaling selects only BLAS Level 3")
     try:
         if args.case_file:
             args.case_id = frozen_cases(args.case_file)
-        run(args)
+        # A library probe can initialize OpenBLAS before timing starts.
+        for name in WORKER_ENV:
+            os.environ[name] = "1"
+        if args.thread_sweep:
+            run_sweep(args)
+        else:
+            run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
 
