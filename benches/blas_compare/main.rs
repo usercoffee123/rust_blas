@@ -62,6 +62,7 @@ enum Route {
     Gpu = 8,
     Lapacke = 16,
     LapackSme = 32,
+    Custom = 64,
 }
 
 impl Route {
@@ -73,15 +74,16 @@ impl Route {
             8 => "gpu",
             16 => "openblas-lapacke",
             32 => "portable+sme",
+            64 => "custom",
             _ => "mixed",
         }
     }
 
     fn cpu(backend: GemmBackend) -> Self {
-        if backend == GemmBackend::Sme {
-            Self::Sme
-        } else {
-            Self::Portable
+        match backend {
+            GemmBackend::Portable => Self::Portable,
+            GemmBackend::Sme => Self::Sme,
+            GemmBackend::Custom(_) => Self::Custom,
         }
     }
 }

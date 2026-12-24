@@ -8,7 +8,7 @@ repository = "https://github.com/usercoffee123/rust_blas"
 license-file.workspace = true
 publish = false
 autobenches = false
-include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md"]
+include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md", "BACKENDS.md"]
 
 [workspace]
 members = ["backends/metal", "backends/sme"]

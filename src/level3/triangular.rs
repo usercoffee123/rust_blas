@@ -433,7 +433,7 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     let block_cols = if blocks
         .workspace
         .as_deref()
-        .is_some_and(GemmWorkspace::has_f64_sme)
+        .is_some_and(GemmWorkspace::prefers_wide_f64_panels)
     {
         32
     } else {
@@ -476,7 +476,7 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
 
 impl GemmWorkspace {
     /// Multiplies by a triangular matrix using this workspace for rectangular updates.
-    /// Returns true if an SME update ran.
+    /// Returns true if an accelerated update ran.
     pub fn trmm<T: MatrixScalar>(
         &mut self,
         alpha: T,
@@ -489,11 +489,11 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         triangular::<T, false>(alpha, a, op, side, triangle, diagonal, b, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 
     /// Solves a triangular system using this workspace for rectangular updates.
-    /// Returns true if an SME update ran.
+    /// Returns true if an accelerated update ran.
     pub fn trsm<T: MatrixScalar>(
         &mut self,
         alpha: T,
@@ -506,30 +506,11 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         triangular::<T, true>(alpha, a, op, side, triangle, diagonal, b, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 }
 
 impl BlockGemm<'_> {
-    pub(crate) fn try_solve_lower<T: MatrixScalar>(
-        &mut self,
-        a: MatrixRef<'_, T>,
-        diagonal: Diagonal,
-        b: &mut MatrixMut<'_, T>,
-        transposed: bool,
-    ) -> bool {
-        #[cfg(feature = "sme2-gemm")]
-        if self.workspace.as_deref_mut().is_some_and(|workspace| {
-            T::workspace_lower_solve(workspace, a, diagonal, b, transposed)
-        }) {
-            self.used_sme = true;
-            return true;
-        }
-        #[cfg(not(feature = "sme2-gemm"))]
-        let _ = (a, diagonal, b, transposed);
-        false
-    }
-
     pub(crate) fn solve_lower<T: MatrixScalar>(
         &mut self,
         a: MatrixRef<'_, T>,

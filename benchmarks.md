@@ -133,14 +133,14 @@ on `origin/optimize/m4-fp32-gemm`. [Committed benchmark evidence](benchmark-resu
   padded output rows. The earlier intermediate-copy prototype
   informed the direct version. The sampled estimate fell from
   84.5 million to 2.0 million retired instructions per call.
-  [Dispatch](src/workspace/apple.rs) · [Native kernel](backends/sme/kernel.c)
+  [Dispatch](src/backend/sme.rs) · [Native kernel](backends/sme/kernel.c)
 - **Narrow output.** The prior Rust path spent about 73% of sampled
   P-core time packing A. The new SME2 kernel packs one depth block,
   uses four ZA tiles, and preserves FP32 accumulation order.
   Estimated data page-table walks fell from 162 to fewer than one
   per call. The portable cutoff also allows a filled FP32 microtile
   on narrow outputs. Portable latency went from 7.290 to 3.678 ms.
-  [SME2 narrow kernel](backends/sme/gemm_f32_narrow.c) · [Portable packing](src/gemm.rs) · [Regression tests](tests/sme.rs)
+  [SME2 narrow kernel](backends/sme/gemm_f32_narrow.c) · [Portable packing](src/backend/portable/gemm.rs) · [Regression tests](tests/sme.rs)
 - **Medium square and wide outputs.** SME2 multivector loads improved
   the aligned `1024³` case. The short-wide path packs B in 256-column
   groups with eight-row packing batches. Narrowing the packing batch
@@ -342,7 +342,7 @@ each comparison cell.
    about 46.0 ms per call and the host result still arrived in 56.10 ms,
    preserving the large-square advantage. GPU intervals describe active
    execution, while the cache and TLB counters here describe CPU work.
-   [Norm](src/real.rs) · [Metal eligibility](src/workspace.rs#L216) · [Metal host staging and crossover](src/metal.rs)
+   [Norm](src/real.rs) · [Metal eligibility](src/workspace/cpu.rs#L231) · [Metal host staging and crossover](src/backend/metal.rs)
 2. **Move complex GEMM and rank-k updates onto reusable compute tiles.**
    At `1024³`, the complex Rust paths were still portable and spent
    approximately 99% of sampled running time inside their GEMM kernels.
@@ -350,14 +350,14 @@ each comparison cell.
    complex SME2 prototype for the native mode and improving A/B panel
    reuse in the portable mode. For rank-k updates, use
    packed rectangular kernels on off-diagonal tiles and a
-   triangle-aware kernel on diagonal tiles. [Complex SME2 prototype](experiments/sme/native-complex.c) · [Portable GEMM](src/gemm.rs) · [Rank-k update](src/level3.rs#L452)
+   triangle-aware kernel on diagonal tiles. [Complex SME2 prototype](experiments/sme/native-complex.c) · [Portable GEMM](src/backend/portable/gemm.rs) · [Rank-k update](src/level3.rs#L452)
 3. **Add FP32 native GEMV and tune the portable path independently.**
    The FP32 transposed fixture spent essentially all of its time in
    Rust's portable kernel, while OpenBLAS used its SME2 kernel. Use
    the existing FP64 dispatch as the integration model. On the CPU
    portable path, test vector tile widths, row grouping, and accumulator
    reuse. The rotating FP64 case is a useful control where the existing
-   native route already matches OpenBLAS. [Portable GEMV](src/gemv.rs) · [Native GEMV](backends/sme/gemv.c)
+   native route already matches OpenBLAS. [Portable GEMV](src/backend/portable/gemv.rs) · [Native GEMV](backends/sme/gemv.c)
 4. **Separate narrow triangular solves from large GEMM updates.**
    The measured eight-RHS TRSM remained in the portable tiled solver
    even in the native arm, with 33× the instruction count. Profile

@@ -32,7 +32,7 @@ These are instrumented timings and sampled counters. The three profiling links b
 7. **Reuse packed B across more than 32 output rows.** Start where K fits in one panel. For larger K, try bounded workspace for a narrow B strip. Keep alpha after the full reduction so depth blocking doesn’t introduce premature overflow.
 8. **Split full-width packing from tails.** Benchmark a full-panel deinterleave path and a beta-zero store path separately. They’re useful follow-ups, but the profiles say the multiply loop deserves attention first.
 9. **Try BLIS-style `1m` as a portable comparison.** It reuses a real GEMM microkernel through a different packing scheme. Compare throughput, scratch traffic, and accuracy against the dedicated complex kernel.
-10. **Build a separate native complex SME2 prototype.** OpenBLAS keeps inputs interleaved, uses real outer products in ZA through the depth loop, then recombines the complex result. That’s a more direct path to M4 parity than squeezing the safe SIMD loop alone. [Rust GEMM code](src/gemm.rs) · [OpenBLAS complex SME2 kernel](vendor/openblas/kernel/arm64/zgemm_kernel_sme2.c) · [BLIS `1m` implementation](vendor/blis/ref_kernels/ind/bli_gemm1m_ref.c)
+10. **Build a separate native complex SME2 prototype.** OpenBLAS keeps inputs interleaved, uses real outer products in ZA through the depth loop, then recombines the complex result. That’s a more direct path to M4 parity than squeezing the safe SIMD loop alone. [Rust GEMM code](src/backend/portable/gemm.rs) · [OpenBLAS complex SME2 kernel](vendor/openblas/kernel/arm64/zgemm_kernel_sme2.c) · [BLIS `1m` implementation](vendor/blis/ref_kernels/ind/bli_gemm1m_ref.c)
 
 ### FP32 GEMM — distinguish one-shot, hot-B, and rotating-B workloads
 
@@ -47,7 +47,7 @@ These are instrumented timings and sampled counters. The three profiling links b
 
 17. **Keep safe Rust’s output tile live across more rows.** Try 8- or 16-row updates and compare against the existing four-row stream. Measure both output traffic and the cost of walking more input rows concurrently.
 18. **Sweep native output widths and real strides.** Compare **128, 256, and 512 columns**, full groups versus tails, and strides around **1024 and 2048 elements**. A 2048-element FP64 row is exactly one 16 KiB page on this host, making nearby padded strides a useful test.
-19. **Measure the large-case throughput floor before rewriting native GEMV.** Compare one hot A with rotating matrices and a same-stride read benchmark. Keep the mid-sized winner unless a new kernel improves that crossover without giving back the existing gain. [Safe SIMD GEMV](src/simd.rs) · [Native SME2 GEMV](backends/sme/gemv.c)
+19. **Measure the large-case throughput floor before rewriting native GEMV.** Compare one hot A with rotating matrices and a same-stride read benchmark. Keep the mid-sized winner unless a new kernel improves that crossover without giving back the existing gain. [Safe SIMD GEMV](src/backend/portable/simd.rs) · [Native SME2 GEMV](backends/sme/gemv.c)
 
 ## Recommended starting order
 

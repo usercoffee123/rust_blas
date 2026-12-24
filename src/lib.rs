@@ -43,27 +43,27 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-mod gemm;
+pub mod backend;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod gemv;
+use backend::portable::gemv;
+use backend::portable::{gemm, simd};
 pub mod lapack;
 pub mod level2;
 pub mod level3;
 pub mod linalg;
 pub mod matrix;
-#[cfg(feature = "metal")]
-mod metal;
 #[cfg(feature = "ndarray")]
 pub mod ndarray_adapter;
 mod ops;
 mod real;
-mod simd;
 mod strided;
 mod workspace;
 
 mod complex;
 use std::fmt;
 
+#[cfg(feature = "metal")]
+pub use backend::metal::{MetalGemmBackend, MetalRhs, MetalWorkspace};
 use complex::{c, z};
 pub use complex::{Complex32, Complex64};
 pub use linalg::LinearAlgebraWorkspace;
@@ -71,11 +71,7 @@ pub use matrix::{
     BandedMatrixRef, Diagonal, MatrixError, MatrixMut, MatrixOutput, MatrixRef, MatrixScalar, Side,
     Transpose, Triangle,
 };
-#[cfg(feature = "metal")]
-pub use metal::{MetalGemmBackend, MetalRhs, MetalWorkspace};
-#[cfg(feature = "sme2-gemv")]
-pub use ops::GemvBackend;
-pub use ops::{GemmOptions, GemvOptions, OperationError};
+pub use ops::{GemmOptions, GemvBackend, GemvOptions, OperationError};
 use real::{d, s};
 pub use strided::{StrideError, Strided, StridedMut, StridedMutIter};
 

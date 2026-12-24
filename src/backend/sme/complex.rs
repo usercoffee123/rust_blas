@@ -1,6 +1,6 @@
 //! Reusable component packing for the checked complex SME2 kernels.
 
-use super::{grow, AppleGemm};
+use super::{grow, SmeGemm};
 use crate::level3::{combine_rank, triangle_columns};
 use crate::ops::RankKOptions;
 use crate::{Complex32, Complex64, GemmOptions, MatrixMut, MatrixRef, Transpose};
@@ -39,7 +39,7 @@ fn pack_left<T: Copy>(
 
 macro_rules! complex_product {
     ($method:ident, $rank:ident, $type:ty, $real:ty, $scratch:ident, $available:ident, $kernel:ident, $rank_kernel:ident, $rows:literal, $cols:literal) => {
-        pub(in crate::workspace) fn $method(
+        pub(crate) fn $method(
             &mut self,
             a: MatrixRef<'_, $type>,
             b: MatrixRef<'_, $type>,
@@ -174,7 +174,7 @@ macro_rules! complex_product {
             true
         }
 
-        pub(in crate::workspace) fn $rank(
+        pub(crate) fn $rank(
             &mut self,
             a: MatrixRef<'_, $type>,
             out: &mut MatrixMut<'_, $type>,
@@ -253,7 +253,7 @@ macro_rules! complex_product {
     };
 }
 
-impl AppleGemm {
+impl SmeGemm {
     complex_product!(
         try_cgemm,
         try_c_rank_k,
@@ -268,7 +268,7 @@ impl AppleGemm {
     );
     // Depth panels reduce the packed working set when both output dimensions
     // are large. Keep scaled and transposed products on the single-pass path.
-    pub(in crate::workspace) fn try_zgemm(
+    pub(crate) fn try_zgemm(
         &mut self,
         a: MatrixRef<'_, Complex64>,
         b: MatrixRef<'_, Complex64>,

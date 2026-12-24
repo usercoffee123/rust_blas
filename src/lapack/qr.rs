@@ -421,15 +421,14 @@ fn factor_with_workspace<T: LapackReal>(
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
     let fp64 = std::mem::size_of::<T>() == std::mem::size_of::<f64>();
-    let native = gemm.has_f64_sme();
+    let native = gemm.prefers_wide_f64_panels();
     #[cfg(feature = "threading")]
     let transpose_projection = fp64 && !native && gemm.num_threads().get() > 1;
     #[cfg(not(feature = "threading"))]
     let transpose_projection = false;
     let order = m.min(n);
-    let compact_portable = transpose_projection
-        && (1024..3072).contains(&order)
-        && cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+    let compact_portable =
+        transpose_projection && (1024..3072).contains(&order) && crate::backend::portable::NEON;
     if fp64 && order >= 1024 && (native || compact_portable) {
         let factored = if transpose_projection {
             factor_compact_blocks::<T, true>(a, tau, v, work, panels, gemm)

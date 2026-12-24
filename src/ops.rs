@@ -205,7 +205,12 @@ pub(crate) fn prepare_gemm<'out, T>(
     Ok((size, out))
 }
 
-fn check_gemv(rows: usize, cols: usize, x: usize, y: usize) -> Result<(), OperationError> {
+pub(crate) fn check_gemv(
+    rows: usize,
+    cols: usize,
+    x: usize,
+    y: usize,
+) -> Result<(), OperationError> {
     for (operand, expected, actual) in [("x", cols, x), ("y", rows, y)] {
         if expected != actual {
             return Err(OperationError::VectorLength {
@@ -256,89 +261,13 @@ impl<T: MatrixScalar> MatrixRef<'_, T> {
     }
 }
 
-/// Backend used by an opt-in GEMV call.
-#[cfg(feature = "sme2-gemv")]
+/// Backend used by a workspace or explicit GEMV call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemvBackend {
     /// The portable Rust implementation.
     Portable,
-    /// The native SME2 FP64 kernel.
+    /// A native SME2 kernel.
     Sme2,
-}
-
-#[cfg(feature = "sme2-gemv")]
-impl MatrixRef<'_, f64> {
-    /// Computes FP64 GEMV with an explicit preference for SME2.
-    /// A missing or unsupported SME handle uses portable Rust.
-    ///
-    /// Pass the result of a single SME detection across repeated calls.
-    /// Shapes outside the native kernels' tuned ranges use portable Rust.
-    pub fn mul_vec_into_with_sme(
-        self,
-        x: &[f64],
-        y: &mut [f64],
-        options: GemvOptions<f64>,
-        sme: Option<&crate::sme::Sme>,
-    ) -> Result<GemvBackend, OperationError> {
-        let (rows, cols) = self.op_shape(options.op);
-        check_gemv(rows, cols, x.len(), y.len())?;
-        if let Some(sme) = sme {
-            let kernel = match options.op {
-                Transpose::None => crate::sme::Sme::try_gemv,
-                _ => crate::sme::Sme::try_gemv_transposed,
-            };
-            let ran = kernel(
-                sme,
-                self.rows(),
-                self.cols(),
-                self.row_stride(),
-                options.alpha,
-                self.backing_slice(),
-                x,
-                options.beta,
-                y,
-            )
-            .map_err(|_| MatrixError::InvalidLayout)?;
-            if ran {
-                return Ok(GemvBackend::Sme2);
-            }
-        }
-        level2::gemv_checked(options.op, options.alpha, self, x, options.beta, y);
-        Ok(GemvBackend::Portable)
-    }
-}
-
-#[cfg(feature = "sme2-gemv")]
-impl MatrixRef<'_, f32> {
-    /// Computes FP32 GEMV using SME2 when the supplied handle and shape qualify.
-    pub fn mul_vec_into_with_sme_f32(
-        self,
-        x: &[f32],
-        y: &mut [f32],
-        options: GemvOptions<f32>,
-        sme: Option<&crate::sme::Sme>,
-    ) -> Result<GemvBackend, OperationError> {
-        let (rows, cols) = self.op_shape(options.op);
-        check_gemv(rows, cols, x.len(), y.len())?;
-        if let Some(sme) = sme {
-            if sme
-                .try_gemv_f32(
-                    self.rows(),
-                    self.cols(),
-                    self.row_stride(),
-                    options.alpha,
-                    self.backing_slice(),
-                    x,
-                    options.beta,
-                    y,
-                    options.op != Transpose::None,
-                )
-                .map_err(|_| MatrixError::InvalidLayout)?
-            {
-                return Ok(GemvBackend::Sme2);
-            }
-        }
-        level2::gemv_checked(options.op, options.alpha, self, x, options.beta, y);
-        Ok(GemvBackend::Portable)
-    }
+    /// A registered backend completed the operation.
+    Custom(&'static str),
 }

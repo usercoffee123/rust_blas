@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use blas_rust_metal::{Gemm, Metal, PreparedRhs};
 
 use crate::{
+    backend::{self, GemmCall, KernelBackend},
     ops::{prepare_gemm, GemmSize},
     GemmBackend, GemmOptions, GemmWorkspace, MatrixOutput, MatrixRef, OperationError, Transpose,
 };
@@ -146,11 +147,6 @@ impl MetalWorkspace {
         self.gpu.get_or_init(Metal::detect).as_ref()
     }
 
-    fn gpu_mut(&mut self) -> Option<&mut Metal> {
-        self.gpu.get_or_init(Metal::detect);
-        self.gpu.get_mut()?.as_mut()
-    }
-
     fn offload_candidate(
         &self,
         GemmSize { m, n, k }: GemmSize,
@@ -182,36 +178,58 @@ impl MetalWorkspace {
         prepared: Option<&PreparedRhs>,
     ) -> Result<MetalGemmBackend, OperationError> {
         let (size, mut out) = prepare_gemm(a, b, out, &options)?;
-        let GemmSize { m, n, k } = size;
         if self.offload_candidate(size, &a, &b, &out, options, prepared.is_some()) {
-            if let Some(gpu) = self.gpu_mut() {
-                let params = Gemm {
-                    m,
-                    n,
-                    k,
-                    lda: a.row_stride(),
-                    ldb: b.row_stride(),
-                    ldc: out.row_stride(),
-                    transpose_a: options.op_a != Transpose::None,
-                    transpose_b: options.op_b != Transpose::None,
-                    alpha: options.alpha,
-                    beta: options.beta,
-                };
-                let a = a.backing_slice();
-                let c = out.backing_slice_mut();
-                let completed = match prepared {
-                    Some(rhs) => gpu.try_gemm_prepared(params, a, rhs, c),
-                    None => gpu.try_gemm(params, a, b.backing_slice(), c),
-                };
-                if completed {
-                    return Ok(MetalGemmBackend::Metal);
-                }
+            let mut kernel = MetalKernel {
+                device: &mut self.gpu,
+                prepared,
+            };
+            if backend::try_gemm(&mut kernel, size, a, b, &mut out, options) {
+                return Ok(MetalGemmBackend::Metal);
             }
         }
 
         Ok(MetalGemmBackend::Cpu(
             self.cpu.mul_mat_checked(size, a, b, out, options),
         ))
+    }
+}
+
+struct MetalKernel<'a> {
+    device: &'a mut OnceLock<Option<Metal>>,
+    prepared: Option<&'a PreparedRhs>,
+}
+
+impl KernelBackend for MetalKernel<'_> {
+    fn name(&self) -> &'static str {
+        "metal"
+    }
+
+    fn gemm_f32(&mut self, call: GemmCall<'_, f32>) -> bool {
+        self.device.get_or_init(Metal::detect);
+        let Some(gpu) = self.device.get_mut().and_then(Option::as_mut) else {
+            return false;
+        };
+        let (m, n, k) = call.dimensions();
+        let options = call.options();
+        let (a, b, mut out) = call.into_views();
+        let params = Gemm {
+            m,
+            n,
+            k,
+            lda: a.row_stride(),
+            ldb: b.row_stride(),
+            ldc: out.row_stride(),
+            transpose_a: options.op_a != Transpose::None,
+            transpose_b: options.op_b != Transpose::None,
+            alpha: options.alpha,
+            beta: options.beta,
+        };
+        let a = a.backing_slice();
+        let c = out.backing_slice_mut();
+        match self.prepared {
+            Some(rhs) => gpu.try_gemm_prepared(params, a, rhs, c),
+            None => gpu.try_gemm(params, a, b.backing_slice(), c),
+        }
     }
 }
 

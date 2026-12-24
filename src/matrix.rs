@@ -308,7 +308,10 @@ impl<'a, T> MatrixRef<'a, T> {
 }
 
 impl<'a, T> MatrixRef<'a, T> {
-    pub(crate) fn backing_slice(&self) -> &'a [T] {
+    /// The underlying storage, including any row padding and trailing elements.
+    /// Combine this slice with the stored shape and row stride when passing
+    /// a matrix to a backend.
+    pub fn backing_slice(&self) -> &'a [T] {
         self.data
     }
 
@@ -340,7 +343,9 @@ impl<T> MatrixMut<'_, T> {
         }
     }
 
-    pub(crate) fn backing_slice_mut(&mut self) -> &mut [T] {
+    /// The underlying writable storage, including any padding and trailing
+    /// elements. Write only the logical matrix entries in a backend.
+    pub fn backing_slice_mut(&mut self) -> &mut [T] {
         self.data
     }
 

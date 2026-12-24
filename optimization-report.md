@@ -13,7 +13,7 @@ The main sources reviewed were:
 - `vendor/openblas/kernel/arm64/iamax_thunderx2t99.c`
 - `vendor/openblas/kernel/arm64/dot_kernel_asimd.c`
 - `vendor/openblas/kernel/arm64/dot_kernel_sve.c`
-- `src/simd.rs`
+- `src/backend/portable/simd.rs`
 - `src/complex.rs`
 - `src/lib.rs`
 - `src/strided.rs`

@@ -43,7 +43,7 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     }
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
-    let native = depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme();
+    let native = depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.prefers_wide_f64_panels();
     #[cfg(feature = "threading")]
     let serial = gemm.num_threads().get() == 1;
     #[cfg(not(feature = "threading"))]
@@ -68,7 +68,7 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     let mut block = if native {
         NATIVE_INNER_BLOCK
     } else if serial
-        && cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+        && crate::backend::portable::NEON
         && T::TILED_TRIANGULAR_LEFT
         && depth >= 16 * BLOCK
     {
@@ -290,9 +290,7 @@ fn factor_lu_panel<T: LapackScalar>(
             let multiplier = row[k] / diagonal;
             row[k] = multiplier;
             let trailing = &mut row[next..update_end];
-            if cfg!(all(target_arch = "aarch64", target_feature = "neon"))
-                && T::TILED_TRIANGULAR_LEFT
-            {
+            if crate::backend::portable::NEON && T::TILED_TRIANGULAR_LEFT {
                 T::add_scaled_row(-multiplier, upper, trailing);
             } else {
                 for (entry, &u) in trailing.iter_mut().zip(upper) {

@@ -125,7 +125,7 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
   heap allocation to the strided API. Acceptance is at most 1.10× the slice
   time for the same positive unit-stride dot and no worthwhile regression on
   true strides.
-- **Complex GEMM, `src/gemm.rs::transpose_complex` and `src/level3.rs::gemm_checked`.**
+- **Complex GEMM, `src/backend/portable/gemm.rs::transpose_complex` and `src/level3.rs::gemm_checked`.**
   Replace the 4 MiB per-operand full-transpose staging cutoff with
   panel-local transpose/conjugation. Keep scratch bounded independent of
   matrix size and amortize it with a workspace where available. Preserve
@@ -136,7 +136,7 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
   cliff. The old two-row and whole-operand 1m experiments did not justify
   adopting those paths. Try fused/panel-local 1m versus a direct
   interleaved complex kernel only after the safe fix. [BLIS 1m](https://www.cs.utexas.edu/~flame/pubs/blis6_sisc_rev1.pdf)
-- **Reduction follow-up, `src/simd.rs`.** Profile hot Complex64 DOTU/DOTC,
+- **Reduction follow-up, `src/backend/portable/simd.rs`.** Profile hot Complex64 DOTU/DOTC,
   c/z IAMAX and short real ASUM before widening the effort. Look for LD2,
   FMLA/FMLS and multiple accumulators as used by the vendored
   `KERNEL.NEOVERSEN1` Level 1 paths inherited on M4. For FP32 self-DOTC and
@@ -150,7 +150,7 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
 
 ### 2. Make real GEMV and real GEMM reach fast kernels
 
-- **GEMV, `src/gemv.rs`, `src/matrix.rs`, `src/level2.rs`,
+- **GEMV, `src/backend/portable/gemv.rs`, `src/matrix.rs`, `src/level2.rs`,
   `src/ops.rs`, `backends/sme/gemv.c`.** The opt-in SME2 API now handles
   non-transposed FP64 with a no-pack row dot kernel. The existing transpose
   kernel and ordinary portable API are unchanged. See the
@@ -167,7 +167,7 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
   Keep the allocation-free API allocation-free. Do not pack all of A for
   one GEMV. For multiple RHS, compare batching into GEMM. [BLIS fused Level 2 kernels](https://www.cs.utexas.edu/~flame/pubs/BLISTOMSrev2.pdf#page=12)
 - **FP32 GEMM, `src/matrix.rs::workspace_gemm_checked`,
-  `src/workspace/apple.rs::try_f32`, `backends/sme/kernel.c`.** The current
+  `src/backend/sme.rs::try_f32`, `backends/sme/kernel.c`.** The current
   quick native route is dense NN overwrite. Extend it to strided, transposed
   and scaled calls using reusable panel packing and separate beta-zero,
   beta-one and generic epilogues. Select a direct small NEON kernel and a
@@ -226,7 +226,7 @@ cliff are still open. [Follow-up measurements](benchmark-results/apple-m4-d0645d
 
 ### 4. Keep Metal and portability as separate goals
 
-- **Metal, `src/metal.rs::worth_offloading`, `backends/metal/gemm.m`.**
+- **Metal, `src/backend/metal.rs::worth_offloading`, `backends/metal/gemm.m`.**
   Keep dense automatic offload where it is decisively faster. Retune
   crossover after native shape/layout work, with a held-out ≥10–15% advantage
   over the best compatible Rust CPU route and no p95 regression. Measure

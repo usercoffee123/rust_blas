@@ -85,10 +85,10 @@ fn native_rank_2k<T: MatrixScalar>(
             ..GemmOptions::default()
         },
     );
-    if backend != GemmBackend::Sme {
+    if backend == GemmBackend::Portable {
         return Ok(false);
     }
-    blocks.used_sme = true;
+    blocks.record_backend(backend);
     let alpha_adjoint = if hermitian { alpha.conj() } else { alpha };
     for (i, products) in product.chunks_exact(n).enumerate() {
         let row = c.row_mut(i);
@@ -182,7 +182,7 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     let parallel = false;
     // Keep the narrow Cholesky updates in large rectangles so the portable
     // GEMM can reuse its packed panels even when the workspace is serial.
-    let narrow_lower = cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+    let narrow_lower = crate::backend::portable::NEON
         && triangle == Triangle::Lower
         && k <= 128
         && blocks.workspace.is_some();
@@ -545,7 +545,7 @@ pub fn her2k<T: MatrixScalar>(
 
 impl GemmWorkspace {
     /// Performs a symmetric rank-k update using this workspace for rectangular tiles.
-    /// The returned backend indicates whether an accelerated tile ran.
+    /// Returns true if an accelerated tile ran.
     pub fn syrk<T: MatrixScalar>(
         &mut self,
         alpha: T,
@@ -557,11 +557,11 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         rank_update(alpha, a, None, op, triangle, beta, c, false, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 
     /// Performs a Hermitian rank-k update using this workspace for rectangular tiles.
-    /// The returned backend indicates whether an accelerated tile ran.
+    /// Returns true if an accelerated tile ran.
     pub fn herk<T: MatrixScalar>(
         &mut self,
         alpha: T::Real,
@@ -583,7 +583,7 @@ impl GemmWorkspace {
             true,
             &mut blocks,
         )?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 
     /// Performs a symmetric rank-2k update using this workspace for rectangular tiles.
@@ -600,7 +600,7 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         rank_update(alpha, a, Some(b), op, triangle, beta, c, false, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 
     /// Performs a Hermitian rank-2k update using this workspace for rectangular tiles.
@@ -627,6 +627,6 @@ impl GemmWorkspace {
             true,
             &mut blocks,
         )?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 }

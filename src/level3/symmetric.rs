@@ -304,7 +304,7 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         structured_product(alpha, a, b, side, triangle, beta, c, false, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 
     /// Computes a Hermitian matrix product with the workspace's GEMM backend.
@@ -321,6 +321,6 @@ impl GemmWorkspace {
     ) -> Result<bool, MatrixError> {
         let mut blocks = BlockGemm::new(Some(self));
         structured_product(alpha, a, b, side, triangle, beta, c, true, &mut blocks)?;
-        Ok(blocks.used_sme())
+        Ok(blocks.used_acceleration())
     }
 }

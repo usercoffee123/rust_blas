@@ -85,7 +85,7 @@ are distinct over all calls at the requested cap.
   cap-1 running CPU samples. Its AArch64 path packs and reuses wider
   right-hand panels and can retain the packed left operand. Its L1D
   refill density measures 6.057 per 1,000 instructions at this cap.
-  [Rust portable GEMM](../../src/gemm.rs)
+  [Rust portable GEMM](../../src/backend/portable/gemm.rs)
 - Rust SME pivoted LU records 54.3% of cap-1 running samples in the
   blocked SME GEMM update and 27.2% in the serial factorization panel.
   OpenBLAS spends 54.5% in `s2p_blk_8_1_1` and 21.6% in

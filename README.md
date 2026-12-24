@@ -3,6 +3,9 @@
 Safe Rust vector and matrix operations on slices. The default build does not
 link to a native BLAS library.
 
+Implement the checked GEMM and GEMV backend interface to add CPU instruction
+sets or GPU libraries. [Backend integration guide](BACKENDS.md)
+
 ## Start here
 
 The element type selects the precision. Use `f32`, `f64`, `Complex32`,

@@ -3,9 +3,12 @@
 #[cfg(feature = "sme2-gemm")]
 use crate::ops::RankKOptions;
 use crate::{
-    gemm, level3::gemm_checked, ops::GemmSize, simd, Complex32, Complex64, GemmBackend,
-    GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, MatrixScalar, OperationError, Side,
-    Transpose, Triangle,
+    backend::{GemmCall, GemvCall, KernelBackend},
+    gemm,
+    level3::gemm_checked,
+    ops::GemmSize,
+    simd, Complex32, Complex64, GemmBackend, GemmOptions, GemmWorkspace, MatrixMut, MatrixRef,
+    MatrixScalar, OperationError, Side, Transpose, Triangle,
 };
 
 pub trait Scalar: Sized {
@@ -40,6 +43,14 @@ pub trait Scalar: Sized {
     {
         gemm_checked(size, a, b, out, options);
         GemmBackend::Portable
+    }
+
+    fn try_backend_gemm(_backend: &mut dyn KernelBackend, _call: GemmCall<'_, Self>) -> bool {
+        false
+    }
+
+    fn try_backend_gemv(_backend: &mut dyn KernelBackend, _call: GemvCall<'_, Self>) -> bool {
+        false
     }
 
     fn matrix_dot(x: &[Self], y: &[Self], conjugate: bool) -> Self;
@@ -143,7 +154,23 @@ pub trait Scalar: Sized {
     }
 }
 
+macro_rules! backend_dispatch {
+    ($gemm:ident, $gemv:ident) => {
+        #[inline]
+        fn try_backend_gemm(backend: &mut dyn KernelBackend, call: GemmCall<'_, Self>) -> bool {
+            backend.$gemm(call)
+        }
+
+        #[inline]
+        fn try_backend_gemv(backend: &mut dyn KernelBackend, call: GemvCall<'_, Self>) -> bool {
+            backend.$gemv(call)
+        }
+    };
+}
+
 impl Scalar for f32 {
+    backend_dispatch!(gemm_f32, gemv_f32);
+
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::axpy_f32(alpha, x, y);
     }
@@ -224,6 +251,8 @@ impl Scalar for f32 {
 }
 
 impl Scalar for f64 {
+    backend_dispatch!(gemm_f64, gemv_f64);
+
     #[cfg(feature = "sme2-gemm")]
     fn workspace_lu_columns(
         workspace: &mut GemmWorkspace,
@@ -346,6 +375,8 @@ impl Scalar for f64 {
 }
 
 impl Scalar for Complex32 {
+    backend_dispatch!(gemm_c32, gemv_c32);
+
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::complex_axpy_f32(alpha, x, y);
     }
@@ -369,7 +400,7 @@ impl Scalar for Complex32 {
         mut out: MatrixMut<'_, Self>,
         options: GemmOptions<Self>,
     ) -> GemmBackend {
-        if workspace.try_cgemm(a, b, &mut out, options) {
+        if workspace.try_cgemm(size, a, b, &mut out, options) {
             return GemmBackend::Sme;
         }
         gemm_checked(size, a, b, out, options);
@@ -404,6 +435,8 @@ impl Scalar for Complex32 {
 }
 
 impl Scalar for Complex64 {
+    backend_dispatch!(gemm_c64, gemv_c64);
+
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::complex_axpy_f64(alpha, x, y);
     }
@@ -427,7 +460,7 @@ impl Scalar for Complex64 {
         mut out: MatrixMut<'_, Self>,
         options: GemmOptions<Self>,
     ) -> GemmBackend {
-        if workspace.try_zgemm(a, b, &mut out, options) {
+        if workspace.try_zgemm(size, a, b, &mut out, options) {
             return GemmBackend::Sme;
         }
         gemm_checked(size, a, b, out, options);

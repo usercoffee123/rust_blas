@@ -89,8 +89,13 @@ impl Scratch {
 impl LinearAlgebraWorkspace {
     /// Prefers an enabled native CPU backend and falls back to portable Rust.
     pub fn new() -> Self {
+        Self::with_gemm_workspace(GemmWorkspace::new())
+    }
+
+    /// Uses the supplied GEMM workspace for matrix products and blocked updates.
+    pub fn with_gemm_workspace(gemm: GemmWorkspace) -> Self {
         Self {
-            gemm: GemmWorkspace::new(),
+            gemm,
             ..Self::portable()
         }
     }

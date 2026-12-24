@@ -376,7 +376,7 @@ Values are milliseconds per call, reported as the median of the six process medi
 | DGEQRF | 4,000 square | 460.24 | 3024.47 | 625.84 | 459.27 | 3028.12 | 626.48 |
 | SGEMM (β = 1) | 2,048 × 2,048 × 4,096 | 21.01 | 397.86 | 397.90 | 20.99 | 399.58 | 397.67 |
 
-The accumulating SGEMM used the portable CPU route even with SME enabled. Each input has 8,388,608 elements, beyond the 4,194,304-element staging limit. Metal executed that same case on the GPU in the four-backend pass. [FP32 SME staging guard](src/workspace/apple.rs#L227)
+The accumulating SGEMM used the portable CPU route even with SME enabled. Each input has 8,388,608 elements, beyond the 4,194,304-element staging limit. Metal executed that same case on the GPU in the four-backend pass. [FP32 SME staging guard](src/backend/sme.rs#L331)
 
 ### CPU extension to 6,000 and 8,000
 

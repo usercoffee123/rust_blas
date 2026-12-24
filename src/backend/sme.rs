@@ -2,17 +2,20 @@
 
 #[cfg(feature = "sme2-gemm")]
 mod complex;
+#[cfg(feature = "sme2-gemv")]
+mod gemv;
 
 #[cfg(feature = "threading")]
-use super::RowPlan;
-use super::{GemmSize, MatrixMut, MatrixRef};
+use crate::backend::RowPlan;
+use crate::backend::{GemmCall, KernelBackend};
 use crate::sme::Sme;
+use crate::{ops::GemmSize, MatrixMut, MatrixRef};
 use crate::{GemmOptions, Transpose};
 
 #[cfg(feature = "sme2-gemm")]
 const MAX_F64_PRODUCT_ELEMENTS: usize = 4 * 1024 * 1024 / size_of::<f64>();
 
-pub(super) struct AppleGemm {
+pub(crate) struct SmeGemm {
     sme: Sme,
     a_f32: Vec<f32>,
     b_f32: Vec<f32>,
@@ -31,8 +34,8 @@ pub(super) struct AppleGemm {
     c64: Vec<f64>,
 }
 
-impl AppleGemm {
-    pub(super) fn detect() -> Option<Self> {
+impl SmeGemm {
+    pub(crate) fn detect() -> Option<Self> {
         Sme::detect().map(Self::with_handle)
     }
 
@@ -57,14 +60,53 @@ impl AppleGemm {
         }
     }
 
+    #[inline]
+    pub(crate) fn run_f32(
+        &mut self,
+        call: GemmCall<'_, f32>,
+        #[cfg(feature = "threading")] pool: Option<&rayon::ThreadPool>,
+    ) -> bool {
+        let GemmCall {
+            size,
+            a,
+            b,
+            mut out,
+            options,
+        } = call;
+        #[cfg(feature = "sme2-gemv")]
+        if self.try_f32_row_product(size, a, b, &mut out, options) {
+            return true;
+        }
+        if options == GemmOptions::default() {
+            if self.try_f32(
+                size,
+                a,
+                b,
+                &mut out,
+                #[cfg(feature = "threading")]
+                pool,
+            ) {
+                return true;
+            }
+        } else if options.alpha == 1.
+            && options.beta == 0.
+            && options.op_a != Transpose::None
+            && options.op_b != Transpose::None
+            && self.try_f32_transposed(size, a, b, &mut out)
+        {
+            return true;
+        }
+        self.try_f32_staged(size, a, b, &mut out, options)
+    }
+
     #[cfg(feature = "threading")]
-    pub(super) fn worker(&self) -> Self {
+    pub(crate) fn worker(&self) -> Self {
         // Reuse the detected capabilities, never the parent worker's buffers.
         Self::with_handle(self.sme.clone())
     }
 
     #[cfg(feature = "threading")]
-    pub(super) fn plan_f32(
+    pub(crate) fn plan_f32(
         &self,
         size: GemmSize,
         a: &MatrixRef<'_, f32>,
@@ -91,7 +133,7 @@ impl AppleGemm {
 
     #[cfg(any(feature = "threading", feature = "metal"))]
     #[inline]
-    pub(super) fn supports_f32_layout(
+    pub(crate) fn supports_f32_layout(
         a: &MatrixRef<'_, f32>,
         b: &MatrixRef<'_, f32>,
         out: &MatrixMut<'_, f32>,
@@ -99,7 +141,7 @@ impl AppleGemm {
         a.row_stride() == a.cols() && b.row_stride() == b.cols() && out.row_stride() == out.cols()
     }
 
-    pub(super) fn supports_f32_transposed(
+    pub(crate) fn supports_f32_transposed(
         size: GemmSize,
         a: &MatrixRef<'_, f32>,
         b: &MatrixRef<'_, f32>,
@@ -108,7 +150,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemv")]
-    pub(super) fn try_f32_row_product(
+    pub(crate) fn try_f32_row_product(
         &self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
@@ -143,7 +185,7 @@ impl AppleGemm {
 
     /// Returns false without writing output when the SME kernel cannot run.
     #[inline]
-    pub(super) fn try_f32(
+    pub(crate) fn try_f32(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
@@ -239,7 +281,7 @@ impl AppleGemm {
                 .unwrap_or(false)
     }
 
-    pub(super) fn try_f32_transposed(
+    pub(crate) fn try_f32_transposed(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
@@ -272,7 +314,7 @@ impl AppleGemm {
                 .is_ok()
     }
 
-    pub(super) fn supports_f32_staging(size: GemmSize, options: GemmOptions<f32>) -> bool {
+    pub(crate) fn supports_f32_staging(size: GemmSize, options: GemmOptions<f32>) -> bool {
         // The packed operands may be deeper than the output. Bound output
         // scratch independently so a deep product can still use SME.
         const MAX_INPUT_ELEMENTS: usize = 8 * 1024 * 1024;
@@ -287,7 +329,7 @@ impl AppleGemm {
             && options.beta.is_finite()
     }
 
-    pub(super) fn try_f32_staged(
+    pub(crate) fn try_f32_staged(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
@@ -403,7 +445,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn try_s_rank_k(
+    pub(crate) fn try_s_rank_k(
         &mut self,
         a: MatrixRef<'_, f32>,
         out: &mut MatrixMut<'_, f32>,
@@ -461,7 +503,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn try_lower_solve(
+    pub(crate) fn try_lower_solve(
         &mut self,
         a: MatrixRef<'_, f64>,
         diagonal: crate::Diagonal,
@@ -501,7 +543,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn try_factor_lu_columns(
+    pub(crate) fn try_factor_lu_columns(
         &mut self,
         a: &mut MatrixMut<'_, f64>,
         pivots: &mut [usize],
@@ -525,7 +567,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn solve_lu_upper_packed(
+    pub(crate) fn solve_lu_upper_packed(
         &mut self,
         diagonal: MatrixRef<'_, f64>,
         upper: &mut MatrixMut<'_, f64>,
@@ -562,7 +604,7 @@ impl AppleGemm {
     // With no shared panel, consume the strips retained by the preceding
     // solve on this workspace.
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn try_lu_subtract_packed(
+    pub(crate) fn try_lu_subtract_packed(
         &mut self,
         left: MatrixRef<'_, f64>,
         upper: MatrixRef<'_, f64>,
@@ -595,7 +637,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn try_d_rank_k(
+    pub(crate) fn try_d_rank_k(
         &mut self,
         a: MatrixRef<'_, f64>,
         out: &mut MatrixMut<'_, f64>,
@@ -683,7 +725,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn has_f64_sme(&self) -> bool {
+    pub(crate) fn has_f64_sme(&self) -> bool {
         self.sme.supports_f64_gemm()
     }
 
@@ -704,12 +746,12 @@ impl AppleGemm {
     }
 
     #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    pub(super) fn plan_f64(&self, size: GemmSize, limit: usize) -> Option<RowPlan> {
+    pub(crate) fn plan_f64(&self, size: GemmSize, limit: usize) -> Option<RowPlan> {
         self.supports_f64(size).then(|| sme_workers(size, limit))
     }
 
     #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    pub(super) fn plan_f64_multiply(
+    pub(crate) fn plan_f64_multiply(
         &self,
         size: GemmSize,
         limit: usize,
@@ -733,7 +775,7 @@ impl AppleGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
-    pub(super) fn f64_slab_rows(
+    pub(crate) fn f64_slab_rows(
         &self,
         size: GemmSize,
         options: GemmOptions<f64>,
@@ -762,7 +804,7 @@ impl AppleGemm {
     /// Returns false without writing output when the SME2 kernel cannot run.
     #[cfg(feature = "sme2-gemm")]
     #[inline]
-    pub(super) fn try_f64(
+    pub(crate) fn try_f64(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f64>,
@@ -877,6 +919,45 @@ impl AppleGemm {
             }
         }
         run(alpha, beta, out.backing_slice_mut(), ldc)
+    }
+}
+
+impl KernelBackend for SmeGemm {
+    fn name(&self) -> &'static str {
+        "sme"
+    }
+
+    fn gemm_f32(&mut self, call: GemmCall<'_, f32>) -> bool {
+        self.run_f32(
+            call,
+            #[cfg(feature = "threading")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn gemm_f64(&mut self, mut call: GemmCall<'_, f64>) -> bool {
+        self.try_f64(call.size, call.a, call.b, &mut call.out, call.options)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn gemm_c32(&mut self, mut call: GemmCall<'_, crate::Complex32>) -> bool {
+        self.try_cgemm(call.a, call.b, &mut call.out, call.options)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn gemm_c64(&mut self, mut call: GemmCall<'_, crate::Complex64>) -> bool {
+        self.try_zgemm(call.a, call.b, &mut call.out, call.options)
+    }
+
+    #[cfg(feature = "sme2-gemv")]
+    fn gemv_f32(&mut self, call: crate::backend::GemvCall<'_, f32>) -> bool {
+        gemv::try_f32(&self.sme, call).unwrap_or(false)
+    }
+
+    #[cfg(feature = "sme2-gemv")]
+    fn gemv_f64(&mut self, call: crate::backend::GemvCall<'_, f64>) -> bool {
+        gemv::try_f64(&self.sme, call).unwrap_or(false)
     }
 }
 
