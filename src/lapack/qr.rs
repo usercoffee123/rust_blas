@@ -420,19 +420,26 @@ fn factor_with_workspace<T: LapackReal>(
     }
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
-    if std::mem::size_of::<T>() == std::mem::size_of::<f64>()
-        && m.min(n) >= 1024
-        && gemm.has_f64_sme()
-        && factor_compact_blocks(a, tau, v, work, panels, gemm)
-    {
-        return;
-    }
+    let fp64 = std::mem::size_of::<T>() == std::mem::size_of::<f64>();
+    let native = gemm.has_f64_sme();
     #[cfg(feature = "threading")]
-    let transpose_projection = std::mem::size_of::<T>() == std::mem::size_of::<f64>()
-        && !gemm.has_f64_sme()
-        && gemm.num_threads().get() > 1;
+    let transpose_projection = fp64 && !native && gemm.num_threads().get() > 1;
     #[cfg(not(feature = "threading"))]
     let transpose_projection = false;
+    let order = m.min(n);
+    let compact_portable = transpose_projection
+        && (1024..3072).contains(&order)
+        && cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+    if fp64 && order >= 1024 && (native || compact_portable) {
+        let factored = if transpose_projection {
+            factor_compact_blocks::<T, true>(a, tau, v, work, panels, gemm)
+        } else {
+            factor_compact_blocks::<T, false>(a, tau, v, work, panels, gemm)
+        };
+        if factored {
+            return;
+        }
+    }
     let [vectors, weights, product] = panels;
     let sizes = (m.checked_mul(BLOCK), n.checked_mul(BLOCK));
     let Some((vectors_len, product_len)) = sizes.0.zip(sizes.1) else {
@@ -516,7 +523,7 @@ fn factor_with_workspace<T: LapackReal>(
     }
 }
 
-fn factor_compact_blocks<T: LapackReal>(
+fn factor_compact_blocks<T: LapackReal, const TRANSPOSE_PROJECTION: bool>(
     a: &mut MatrixMut<'_, T>,
     tau: &mut [T],
     v: &mut [T],
@@ -524,12 +531,14 @@ fn factor_compact_blocks<T: LapackReal>(
     panels: &mut [Vec<T>; 3],
     gemm: &mut GemmWorkspace,
 ) -> bool {
-    const TRAILING_COLS: usize = 384;
     let (m, n) = a.shape();
-    // Use the cache-blocked projection kernel when the reduction is deep.
+    // Use the cache-blocked SME projection when the reduction is deep.
     let block = if m.min(n) >= 3072 { 128 } else { 64 };
+    // With the transposed projection, give the row scheduler enough of
+    // the trailing columns to distribute the work across the pool.
+    let trailing_cols = if TRANSPOSE_PROJECTION { 768 } else { 384 };
     let [vectors, transform, products] = panels;
-    let scratch_cols = n.min(TRAILING_COLS + block - 1);
+    let scratch_cols = n.min(trailing_cols + block - 1);
     let Some((vectors_len, products_len)) = m
         .checked_mul(block)
         .zip(scratch_cols.checked_mul(2 * block))
@@ -591,27 +600,54 @@ fn factor_compact_blocks<T: LapackReal>(
         let mut column = 0;
         while column < cols {
             let remaining = cols - column;
-            let width = if remaining >= TRAILING_COLS + block {
-                TRAILING_COLS
+            let width = if remaining >= trailing_cols + block {
+                trailing_cols
             } else {
                 remaining
             };
             let trailing = subview(a, start, end + column, rows, width);
             let (projected, transformed) = products.split_at_mut(block * width);
-            let mut projected = MatrixMut::new(projected, block, width).unwrap();
-            let mut transformed = MatrixMut::new(transformed, block, width).unwrap();
-            // Apply C ← C − V(Tᵀ(VᵀC)).
-            super::report_gemm_backend(
-                gemm.mul_mat_into(panel, trailing.as_ref(), projected.reborrow())
-                    .expect("QR block projection shapes agree"),
-            );
+            let (product_rows, product_cols) = if TRANSPOSE_PROJECTION {
+                (width, block)
+            } else {
+                (block, width)
+            };
+            let mut projected = MatrixMut::new(projected, product_rows, product_cols).unwrap();
+            let mut transformed = MatrixMut::new(transformed, product_rows, product_cols).unwrap();
+
+            // Apply C ← C − V(Tᵀ(VᵀC)). For a portable worker pool,
+            // store the projection as CᵀV so its row jobs split the
+            // trailing columns. The transform then multiplies on the right.
+            let (left, right, projection_op) = if TRANSPOSE_PROJECTION {
+                (trailing.as_ref(), panel, Transpose::Transpose)
+            } else {
+                (panel, trailing.as_ref(), Transpose::None)
+            };
             super::report_gemm_backend(
                 gemm.mul_mat_into_with(
-                    transform.as_ref(),
-                    projected.as_ref(),
+                    left,
+                    right,
+                    projected.reborrow(),
+                    GemmOptions {
+                        op_a: projection_op,
+                        op_b: projection_op,
+                        ..Default::default()
+                    },
+                )
+                .expect("QR block projection shapes agree"),
+            );
+            let (left, right, transform_op) = if TRANSPOSE_PROJECTION {
+                (projected.as_ref(), transform.as_ref(), Transpose::None)
+            } else {
+                (transform.as_ref(), projected.as_ref(), Transpose::Transpose)
+            };
+            super::report_gemm_backend(
+                gemm.mul_mat_into_with(
+                    left,
+                    right,
                     transformed.reborrow(),
                     GemmOptions {
-                        op_a: Transpose::Transpose,
+                        op_a: transform_op,
                         ..Default::default()
                     },
                 )
@@ -626,6 +662,7 @@ fn factor_compact_blocks<T: LapackReal>(
                         alpha: -T::one(),
                         beta: T::one(),
                         op_a: Transpose::Transpose,
+                        op_b: projection_op,
                         ..Default::default()
                     },
                 )

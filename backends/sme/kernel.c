@@ -575,7 +575,8 @@ static void sgemm_pack_16_rows(size_t k, size_t lda, const float *a, float *pack
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
 int blas_rust_sme2_sgemm_blocked(size_t m, size_t n, size_t k, const float *a, const float *b,
                                 float *c, float *pa, float *pb, int accumulate,
-                                 size_t row_block, size_t col_block, size_t depth_block) {
+                                 size_t row_block, size_t col_block, size_t depth_block,
+                                 int retain_a) {
     if (svcntsw() != 16)
         return 0;
     const svcount_t many = svptrue_c32();
@@ -595,9 +596,12 @@ int blas_rust_sme2_sgemm_blocked(size_t m, size_t n, size_t k, const float *a, c
             }
             for (size_t i0 = 0; i0 < m; i0 += row_block) {
                 const size_t rows = m - i0 < row_block ? m - i0 : row_block;
-                for (size_t i = 0; i < rows; i += 16)
-                    sgemm_pack_16_rows(depth, k, a + (i0 + i) * k + p0, pa + i * depth);
-                sgemm_16x64_tiles(rows, cols, depth, pa, pb, c + i0 * n + j0, n,
+                // Full-depth A panels have the same layout in every column strip.
+                float *packed_a = retain_a ? pa + i0 * k : pa;
+                if (!retain_a || j0 == 0)
+                    for (size_t i = 0; i < rows; i += 16)
+                        sgemm_pack_16_rows(depth, k, a + (i0 + i) * k + p0, packed_a + i * depth);
+                sgemm_16x64_tiles(rows, cols, depth, packed_a, pb, c + i0 * n + j0, n,
                               accumulate || p0 != 0);
             }
         }

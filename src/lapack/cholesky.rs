@@ -16,6 +16,7 @@ use super::{
 const BLOCK: usize = 64;
 const MEDIUM_BLOCK: usize = 128;
 const WIDE_BLOCK: usize = 256;
+const RECURSIVE_OUTER_BLOCK: usize = 384;
 
 /// Computes an in-place Cholesky factorization of a symmetric or Hermitian
 /// positive-definite matrix.
@@ -174,7 +175,7 @@ fn try_potrf<T: LapackScalar>(
     // A wider panel reduces repeated sweeps of the trailing matrix.
     let wide_portable =
         cfg!(all(target_arch = "aarch64", target_feature = "neon")) && triangle == Triangle::Lower;
-    let block = if n >= 4 * WIDE_BLOCK
+    let mut block = if n >= 4 * WIDE_BLOCK
         && T::TILED_TRIANGULAR_LEFT
         && (split_panel_solve || wide_portable)
     {
@@ -186,11 +187,31 @@ fn try_potrf<T: LapackScalar>(
     } else {
         BLOCK
     };
+    let mut diagonal_work = Vec::new();
+    if block == WIDE_BLOCK
+        && n >= 8 * RECURSIVE_OUTER_BLOCK
+        && resize_workspace(
+            &mut diagonal_work,
+            (RECURSIVE_OUTER_BLOCK - MEDIUM_BLOCK) * MEDIUM_BLOCK,
+            T::zero(),
+        )
+        .is_ok()
+    {
+        block = RECURSIVE_OUTER_BLOCK;
+    }
     // Store the off-diagonal factor in row order for the trailing update.
     let len = (n - block).checked_mul(block)?;
     resize_workspace(panel, len, T::zero()).ok()?;
     let mut blocks = BlockGemm::new(Some(gemm));
-    let result = factor(triangle, a, panel, &mut blocks, block, split_panel_solve);
+    let result = factor(
+        triangle,
+        a,
+        panel,
+        &mut blocks,
+        block,
+        split_panel_solve,
+        &mut diagonal_work,
+    );
     report_block_backend(&blocks);
     Some(result)
 }
@@ -275,6 +296,7 @@ fn factor<T: LapackScalar>(
     blocks: &mut BlockGemm<'_>,
     block: usize,
     split_panel_solve: bool,
+    diagonal_work: &mut [T],
 ) -> Result<(), LapackError> {
     let (n, stride) = (a.rows(), a.row_stride());
     let mut rhs = Vec::new();
@@ -289,7 +311,19 @@ fn factor<T: LapackScalar>(
             stride,
         )
         .expect("diagonal block is in bounds");
-        let factored = if block > BLOCK {
+        let factored = if width > WIDE_BLOCK {
+            // Keep the diagonal work cache-local while the outer update
+            // sweeps the much larger trailing triangle less often.
+            factor(
+                triangle,
+                &mut diagonal,
+                diagonal_work,
+                blocks,
+                MEDIUM_BLOCK,
+                split_panel_solve,
+                &mut [],
+            )
+        } else if block > BLOCK {
             factor_lower_real::<T, WIDE_BLOCK>(&mut diagonal)
         } else {
             potrf_unblocked(triangle, diagonal)

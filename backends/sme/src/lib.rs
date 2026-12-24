@@ -30,6 +30,7 @@ extern "C" {
         row_block: usize,
         col_block: usize,
         depth_block: usize,
+        retain_a: std::ffi::c_int,
     ) -> std::ffi::c_int;
     fn blas_rust_sme_narrow_f32(
         m: usize,
@@ -1242,7 +1243,7 @@ impl Sme {
         self.f32_sme2
     }
 
-    /// Scratch lengths for cache-blocked SME2 FP32 GEMM on contiguous matrices.
+    /// Preferred scratch lengths for cache-blocked SME2 FP32 GEMM on contiguous matrices.
     pub fn blocked_f32_scratch_lengths(
         &self,
         m: usize,
@@ -1259,9 +1260,14 @@ impl Sme {
             return None;
         }
         let (rows, cols, depth) = blocked_f32_config(k);
+        let buffered_rows = if k <= depth && n > cols && m > rows {
+            m
+        } else {
+            rows
+        };
         let cols = n.min(cols).div_ceil(64) * 64;
         let depth = k.min(depth);
-        Some((rows * depth, cols * depth))
+        Some((buffered_rows * depth, cols * depth))
     }
 
     /// Overwrites C with AB or adds AB in place. Returns false if the blocked
@@ -1279,18 +1285,22 @@ impl Sme {
         b_scratch: &mut [f32],
         accumulate: bool,
     ) -> Result<bool, ShapeMismatch> {
-        let Some((alen, blen)) = self.blocked_f32_scratch_lengths(m, n, k) else {
+        let Some((preferred_left, blen)) = self.blocked_f32_scratch_lengths(m, n, k) else {
             return Ok(false);
         };
+        let (rows, cols, depth) = blocked_f32_config(k);
         check_output(m, n, k, b.len(), c.len())?;
-        if m.checked_mul(k) != Some(a.len()) || a_scratch.len() < alen || b_scratch.len() < blen {
+        if m.checked_mul(k) != Some(a.len())
+            || a_scratch.len() < rows * k.min(depth)
+            || b_scratch.len() < blen
+        {
             return Err(ShapeMismatch);
         }
+        let retain_a = k <= depth && n > cols && m > rows && a_scratch.len() >= preferred_left;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         // SAFETY: The checked sizes cover the contiguous operands and all
         // packed panels, including padding in the final column tile.
         return Ok(unsafe {
-            let (rows, cols, depth) = blocked_f32_config(k);
             blas_rust_sme2_sgemm_blocked(
                 m,
                 n,
@@ -1304,11 +1314,12 @@ impl Sme {
                 rows,
                 cols,
                 depth,
+                retain_a.into(),
             ) != 0
         });
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = accumulate;
+            let _ = (accumulate, retain_a);
             Ok(false)
         }
     }

@@ -16,16 +16,16 @@ int blas_sme2_dgemm_available(void) {
 // The narrow kernel also handles the rows and columns left by the wide kernel.
 static void narrow(size_t m, size_t n, size_t k, double alpha, const double *a,
                    const double *b, double beta, double *c, double *scratch,
-                   size_t lda, size_t ldb, size_t ldc, int ta) __arm_streaming __arm_inout("za") {
+                   size_t lda, size_t ldb, size_t ldc, int ta, int packed) __arm_streaming __arm_inout("za") {
     for (size_t i = 0; i < m; i += 16) {
         const size_t rows = (m - i < 16) ? m - i : 16;
         const svbool_t ar0 = svwhilelt_b64_u64(0, rows);
         const svbool_t ar1 = svwhilelt_b64_u64(8, rows);
-        double *panel = scratch;
-        if (ta) {
+        const double *panel = packed ? scratch + i * k : scratch;
+        if (!packed && ta) {
             for (size_t p = 0; p < k; ++p)
-                __builtin_memcpy(panel + p * rows, a + p * lda + i, rows * sizeof(double));
-        } else {
+                __builtin_memcpy(scratch + p * rows, a + p * lda + i, rows * sizeof(double));
+        } else if (!packed) {
             for (size_t p = 0; p < k; p += 8) {
                 const svbool_t depth = svwhilelt_b64_u64(p, k);
                 for (size_t r = 0; r < 8 && r < rows; ++r)
@@ -33,7 +33,7 @@ static void narrow(size_t m, size_t n, size_t k, double alpha, const double *a,
                 for (size_t r = 8; r < rows; ++r)
                     svld1_hor_za64(1, r - 8, depth, a + (i + r) * lda + p);
                 for (size_t q = 0; q < 8 && p + q < k; ++q) {
-                    double *out = panel + (p + q) * rows;
+                    double *out = scratch + (p + q) * rows;
                     svst1_ver_za64(0, q, ar0, out);
                     if (rows > 8)
                         svst1_ver_za64(1, q, ar1, out + 8);
@@ -120,13 +120,13 @@ static void fringe(size_t m, size_t n, size_t k, double alpha, const double *a,
                    double *bpbuf, size_t lda, size_t ldb, size_t ldc, int ta,
                    int tb) __arm_streaming __arm_inout("za") {
     if (!tb) {
-        narrow(m, n, k, alpha, a, b, beta, c, scratch, lda, ldb, ldc, ta);
+        narrow(m, n, k, alpha, a, b, beta, c, scratch, lda, ldb, ldc, ta, 0);
         return;
     }
     for (size_t j = 0; j < n; j += 32) {
         const size_t cols = n - j < 32 ? n - j : 32;
         pack_b_transposed(cols, k, b + j * ldb, ldb, bpbuf);
-        narrow(m, cols, k, alpha, a, bpbuf, beta, c + j, scratch, lda, cols, ldc, ta);
+        narrow(m, cols, k, alpha, a, bpbuf, beta, c + j, scratch, lda, cols, ldc, ta, 0);
     }
 }
 
@@ -283,6 +283,17 @@ int blas_sme2_dgemm_blocked(size_t m, size_t n, size_t k, double alpha,
 }
 
 // Each 64-column strip from the triangular solve supplies two 32-column tiles.
+static inline __attribute__((always_inline))
+void update_lu_rectangle(size_t rows, size_t first_col, size_t end_col, size_t k,
+                         const double *apack, const double *packed_rhs,
+                         double *c, size_t ldc) __arm_streaming __arm_inout("za") {
+    for (size_t i = 0; i < rows; i += 16)
+        for (size_t col = first_col; col < end_col; col += 32) {
+            const double *rhs = packed_rhs + (col / 64) * (64 * k) + col % 64;
+            update_packed_tile(k, apack + i * k, rhs, c + i * ldc + col, ldc, 64, 1, 1);
+        }
+}
+
 __arm_new("za") __arm_locally_streaming
 int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
                                 const double *a, size_t lda, const double *b, size_t ldb,
@@ -292,18 +303,31 @@ int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
         return 0;
     const size_t mw = m / 16 * 16;
     const size_t nw = n / 32 * 32;
-    for (size_t j0 = 0; j0 < nw; j0 += col_block) {
-        const size_t cols = nw - j0 < col_block ? nw - j0 : col_block;
+    if (nw >= 2 * col_block && mw <= 2 * row_block) {
+        // Wide worker shards can reuse a packed left slab across all columns.
+        // Keep neighboring output pages hot by updating 64 rows at a time.
+        const size_t tile_rows = 64;
+        const size_t tile_cols = 128;
         for (size_t i0 = 0; i0 < mw; i0 += row_block) {
             const size_t rows = mw - i0 < row_block ? mw - i0 : row_block;
             pack_a_wide(rows, k, a + i0 * lda, lda, 0, apack);
-            for (size_t i = 0; i < rows; i += 16)
-                for (size_t j = 0; j < cols; j += 32) {
-                    const size_t col = j0 + j;
-                    const double *rhs = packed_rhs + (col / 64) * (64 * k) + col % 64;
-                    update_packed_tile(k, apack + i * k, rhs, c + (i0 + i) * ldc + col,
-                                       ldc, 64, 1, 1);
+            for (size_t i = 0; i < rows; i += tile_rows) {
+                const size_t height = rows - i < tile_rows ? rows - i : tile_rows;
+                for (size_t j = 0; j < nw; j += tile_cols) {
+                    const size_t end = nw - j < tile_cols ? nw : j + tile_cols;
+                    update_lu_rectangle(height, j, end, k, apack + i * k, packed_rhs,
+                                        c + (i0 + i) * ldc, ldc);
                 }
+            }
+        }
+    } else {
+        for (size_t j0 = 0; j0 < nw; j0 += col_block) {
+            const size_t end = nw - j0 < col_block ? nw : j0 + col_block;
+            for (size_t i0 = 0; i0 < mw; i0 += row_block) {
+                const size_t rows = mw - i0 < row_block ? mw - i0 : row_block;
+                pack_a_wide(rows, k, a + i0 * lda, lda, 0, apack);
+                update_lu_rectangle(rows, j0, end, k, apack, packed_rhs, c + i0 * ldc, ldc);
+            }
         }
     }
     if (nw < n)
@@ -458,9 +482,18 @@ int blas_sme2_dgemm_strided(size_t m, size_t n, size_t k, double alpha,
             }
         }
     }
-    if (nw < n)
+    // The untransposed RHS tail can consume the packed full A tiles
+    // before the bottom row fringe reuses their scratch.
+    if (nw < n && mw != 0 && !tb) {
+        narrow(mw, n - nw, k, alpha, a, b + nw, beta, c + nw,
+               scratch, lda, ldb, ldc, ta, 1);
+        if (mw < m)
+            narrow(m - mw, n - nw, k, alpha, a + (ta ? mw : mw * lda),
+                   b + nw, beta, c + mw * ldc + nw, scratch, lda, ldb, ldc, ta, 0);
+    } else if (nw < n) {
         fringe(m, n - nw, k, alpha, a, b + (tb ? nw * ldb : nw), beta,
                c + nw, scratch, bpbuf, lda, ldb, ldc, ta, tb);
+    }
     if (mw < m)
         fringe(m - mw, nw, k, alpha, a + (ta ? mw : mw * lda), b, beta,
                c + mw * ldc, scratch, bpbuf, lda, ldb, ldc, ta, tb);

@@ -1,5 +1,96 @@
 # BLAS and LAPACK benchmark progress
 
+## Integrated M4 tuning
+
+Native FP64 LU overlaps the next panel factorization with the trailing update when the workspace is configured for two workers. It uses the workspace's existing pool and retains the extra panel buffer between calls. The 16 MiB cap on extra scratch limits the cost of look-ahead for tall matrices. Lower FP64 Cholesky with SME uses recursive diagonal panels from order 3,072. The GEMM packing, portable LU and Cholesky, and threaded portable QR changes are described in the five-workload pass below. [Kernel research and experiment results](experiments/performance/m4-kernel-research.md)
+
+Run the five order-2,000 workloads across all four worker caps and backends with `./scripts/benchmark --mode all --thread-sweep --repeats 2`. The runner writes Markdown and CSV results to the output directory.
+
+### Native LU
+
+DGETRF median milliseconds across three fresh process pairs per worker cap. Each pair used the same pinned OpenBLAS VORTEXM4 build. [Paired results](target/m4-lu-integration.xbvcpc/lu-final/comparison.csv) · [Process medians](target/m4-lu-integration.xbvcpc/lu-final/runs.csv)
+
+| Square order | Worker cap | Rust SME before look-ahead | Rust SME integrated | OpenBLAS |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 1 | 23.31 | 23.85 | 21.70 |
+| 4,000 | 1 | 153.50 | 153.65 | 140.75 |
+| 2,000 | 2 | 23.30 | 23.57 | 21.44 |
+| 4,000 | 2 | 153.22 | 141.99 | 137.82 |
+| 2,000 | 4 | 23.78 | 23.59 | 21.89 |
+| 4,000 | 4 | 151.30 | 149.59 | 140.41 |
+| 2,000 | 8 | 23.48 | 23.13 | 21.76 |
+| 4,000 | 8 | 149.19 | 147.88 | 140.88 |
+
+At two workers the 4,000-square factorization took 7.3% less time than the previous Rust build and 3.0% more time than OpenBLAS. The paired 2,000-square run ranged from 20.29 to 23.67 ms with look-ahead. Its median was 1.1% above the previous Rust build.
+
+### Five-workload comparison
+
+Median milliseconds for the 2,000-square oneMKL workloads across two fresh processes per worker cap. The Metal column used the GPU for SGEMM and the same SME-enabled CPU implementation as the native arm for DGEMM and LAPACK. [Comparison CSV](target/m4-lu-integration.xbvcpc/five-final/comparison.csv) · [Process medians](target/m4-lu-integration.xbvcpc/five-final/runs.csv)
+
+| Routine | Worker cap | OpenBLAS | Rust portable | Rust SME | Metal |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SGEMM | 1 | 10.05 | 150.08 | 10.14 | 9.54 |
+| SGEMM | 2 | 10.00 | 77.34 | 9.96 | 9.27 |
+| SGEMM | 4 | 9.96 | 45.63 | 10.04 | 9.25 |
+| SGEMM | 8 | 10.08 | 36.97 | 8.95 | 10.18 |
+| DGEMM | 1 | 35.96 | 299.93 | 35.73 | 35.76 |
+| DGEMM | 2 | 35.90 | 154.70 | 33.80 | 34.04 |
+| DGEMM | 4 | 36.16 | 92.28 | 34.65 | 34.78 |
+| DGEMM | 8 | 36.00 | 73.77 | 34.51 | 34.12 |
+| LU | 1 | 21.43 | 142.78 | 23.06 | 23.12 |
+| LU | 2 | 21.37 | 85.78 | 21.18 | 21.11 |
+| LU | 4 | 21.03 | 60.70 | 24.12 | 23.30 |
+| LU | 8 | 21.14 | 56.77 | 23.86 | 23.14 |
+| Cholesky | 1 | 10.34 | 70.87 | 9.63 | 9.64 |
+| Cholesky | 2 | 10.24 | 51.29 | 9.41 | 9.33 |
+| Cholesky | 4 | 10.24 | 46.63 | 9.55 | 9.63 |
+| Cholesky | 8 | 10.48 | 46.97 | 9.71 | 9.77 |
+| QR | 1 | 60.81 | 377.69 | 51.77 | 51.38 |
+| QR | 2 | 65.49 | 176.75 | 51.50 | 51.50 |
+| QR | 4 | 66.02 | 133.62 | 51.91 | 52.79 |
+| QR | 8 | 66.34 | 123.26 | 52.38 | 52.45 |
+
+All benchmark case and backend combinations passed numerical validation. The default release suite passed 185 tests and the accelerated release suite passed 250. The blocked LAPACK suite also passed with SME and no threading, and with portable threading.
+
+## Five-workload M4 tuning pass
+
+Five agents reviewed SGEMM, DGEMM, LU, Cholesky, and QR. The timing queue ran one benchmark process at a time. The 2,000-square sweep used two fresh processes per arm, three rounds per case, alternating build order, and the same pinned OpenBLAS VORTEXM4 library.
+
+- SME SGEMM reuses full-depth packed A across RHS strips in the blocked kernel. The preferred A scratch for the 2,000-square fixture grows from about 1 MiB to about 15 MiB. The direct backend entry point accepts the earlier scratch size and uses per-strip packing in that case. [SGEMM screen](target/sweep-five.xQ4iwL/sgemm-screen/comparison.csv)
+- SME DGEMM uses the packed left operand for the untransposed RHS edge, then handles any partial bottom rows. [DGEMM screen](target/sweep-five.xQ4iwL/dgemm-screen/comparison.csv)
+- FP64 LU uses the portable SIMD scaled-row update on AArch64 NEON. Wide SME trailing-update shards pack each left slab once and visit neighboring columns in 64-row by 128-column rectangles. [Portable LU screen](target/sweep-five.xQ4iwL/leaf-axpy-screen/comparison.csv) · [SME LU locality screen](target/sweep-five.xQ4iwL/lu-alt-screen/comparison.csv)
+- Portable lower Cholesky gives eligible rank updates larger off-diagonal GEMM rectangles. [Cholesky screen](target/sweep-five.xQ4iwL/cholesky-screen/comparison.csv)
+- Threaded portable FP64 QR uses the compact reflector path at orders 1,024 through 3,071 on AArch64 NEON. The transposed projection distributes trailing columns across the worker pool. [QR screen](target/sweep-five.xQ4iwL/qr-screen/comparison.csv) · [Larger QR control](target/sweep-five.xQ4iwL/qr-large/comparison.csv)
+
+The order-2,000 table shows Rust latency before → after / OpenBLAS in milliseconds. [Per-process results](target/sweep-five.xQ4iwL/integrated-2000/runs.csv)
+
+| Routine | Rust mode | 1 worker | 2 workers | 4 workers | 8 workers |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SGEMM | Portable | 149.34 → 151.10 / 10.09 | 76.29 → 76.47 / 9.65 | 45.37 → 45.28 / 9.65 | 35.16 → 35.81 / 10.32 |
+| SGEMM | SME | 10.38 → 9.86 / 10.09 | 10.09 → 9.68 / 9.65 | 10.06 → 9.82 / 9.65 | 9.08 → 9.08 / 10.32 |
+| SGEMM | Metal | 9.24 → 9.39 / 10.09 | 9.67 → 8.14 / 9.65 | 8.15 → 8.25 / 9.65 | 8.01 → 8.24 / 10.32 |
+| DGEMM | Portable | 297.76 → 299.66 / 36.13 | 152.76 → 153.04 / 35.78 | 90.49 → 90.40 / 35.46 | 69.30 → 69.98 / 35.72 |
+| DGEMM | SME | 36.78 → 36.00 / 36.13 | 33.93 → 33.72 / 35.78 | 35.44 → 34.19 / 35.46 | 33.19 → 32.04 / 35.72 |
+| DGEMM | Metal | 37.23 → 36.43 / 36.13 | 33.54 → 33.32 / 35.78 | 35.04 → 33.67 / 35.46 | 33.29 → 31.29 / 35.72 |
+| LU | Portable | 143.48 → 140.54 / 21.53 | 84.27 → 83.44 / 20.73 | 58.93 → 58.93 / 20.36 | 55.04 → 55.41 / 20.62 |
+| LU | SME | 23.16 → 22.93 / 21.53 | 22.68 → 22.42 / 20.73 | 23.53 → 23.38 / 20.36 | 23.08 → 22.86 / 20.62 |
+| LU | Metal | 23.17 → 22.82 / 21.53 | 22.70 → 22.33 / 20.73 | 22.55 → 22.63 / 20.36 | 22.22 → 22.30 / 20.62 |
+| Cholesky | Portable | 77.09 → 71.57 / 10.30 | 55.24 → 50.25 / 9.79 | 51.78 → 46.28 / 9.92 | 51.99 → 46.44 / 9.85 |
+| Cholesky | SME | 10.54 → 9.62 / 10.30 | 9.00 → 8.70 / 9.79 | 8.72 → 8.91 / 9.92 | 8.63 → 8.79 / 9.85 |
+| Cholesky | Metal | 9.44 → 9.59 / 10.30 | 9.00 → 8.61 / 9.79 | 8.83 → 8.93 / 9.92 | 8.92 → 8.93 / 9.85 |
+| QR | Portable | 367.50 → 367.51 / 60.03 | 182.93 → 173.16 / 62.04 | 140.32 → 131.23 / 62.96 | 122.66 → 119.53 / 62.38 |
+| QR | SME | 51.28 → 51.26 / 60.03 | 50.28 → 49.67 / 62.04 | 49.43 → 49.60 / 62.96 | 49.76 → 49.45 / 62.38 |
+| QR | Metal | 51.25 → 51.13 / 60.03 | 50.16 → 49.30 / 62.04 | 50.46 → 50.82 / 62.96 | 50.87 → 50.78 / 62.38 |
+
+Order-4,000 SME LU latency in milliseconds. The retest used three process pairs per cap. The preceding run's OpenBLAS control varied substantially across processes. [Retest pairs](target/sweep-five.xQ4iwL/integrated-lu-4000-quiet/runs.csv) · [Initial run](target/sweep-five.xQ4iwL/integrated-lu-4000/runs.csv)
+
+| Worker cap | OpenBLAS | Rust SME before → after |
+| ---: | ---: | ---: |
+| 1 | 137.84 | 148.98 → 147.84 |
+| 8 | 134.75 | 143.76 → 142.08 |
+
+The default and accelerated release suites passed.
+
 ## Packed Level 2 and single-worker FP64 LU on Apple M4
 
 Packed triangular, symmetric and Hermitian matrix-vector routines now take a slice of each stored row. Transposed triangular operations process four rows together, and real symmetric multiply reuses the existing fused update. The native configuration uses the same portable SIMD kernels for these Level 2 operations.

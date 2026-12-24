@@ -192,7 +192,7 @@ pub(crate) fn rank_update<T: MatrixScalar>(
         && b.is_none()
         && contiguous
         && alpha != T::zero()
-        && n >= 512
+        && n >= if narrow_lower { 256 } else { 512 }
         && k >= 64
         && (parallel || narrow_lower)
     {
