@@ -1,4 +1,6 @@
+#include <arm_neon.h>
 #include <arm_sme.h>
+#include <math.h>
 #include <stddef.h>
 #include <float.h>
 
@@ -213,4 +215,167 @@ int blas_sme2_dtrsm_lower(size_t m, size_t n, const double *a, size_t lda,
         }
     }
     return 1;
+}
+
+// Copy two source rows at a time through a 2-by-2 vector transpose.
+static void lu_copy_to_columns(size_t m, size_t n, const double *a, size_t stride, double *columns) {
+    for (size_t first = 0; first < m; first += 64) {
+        const size_t last = m - first < 64 ? m : first + 64;
+        for (size_t j = 0; j < n; j += 2) {
+            double *left = columns + j * m;
+            double *right = left + m;
+            size_t i = first;
+            for (; i + 1 < last; i += 2) {
+                const float64x2_t top = vld1q_f64(a + i * stride + j);
+                const float64x2_t bottom = vld1q_f64(a + (i + 1) * stride + j);
+                vst1q_f64(left + i, vzip1q_f64(top, bottom));
+                vst1q_f64(right + i, vzip2q_f64(top, bottom));
+            }
+            if (i < last) {
+                left[i] = a[i * stride + j];
+                right[i] = a[i * stride + j + 1];
+            }
+        }
+    }
+}
+
+static void lu_copy_from_columns(size_t m, size_t n, const double *columns,
+                                 double *a, size_t stride, double *panel) {
+    for (size_t first = 0; first < m; first += 64) {
+        const size_t last = m - first < 64 ? m : first + 64;
+        for (size_t j = 0; j < n; j += 2) {
+            const double *left = columns + j * m;
+            const double *right = left + m;
+            size_t i = first;
+            for (; i + 1 < last; i += 2) {
+                const float64x2_t low = vld1q_f64(left + i);
+                const float64x2_t high = vld1q_f64(right + i);
+                const float64x2_t top = vzip1q_f64(low, high);
+                const float64x2_t second = vzip2q_f64(low, high);
+                vst1q_f64(a + i * stride + j, top);
+                vst1q_f64(a + (i + 1) * stride + j, second);
+                vst1q_f64(panel + i * n + j, top);
+                vst1q_f64(panel + (i + 1) * n + j, second);
+            }
+            if (i < last) {
+                a[i * stride + j] = panel[i * n + j] = left[i];
+                a[i * stride + j + 1] = panel[i * n + j + 1] = right[i];
+            }
+        }
+    }
+}
+
+static size_t lu_col_pivot(const double *x, size_t begin, size_t end) {
+    const double seed = fabs(x[begin]);
+    if (isnan(seed))
+        return begin;
+    const float64x2_t init = vdupq_n_f64(seed);
+    float64x2_t a = init, b = init, c = init, d = init;
+    size_t i = begin;
+    for (; end - i >= 8; i += 8) {
+        a = vmaxq_f64(a, vabsq_f64(vld1q_f64(x + i)));
+        b = vmaxq_f64(b, vabsq_f64(vld1q_f64(x + i + 2)));
+        c = vmaxq_f64(c, vabsq_f64(vld1q_f64(x + i + 4)));
+        d = vmaxq_f64(d, vabsq_f64(vld1q_f64(x + i + 6)));
+    }
+    double largest = vmaxvq_f64(vmaxq_f64(vmaxq_f64(a, b), vmaxq_f64(c, d)));
+    // Recheck nonfinite data with ordered comparisons to preserve pivot selection.
+    if (isnan(largest)) {
+        largest = seed;
+        i = begin;
+    }
+    for (; i < end; ++i) {
+        const double value = fabs(x[i]);
+        if (value > largest)
+            largest = value;
+    }
+    // The first maximum matches the pivot order of the portable LU.
+    for (i = begin; i < end; ++i)
+        if (fabs(x[i]) == largest)
+            return i;
+    return begin;
+}
+
+static void lu_scale_column(double *x, size_t begin, size_t end, double diag) {
+    const double reciprocal = isnormal(diag) ? 1. / diag : 0.;
+    size_t i = begin;
+    if (isnormal(reciprocal)) {
+        for (; end - i >= 2; i += 2)
+            vst1q_f64(x + i, vmulq_n_f64(vld1q_f64(x + i), reciprocal));
+        for (; i < end; ++i)
+            x[i] *= reciprocal;
+    } else {
+        const float64x2_t divisor = vdupq_n_f64(diag);
+        for (; end - i >= 2; i += 2)
+            vst1q_f64(x + i, vdivq_f64(vld1q_f64(x + i), divisor));
+        for (; i < end; ++i)
+            x[i] /= diag;
+    }
+}
+
+static void lu_col_update(size_t m, size_t n, size_t pivot, const double *multipliers,
+                          double *columns) {
+    size_t j = pivot + 1;
+    const size_t first = pivot + 1;
+    for (; n - j >= 4; j += 4) {
+        double *a = columns + j * m;
+        double *b = a + m;
+        double *c = b + m;
+        double *d = c + m;
+        const double u0 = a[pivot], u1 = b[pivot], u2 = c[pivot], u3 = d[pivot];
+        size_t i = first;
+        for (; m - i >= 2; i += 2) {
+            const float64x2_t l = vld1q_f64(multipliers + i);
+            vst1q_f64(a + i, vfmsq_n_f64(vld1q_f64(a + i), l, u0));
+            vst1q_f64(b + i, vfmsq_n_f64(vld1q_f64(b + i), l, u1));
+            vst1q_f64(c + i, vfmsq_n_f64(vld1q_f64(c + i), l, u2));
+            vst1q_f64(d + i, vfmsq_n_f64(vld1q_f64(d + i), l, u3));
+        }
+        if (i < m) {
+            const double l = multipliers[i];
+            a[i] = fma(-l, u0, a[i]);
+            b[i] = fma(-l, u1, b[i]);
+            c[i] = fma(-l, u2, c[i]);
+            d[i] = fma(-l, u3, d[i]);
+        }
+    }
+    for (; j < n; ++j) {
+        double *out = columns + j * m;
+        const double u = out[pivot];
+        size_t i = first;
+        for (; m - i >= 2; i += 2) {
+            const float64x2_t l = vld1q_f64(multipliers + i);
+            vst1q_f64(out + i, vfmsq_n_f64(vld1q_f64(out + i), l, u));
+        }
+        if (i < m)
+            out[i] = fma(-multipliers[i], u, out[i]);
+    }
+}
+
+size_t blas_lu_leaf_columns_f64(size_t m, size_t n, double *a, size_t stride,
+                               double *columns, double *panel, size_t *pivots) {
+    lu_copy_to_columns(m, n, a, stride, columns);
+    size_t singular = n;
+    for (size_t k = 0; k < n; ++k) {
+        double *x = columns + k * m;
+        const size_t pivot = lu_col_pivot(x, k, m);
+        pivots[k] = pivot;
+        if (pivot != k)
+            for (size_t j = 0; j < n; ++j) {
+                double *column = columns + j * m;
+                const double value = column[k];
+                column[k] = column[pivot];
+                column[pivot] = value;
+            }
+        const double diag = x[k];
+        if (diag == 0.) {
+            if (singular == n)
+                singular = k;
+            continue;
+        }
+        lu_scale_column(x, k + 1, m, diag);
+        lu_col_update(m, n, k, x, columns);
+    }
+    lu_copy_from_columns(m, n, columns, a, stride, panel);
+    return singular;
 }

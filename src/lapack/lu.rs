@@ -95,7 +95,7 @@ fn factor_lu_blocks<T: LapackScalar>(
             factor_lu_panel(a, swaps, start, cols)
         } else {
             let result = if inner.is_empty() {
-                factor_packed_lu_panel(a, swaps, panel, start, end)
+                factor_packed_lu_panel(a, swaps, panel, start, end, blocks)
             } else {
                 factor_in_place_lu_panel(a, swaps, panel, inner, start, end, blocks)
             };
@@ -117,10 +117,34 @@ fn factor_packed_lu_panel<T: LapackScalar>(
     panel: &mut [T],
     start: usize,
     end: usize,
+    blocks: &mut BlockGemm<'_>,
 ) -> Result<(), LapackError> {
     let width = end - start;
     let rows = a.rows() - start;
     let panel = &mut panel[..rows * width];
+    #[cfg(not(feature = "sme2-gemm"))]
+    let _ = blocks;
+    #[cfg(feature = "sme2-gemm")]
+    if width == NATIVE_INNER_BLOCK && rows >= 128 {
+        let stride = a.row_stride();
+        let mut view = MatrixMut::with_stride(
+            &mut a.backing_slice_mut()[start * stride + start..],
+            rows,
+            width,
+            stride,
+        )
+        .expect("LU leaf within its matrix");
+        if let Some(singular) = blocks.try_lu_columns(&mut view, pivots, panel) {
+            replay_panel_pivots(a, pivots, start, end);
+            return if singular < width {
+                Err(LapackError::Singular {
+                    index: start + singular,
+                })
+            } else {
+                Ok(())
+            };
+        }
+    }
     for (row, packed) in panel.chunks_exact_mut(width).enumerate() {
         packed.copy_from_slice(&a.row(start + row)[start..end]);
     }
@@ -169,6 +193,19 @@ fn factor_in_place_lu_panel<T: LapackScalar>(
     // Recursion already applied the pivots inside this panel. Replay
     // them in order on the factor columns to its left and the trailing
     // columns to its right before computing the outer update.
+    replay_panel_pivots(a, pivots, start, end);
+    for (row, packed) in panel[..rows * width].chunks_exact_mut(width).enumerate() {
+        packed.copy_from_slice(&a.row(start + row)[start..end]);
+    }
+    offset_lu_error(result, start)
+}
+
+fn replay_panel_pivots<T: LapackScalar>(
+    a: &mut MatrixMut<'_, T>,
+    pivots: &mut [usize],
+    start: usize,
+    end: usize,
+) {
     for (offset, pivot) in pivots.iter_mut().enumerate() {
         let row = start + offset;
         *pivot += start;
@@ -180,10 +217,6 @@ fn factor_in_place_lu_panel<T: LapackScalar>(
             upper[end..].swap_with_slice(&mut lower[end..]);
         }
     }
-    for (row, packed) in panel[..rows * width].chunks_exact_mut(width).enumerate() {
-        packed.copy_from_slice(&a.row(start + row)[start..end]);
-    }
-    offset_lu_error(result, start)
 }
 
 fn offset_lu_error(result: Result<(), LapackError>, start: usize) -> Result<(), LapackError> {
@@ -287,7 +320,7 @@ fn update_lu_trailing<T: LapackScalar>(
         stride,
     )
     .expect("LU trailing block within the matrix");
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
     if blocks.try_lu_packed(diagonal, left, &mut upper, &mut trailing) {
         return;
     }

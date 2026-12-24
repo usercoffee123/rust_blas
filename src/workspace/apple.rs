@@ -500,7 +500,31 @@ impl AppleGemm {
                 .unwrap_or(false)
     }
 
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
+    pub(super) fn try_factor_lu_columns(
+        &mut self,
+        a: &mut MatrixMut<'_, f64>,
+        pivots: &mut [usize],
+        panel: &mut [f64],
+    ) -> Option<usize> {
+        let (rows, cols) = a.shape();
+        let len = rows.checked_mul(cols)?;
+        if !self.has_f64_sme() || !grow(&mut self.b_f64, len) {
+            return None;
+        }
+        let stride = a.row_stride();
+        self.sme.factor_lu_columns(
+            rows,
+            cols,
+            a.backing_slice_mut(),
+            stride,
+            &mut self.b_f64,
+            panel,
+            pivots,
+        )
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(super) fn solve_lu_upper_packed(
         &mut self,
         diagonal: MatrixRef<'_, f64>,
@@ -535,13 +559,15 @@ impl AppleGemm {
         Some(&self.b_f64[..rhs_len])
     }
 
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    // With no shared panel, consume the strips retained by the preceding
+    // solve on this workspace.
+    #[cfg(feature = "sme2-gemm")]
     pub(super) fn try_lu_subtract_packed(
         &mut self,
         left: MatrixRef<'_, f64>,
         upper: MatrixRef<'_, f64>,
         out: &mut MatrixMut<'_, f64>,
-        packed_rhs: &[f64],
+        packed_rhs: Option<&[f64]>,
     ) -> bool {
         let (m, n) = out.shape();
         let k = left.cols();
@@ -563,7 +589,7 @@ impl AppleGemm {
                     out.backing_slice_mut(),
                     ldc,
                     &mut self.a_f64[..left_len],
-                    packed_rhs,
+                    packed_rhs.unwrap_or(&self.b_f64),
                 )
                 .unwrap_or(false)
     }

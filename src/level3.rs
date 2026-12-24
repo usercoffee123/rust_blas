@@ -46,7 +46,17 @@ impl<'a> BlockGemm<'a> {
             .is_some_and(GemmWorkspace::has_sme)
     }
 
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_lu_columns<T: MatrixScalar>(
+        &mut self,
+        a: &mut MatrixMut<'_, T>,
+        pivots: &mut [usize],
+        panel: &mut [T],
+    ) -> Option<usize> {
+        T::workspace_lu_columns(self.workspace.as_deref_mut()?, a, pivots, panel)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_lu_packed<T: MatrixScalar>(
         &mut self,
         diagonal: MatrixRef<'_, T>,

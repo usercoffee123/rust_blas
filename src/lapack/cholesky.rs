@@ -171,13 +171,17 @@ fn try_potrf<T: LapackScalar>(
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
     let split_panel_solve = gemm.has_f64_sme() && triangle == Triangle::Lower;
-    // Keep the diagonal work small until reducing traffic through the
-    // trailing matrix pays for a wider panel.
-    let block = if n >= 4 * WIDE_BLOCK && split_panel_solve && T::TILED_TRIANGULAR_LEFT {
-        if n <= 8 * WIDE_BLOCK {
-            MEDIUM_BLOCK
-        } else {
+    // A wider panel reduces repeated sweeps of the trailing matrix.
+    let wide_portable =
+        cfg!(all(target_arch = "aarch64", target_feature = "neon")) && triangle == Triangle::Lower;
+    let block = if n >= 4 * WIDE_BLOCK
+        && T::TILED_TRIANGULAR_LEFT
+        && (split_panel_solve || wide_portable)
+    {
+        if split_panel_solve && n > 8 * WIDE_BLOCK {
             WIDE_BLOCK
+        } else {
+            MEDIUM_BLOCK
         }
     } else {
         BLOCK

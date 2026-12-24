@@ -1,5 +1,55 @@
 # BLAS and LAPACK benchmark progress
 
+## Vectorized pivot panels for FP64 LU on Apple M4
+
+The accelerated FP64 LU path now packs eligible 32-column pivot panels by column in reusable scratch. NEON performs the pivot scan, applies the first maximum, and updates four destination columns using the same loaded multipliers. The final transpose writes both the matrix panel and the packed input for the trailing update. The checked backend entry point bounds every strided and packed access. Existing blocked LAPACK tests cover padded rectangles, cross-panel pivots, subnormal pivots, and singularity reporting. [Pivot panel implementation](backends/sme/factor_f64.c)
+
+Median routine latency in milliseconds for the Intel oneMKL LU fixtures. Each build ran in two separate processes per size and cap, with three timing rounds per process and matched OpenBLAS VORTEXM4 controls. All 64 case/backend validations passed. [Timing pairs](target/lu-next.jOGD4w/final/runs.csv) · [Medians](target/lu-next.jOGD4w/final/comparison.csv)
+
+| Worker cap | 2,000 Rust before → after | 2,000 OpenBLAS | 4,000 Rust before → after | 4,000 OpenBLAS |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 26.12 → 23.55 | 21.79 | 164.13 → 155.05 | 140.22 |
+| 2 | 25.94 → 23.32 | 21.68 | 159.50 → 152.53 | 136.63 |
+| 4 | 26.19 → 23.43 | 21.59 | 157.70 → 150.66 | 140.81 |
+| 8 | 25.80 → 23.29 | 21.52 | 155.74 → 147.87 | 138.09 |
+
+In the baseline one-worker profile, the packed SME trailing update accounted for 58.8% of samples at 2,000 and 68.8% at 4,000. At 4,000 the Rust data TLB miss density was 21.47 per thousand retired instructions, against 3.67 for OpenBLAS. These rates describe the sampled instruction streams. The independent in-place update prototype was neutral at 2,000 and roughly 3% faster at 4,000. The Cholesky panel-width screen was inconclusive because its OpenBLAS control shifted during system activity. [Cache and TLB counters](target/lu-next.jOGD4w/baseline-profile/cpu-counters.csv) · [Hotspots](target/lu-next.jOGD4w/baseline-profile/cpu-hotspots.csv) · [In-place update timing pairs](target/lu-next.jOGD4w/retest/comparison.csv) · [Cholesky screen](target/lu-next.jOGD4w/cholesky-width/runs.csv)
+
+## Apple M4 follow-up for LU and portable Cholesky
+
+- Single-worker SME LU now reuses the packed upper factor from the triangular solve in the trailing update. The isolated 2,000-square retest improved in all four process pairs, with a 2.27% median paired gain. Rust went from 26.23 to 25.81 ms against 21.32 ms for OpenBLAS. The new serial route applies to one-worker workspaces, including SME builds without threading. [LU timing pairs](target/lu-pass.hZ6MYC/clean-abba/confirmation-pairs.csv)
+- Portable lower FP64 Cholesky on AArch64 NEON uses 128-column panels on eligible shapes. At one worker, the recursive rank update also sends larger off-diagonal rectangles to GEMM so it can reuse packed operands. The isolated 2,000-square retest went from 98.66 to 71.47 ms, and the 4,000-square retest went from 834.46 to 569.78 ms. In the combined 2,000-square sweep, portable Cholesky improved by 31.9%, 6.0%, 6.3%, and 6.9% at caps 1, 2, 4, and 8. [Isolated timing pairs](target/portable-refine.nbjFOF/isolate/comparison.csv) · [Combined comparison](target/gap-pass2.aYLflj/integrated/comparison.csv)
+- The SGEMM, DGEMM, and portable GEMM screens found no repeatable improvement across the main fixtures and their controls. [SGEMM experiments](target/sgemm-refine.KWMabo/report.md) · [DGEMM experiments](target/fp64-pass.XsI5g5/) · [Portable experiments](target/portable-refine.nbjFOF/report.md)
+
+The following median latencies are in milliseconds for the five 2,000-square Intel oneMKL workload fixtures. The baseline was a frozen build of `4fdc424`. Each build ran in two independent processes per worker cap, with three timed rounds per process and the same pinned OpenBLAS VORTEXM4 library. The Metal configuration ran SGEMM on the GPU and used the native CPU route for DGEMM and LAPACK. [Per-process measurements](target/gap-pass2.aYLflj/integrated/runs.csv)
+
+| Workers | Routine | OpenBLAS | Rust portable | Rust SME | Rust Metal |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | SGEMM | 9.71 | 148.03 | 10.12 | **8.03** |
+| 1 | DGEMM | **35.68** | 295.55 | 36.46 | 36.43 |
+| 1 | LU | **20.91** | 143.24 | 25.29 | 25.47 |
+| 1 | Cholesky | 9.87 | 72.52 | **8.79** | 8.82 |
+| 1 | QR | 57.31 | 359.26 | 50.09 | **50.05** |
+| 2 | SGEMM | 10.05 | 76.71 | 10.13 | **8.48** |
+| 2 | DGEMM | 35.73 | 153.48 | 34.55 | **34.08** |
+| 2 | LU | **21.12** | 84.29 | 25.09 | 25.13 |
+| 2 | Cholesky | 10.01 | 55.24 | 9.06 | **9.06** |
+| 2 | QR | 56.79 | 184.19 | **50.67** | 50.76 |
+| 4 | SGEMM | 9.78 | 45.56 | 10.15 | **7.98** |
+| 4 | DGEMM | 35.37 | 90.36 | **34.79** | 34.97 |
+| 4 | LU | **20.48** | 58.87 | 24.88 | 24.71 |
+| 4 | Cholesky | 9.88 | 51.92 | 8.89 | **8.82** |
+| 4 | QR | 55.27 | 158.46 | **50.69** | 50.70 |
+| 8 | SGEMM | 10.48 | 36.39 | 9.12 | **7.89** |
+| 8 | DGEMM | 35.84 | 70.62 | 32.54 | **32.53** |
+| 8 | LU | **20.38** | 55.87 | 24.98 | 24.49 |
+| 8 | Cholesky | 9.84 | 51.93 | 8.79 | **8.70** |
+| 8 | QR | 56.14 | 135.80 | **51.26** | 51.44 |
+
+The four-backend sweep passed all 320 case/backend validations, including both builds. The larger validation passed another 32 checks covering 4,000-square SGEMM, DGEMM, LU, and the 2,048 × 2,048 × 4,096 accumulating SGEMM example at caps 1 and 8. The default and accelerated release suites, the SME-only blocked LAPACK tests, and the x86_64 Linux build check passed. [One-worker larger validation](target/gap-pass2.aYLflj/large-validation-1/validation.tsv) · [Eight-worker larger validation](target/gap-pass2.aYLflj/large-validation-8/validation.tsv)
+
+The 4,000-square paired recheck passed all 48 validations. Portable Cholesky went from 820.79 to 531.46 ms at cap 1 and from 311.39 to 287.26 ms at cap 8. SME LU went from 164.43 to 160.87 ms at cap 1 against 137.27 ms for OpenBLAS. OpenBLAS led both 4,000-square factorizations at caps 1 and 8. [Larger timing pairs](target/gap-pass2.aYLflj/large-paired/comparison.csv)
+
 ## Apple M4 GEMM and LU gap retests
 
 - For blocked FP32 GEMM on a confirmed single performance cluster, worker caps that fit within that cluster now use one SME job. The FP32 blocked kernel uses a full-depth pass with narrower packed column strips for eligible depths up to 2,048. In the isolated 2,000-square pairs, caps 2 and 4 went from 16.25 and 14.54 ms to 10.14 and 10.24 ms. Paired OpenBLAS medians were 9.93 and 9.98 ms. The eight-worker scheduling policy stays available. [SGEMM trials](target/sgemm-tune.WfNCyP/primary.txt)

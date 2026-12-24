@@ -70,7 +70,17 @@ pub trait Scalar: Sized {
     ) -> bool {
         false
     }
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_lu_columns(
+        _workspace: &mut GemmWorkspace,
+        _a: &mut MatrixMut<'_, Self>,
+        _pivots: &mut [usize],
+        _panel: &mut [Self],
+    ) -> Option<usize> {
+        None
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     fn workspace_lu_packed(
         _workspace: &mut GemmWorkspace,
         _diagonal: MatrixRef<'_, Self>,
@@ -214,7 +224,17 @@ impl Scalar for f32 {
 }
 
 impl Scalar for f64 {
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_lu_columns(
+        workspace: &mut GemmWorkspace,
+        a: &mut MatrixMut<'_, Self>,
+        pivots: &mut [usize],
+        panel: &mut [Self],
+    ) -> Option<usize> {
+        workspace.try_factor_lu_columns(a, pivots, panel)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     fn workspace_lu_packed(
         workspace: &mut GemmWorkspace,
         diagonal: MatrixRef<'_, Self>,

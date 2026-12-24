@@ -146,6 +146,15 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
+    fn blas_lu_leaf_columns_f64(
+        rows: usize,
+        cols: usize,
+        a: *mut f64,
+        stride: usize,
+        columns: *mut f64,
+        panel: *mut f64,
+        pivots: *mut usize,
+    ) -> usize;
     fn blas_sme2_dtrsm_lower(
         m: usize,
         n: usize,
@@ -159,7 +168,6 @@ extern "C" {
         transposed: std::ffi::c_int,
         retain_right: std::ffi::c_int,
     ) -> std::ffi::c_int;
-    #[cfg(feature = "threading")]
     fn blas_sme2_lu_subtract_packed(
         m: usize,
         n: usize,
@@ -745,6 +753,49 @@ impl Sme {
         )
     }
 
+    /// Factors a narrow FP64 pivot panel. The returned index equals its width
+    /// if every pivot is nonzero.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn factor_lu_columns(
+        &self,
+        rows: usize,
+        cols: usize,
+        a: &mut [f64],
+        stride: usize,
+        columns: &mut [f64],
+        panel: &mut [f64],
+        pivots: &mut [usize],
+    ) -> Option<usize> {
+        let len = rows.checked_mul(cols)?;
+        if !self.dgemm
+            || cols != 32
+            || rows < cols
+            || pivots.len() != cols
+            || !matrix_fits(rows, cols, stride, a.len())
+            || columns.len() < len
+            || panel.len() < len
+        {
+            return None;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The checked lengths cover all strided and packed accesses.
+        // All writable arrays are mutually exclusive.
+        return Some(unsafe {
+            blas_lu_leaf_columns_f64(
+                rows,
+                cols,
+                a.as_mut_ptr(),
+                stride,
+                columns.as_mut_ptr(),
+                panel.as_mut_ptr(),
+                pivots.as_mut_ptr(),
+            )
+        });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        None
+    }
+
     /// Solves a lower triangular FP64 system in place.
     #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
@@ -771,7 +822,7 @@ impl Sme {
     }
 
     /// Solves a unit-lower system in place and keeps the solved RHS packed.
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_lu_solve_packed(
         &self,
@@ -845,14 +896,14 @@ impl Sme {
     }
 
     /// Scratch length in FP64 elements for the left operand of a packed LU update.
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
     pub fn packed_lu_left_len(rows: usize, depth: usize) -> Option<usize> {
         rows.min(F64_BLOCK_ROWS).checked_mul(depth)
     }
 
     /// Subtracts a product using the packed RHS from the LU triangular solve.
     /// The solved strided RHS supplies the remainder tiles.
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_lu_subtract_packed(
         &self,

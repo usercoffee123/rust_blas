@@ -208,7 +208,17 @@ impl GemmWorkspace {
             .is_some_and(|apple| apple.try_lower_solve(a, diagonal, b, transposed))
     }
 
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_factor_lu_columns(
+        &mut self,
+        a: &mut MatrixMut<'_, f64>,
+        pivots: &mut [usize],
+        panel: &mut [f64],
+    ) -> Option<usize> {
+        self.apple.as_mut()?.try_factor_lu_columns(a, pivots, panel)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_lu_packed(
         &mut self,
         diagonal: MatrixRef<'_, f64>,
@@ -216,50 +226,65 @@ impl GemmWorkspace {
         upper: &mut MatrixMut<'_, f64>,
         trailing: &mut MatrixMut<'_, f64>,
     ) -> bool {
-        let (Some(apple), Some(pool)) = (self.apple.as_mut(), self.parallel.as_mut()) else {
+        let Some(apple) = self.apple.as_mut() else {
             return false;
         };
         let (m, n) = trailing.shape();
         let k = left.cols();
-        if m < 64 || n < 128 || !(32..=512).contains(&k) {
+        if !apple.has_f64_sme() || m < 64 || n < 128 || !(32..=512).contains(&k) {
             return false;
         }
         let size = GemmSize { m, n, k };
-        let Some(plan) = apple
-            .plan_f64(size, pool.workers.len())
-            .filter(|plan| plan.workers > 1)
-        else {
-            return false;
+        // A configured pool uses packed U for updates that split across workers.
+        #[cfg(feature = "threading")]
+        let parallel_plan = if let Some(pool) = self.parallel.as_mut() {
+            let Some(plan) = apple
+                .plan_f64(size, pool.workers.len())
+                .filter(|plan| plan.workers > 1)
+            else {
+                return false;
+            };
+            Some((pool, plan))
+        } else {
+            None
         };
         let Some(packed_rhs) = apple.solve_lu_upper_packed(diagonal, upper) else {
             return false;
         };
+        #[cfg(not(feature = "threading"))]
+        let _ = packed_rhs;
 
         let options = GemmOptions {
             alpha: -1.,
             beta: 1.,
             ..Default::default()
         };
-        pool.run(
-            left,
-            upper.as_ref(),
-            trailing.reborrow(),
-            options,
-            plan,
-            |worker, a, b, mut out, opts| {
-                if worker
-                    .apple
-                    .as_mut()
-                    .is_some_and(|apple| apple.try_lu_subtract_packed(a, b, &mut out, packed_rhs))
-                {
-                    GemmBackend::Sme
-                } else {
-                    // The solve already wrote U. Even without packed scratch, this
-                    // shard only needs to apply its trailing update.
-                    worker.multiply_f64_checked(size.with_rows(out.rows()), a, b, out, opts)
-                }
-            },
-        );
+        #[cfg(feature = "threading")]
+        if let Some((pool, plan)) = parallel_plan {
+            pool.run(
+                left,
+                upper.as_ref(),
+                trailing.reborrow(),
+                options,
+                plan,
+                |worker, a, b, mut out, opts| {
+                    if worker.apple.as_mut().is_some_and(|apple| {
+                        apple.try_lu_subtract_packed(a, b, &mut out, Some(packed_rhs))
+                    }) {
+                        GemmBackend::Sme
+                    } else {
+                        worker.multiply_f64_checked(size.with_rows(out.rows()), a, b, out, opts)
+                    }
+                },
+            );
+            return true;
+        }
+
+        // The solve already wrote U, so an unavailable packed update only
+        // needs to fall back to the product.
+        if !apple.try_lu_subtract_packed(left, upper.as_ref(), trailing, None) {
+            self.multiply_f64_checked(size, left, upper.as_ref(), trailing.reborrow(), options);
+        }
         true
     }
 

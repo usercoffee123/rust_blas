@@ -174,6 +174,18 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     let contiguous = op == Transpose::None;
     let native = blocks.native();
     #[cfg(feature = "threading")]
+    let parallel = blocks
+        .workspace
+        .as_deref()
+        .is_some_and(|workspace| workspace.num_threads().get() > 1);
+    #[cfg(not(feature = "threading"))]
+    let parallel = false;
+    // Keep the narrow Cholesky updates in large rectangles so the portable
+    // GEMM can reuse its packed panels even when the workspace is serial.
+    let narrow_lower = cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+        && triangle == Triangle::Lower
+        && k <= 128
+        && blocks.workspace.is_some();
     if size_of::<T>() == size_of::<f64>()
         && size_of::<T::Real>() == size_of::<f64>()
         && !native
@@ -182,10 +194,7 @@ pub(crate) fn rank_update<T: MatrixScalar>(
         && alpha != T::zero()
         && n >= 512
         && k >= 64
-        && blocks
-            .workspace
-            .as_deref()
-            .is_some_and(|workspace| workspace.num_threads().get() > 1)
+        && (parallel || narrow_lower)
     {
         return split_rank_k(alpha, a, triangle, beta, c, hermitian, blocks);
     }
@@ -354,7 +363,6 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     Ok(())
 }
 
-#[cfg(feature = "threading")]
 fn split_rank_k<T: MatrixScalar>(
     alpha: T,
     a: MatrixRef<'_, T>,
@@ -365,8 +373,8 @@ fn split_rank_k<T: MatrixScalar>(
     blocks: &mut BlockGemm<'_>,
 ) -> Result<(), MatrixError> {
     let (n, k) = a.shape();
-    // A large off-diagonal rectangle can use the GEMM worker pool. The two
-    // diagonal blocks recurse until the usual cache-sized tiles take over.
+    // Update the off-diagonal rectangle with one GEMM. Recurse on the two
+    // diagonal blocks until the usual cache-sized tiles take over.
     let middle = (n / 2).next_multiple_of(64);
     let remainder = n - middle;
     let top = a.submatrix(0..middle, 0..k);
