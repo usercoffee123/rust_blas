@@ -209,7 +209,7 @@ fn wide_lu_reconstructs_padded_rectangles_across_panel_pivots() {
     #[cfg(feature = "threading")]
     workspace
         .gemm_workspace()
-        .set_num_threads(std::num::NonZeroUsize::new(2).unwrap())
+        .set_num_threads(std::num::NonZeroUsize::new(4).unwrap())
         .unwrap();
 
     for (rows, cols) in [(1091, 1025), (1035, 1101)] {
@@ -266,36 +266,4 @@ fn wide_lu_reconstructs_padded_rectangles_across_panel_pivots() {
             assert!(row[cols..].iter().all(|&value| value == sentinel));
         }
     }
-}
-
-#[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-#[test]
-fn native_lu_reports_first_singular_pivot_in_a_prepared_panel() {
-    let (n, stride) = (1089, 1098);
-    let failure = 420;
-    let sentinel = 123.;
-    let mut data = vec![sentinel; n * stride];
-    for (i, row) in data.chunks_exact_mut(stride).enumerate() {
-        row[..n].fill(0.);
-        if i != failure && i != 777 {
-            row[i] = 2.;
-        }
-    }
-    let mut workspace = blas_rust::LinearAlgebraWorkspace::new();
-    workspace
-        .gemm_workspace()
-        .set_num_threads(std::num::NonZeroUsize::new(2).unwrap())
-        .unwrap();
-    let mut pivots = vec![usize::MAX; n];
-    assert_eq!(
-        workspace.getrf(
-            MatrixMut::with_stride(&mut data, n, n, stride).unwrap(),
-            &mut pivots,
-        ),
-        Err(LapackError::Singular { index: failure }),
-    );
-    assert!(pivots.into_iter().eq(0..n));
-    assert!(data
-        .chunks_exact(stride)
-        .all(|row| row[n..].iter().all(|&value| value == sentinel)));
 }

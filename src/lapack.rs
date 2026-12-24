@@ -74,22 +74,10 @@ pub trait LapackScalar: MatrixScalar {
     fn positive_diagonal(self) -> bool;
     #[doc(hidden)]
     fn root_diagonal(self) -> Self;
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    #[doc(hidden)]
-    fn try_lu_lookahead(
-        _a: &mut MatrixMut<'_, Self>,
-        _pivots: &mut [usize],
-        _panel: &mut Vec<Self>,
-        _inner: &mut [Self],
-        _block: usize,
-        _gemm: &mut GemmWorkspace,
-    ) -> Option<Result<(), LapackError>> {
-        None
-    }
 }
 
 macro_rules! lapack_scalar {
-    ($ty:ty, $magnitude:expr, $euclidean:expr $(, $method:item)*) => {
+    ($ty:ty, $magnitude:expr, $euclidean:expr) => {
         impl LapackScalar for $ty {
             #[inline]
             fn pivot_magnitude(self) -> f64 {
@@ -111,8 +99,6 @@ macro_rules! lapack_scalar {
             fn root_diagonal(self) -> Self {
                 Self::from_real(self.real().sqrt())
             }
-
-            $($method)*
         }
     };
 }
@@ -120,22 +106,7 @@ macro_rules! lapack_scalar {
 lapack_scalar!(f32, |x: f32| f64::from(x.abs()), |x: f32| f64::from(
     x.abs()
 ));
-lapack_scalar!(
-    f64,
-    |x: f64| x.abs(),
-    |x: f64| x.abs(),
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    fn try_lu_lookahead(
-        a: &mut MatrixMut<'_, Self>,
-        pivots: &mut [usize],
-        panel: &mut Vec<Self>,
-        inner: &mut [Self],
-        block: usize,
-        gemm: &mut GemmWorkspace,
-    ) -> Option<Result<(), LapackError>> {
-        lu::factor_lu_lookahead(a, pivots, panel, inner, block, gemm)
-    }
-);
+lapack_scalar!(f64, |x: f64| x.abs(), |x: f64| x.abs());
 lapack_scalar!(
     Complex32,
     |x: Complex32| f64::from(x.re.abs()) + f64::from(x.im.abs()),

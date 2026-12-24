@@ -442,17 +442,6 @@ impl GemmWorkspace {
             .expect("a workspace has at least one worker")
     }
 
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    pub(crate) fn lu_lookahead_workers(
-        &mut self,
-    ) -> Option<(&rayon::ThreadPool, &mut Self, &mut Self)> {
-        let parallel = self.parallel.as_mut()?;
-        let [trailing, panel] = parallel.workers.as_mut_slice() else {
-            return None;
-        };
-        Some((&parallel.pool, trailing, panel))
-    }
-
     /// FP32 view-only form of [`Self::mul_mat_into`].
     pub fn multiply_into(
         &mut self,

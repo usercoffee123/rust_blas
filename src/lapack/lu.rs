@@ -1,7 +1,5 @@
 //! Dense LU factorization with partial pivoting and solves from its factors.
 
-use std::ops::Range;
-
 use crate::{
     level3::BlockGemm, Diagonal, GemmWorkspace, MatrixMut, MatrixRef, Transpose, Triangle,
 };
@@ -79,116 +77,24 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
         BLOCK
     };
     if use_wide_panel {
-        if a.rows().checked_mul(outer_block).is_some_and(|count| {
-            panel.len() >= count || resize_workspace(panel, count, T::zero()).is_ok()
-        }) {
+        if a.rows()
+            .checked_mul(outer_block)
+            .is_some_and(|count| resize_workspace(panel, count, T::zero()).is_ok())
+        {
             block = outer_block;
         } else {
             inner.clear();
         }
     }
     let count = a.rows().checked_mul(block).unwrap_or(0);
-    if count == 0 || (panel.len() < count && resize_workspace(panel, count, T::zero()).is_err()) {
+    if count == 0 || resize_workspace(panel, count, T::zero()).is_err() {
         let cols = a.cols();
         return factor_lu_panel(&mut a, pivots, 0, cols);
-    }
-    #[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-    if !inner.is_empty() && gemm.num_threads().get() == 2 {
-        if let Some(result) = T::try_lu_lookahead(&mut a, pivots, panel, &mut inner, block, gemm) {
-            return result;
-        }
     }
     let mut blocks = BlockGemm::new(Some(gemm));
     let result = factor_lu_blocks(&mut a, pivots, panel, &mut inner, block, &mut blocks);
     report_block_backend(&blocks);
     result
-}
-
-#[cfg(all(feature = "sme2-gemm", feature = "threading"))]
-pub(super) fn factor_lu_lookahead(
-    a: &mut MatrixMut<'_, f64>,
-    pivots: &mut [usize],
-    scratch: &mut Vec<f64>,
-    inner: &mut [f64],
-    block: usize,
-    gemm: &mut GemmWorkspace,
-) -> Option<Result<(), LapackError>> {
-    const MAX_EXTRA_ELEMENTS: usize = 16 * 1024 * 1024 / size_of::<f64>();
-    let (rows, cols) = a.shape();
-    let depth = pivots.len();
-    let panel_len = rows.checked_mul(block)?;
-    let next_len = (rows - block).checked_mul(block)?;
-    if next_len > MAX_EXTRA_ELEMENTS {
-        return None;
-    }
-    let (pool, trailing_worker, panel_worker) = gemm.lu_lookahead_workers()?;
-    let scratch_len = panel_len.checked_add(next_len)?;
-    if scratch.len() < scratch_len {
-        resize_workspace(scratch, scratch_len, 0.).ok()?;
-    }
-    let (mut panel, mut next) = scratch[..scratch_len].split_at_mut(panel_len);
-    let mut trailing_blocks = BlockGemm::new(Some(trailing_worker));
-    let mut panel_blocks = BlockGemm::new(Some(panel_worker));
-    let mut prepared = None;
-    let mut first_zero = None;
-
-    for start in (0..depth).step_by(block) {
-        let end = (start + block).min(depth);
-        let width = end - start;
-        let (done, pending) = pivots.split_at_mut(end);
-        let swaps = &mut done[start..];
-        let result = if let Some(result) = prepared.take() {
-            // Publish the factored panel and apply its pivots after the
-            // previous trailing update has finished using the original rows.
-            std::mem::swap(&mut panel, &mut next);
-            for (row, packed) in panel[..(rows - start) * width]
-                .chunks_exact(width)
-                .enumerate()
-            {
-                a.row_mut(start + row)[start..end].copy_from_slice(packed);
-            }
-            replay_panel_pivots(a, swaps, start, end);
-            offset_lu_error(result, start)
-        } else {
-            factor_in_place_lu_panel(a, swaps, panel, inner, start, end, &mut trailing_blocks)
-        };
-        if let Err(error) = result {
-            first_zero.get_or_insert(error);
-        }
-
-        if end == depth {
-            update_lu_trailing(a, panel, start, end, end..cols, &mut trailing_blocks);
-            break;
-        }
-
-        let next_end = (end + block).min(depth);
-        let next_width = next_end - end;
-        let next_panel = &mut next[..(rows - end) * next_width];
-        update_lu_trailing(a, panel, start, end, end..next_end, &mut trailing_blocks);
-        for (row, packed) in next_panel.chunks_exact_mut(next_width).enumerate() {
-            packed.copy_from_slice(&a.row(end + row)[end..next_end]);
-        }
-        let mut view = MatrixMut::new(next_panel, rows - end, next_width).expect("next LU panel");
-        let mut result = Ok(());
-        pool.in_place_scope(|scope| {
-            scope.spawn(|_| {
-                result = factor_lu_blocks(
-                    &mut view,
-                    &mut pending[..next_width],
-                    inner,
-                    &mut [],
-                    NATIVE_INNER_BLOCK,
-                    &mut panel_blocks,
-                );
-            });
-            update_lu_trailing(a, panel, start, end, next_end..cols, &mut trailing_blocks);
-        });
-        prepared = Some(result);
-    }
-
-    report_block_backend(&trailing_blocks);
-    report_block_backend(&panel_blocks);
-    Some(first_zero.map_or(Ok(()), Err))
 }
 
 fn factor_lu_blocks<T: LapackScalar>(
@@ -213,8 +119,7 @@ fn factor_lu_blocks<T: LapackScalar>(
             } else {
                 factor_in_place_lu_panel(a, swaps, panel, inner, start, end, blocks)
             };
-            let cols = a.cols();
-            update_lu_trailing(a, panel, start, end, end..cols, blocks);
+            update_lu_trailing(a, panel, start, end, blocks);
             result
         };
         if let Err(error) = result {
@@ -407,13 +312,12 @@ fn update_lu_trailing<T: LapackScalar>(
     panel: &mut [T],
     start: usize,
     end: usize,
-    columns: Range<usize>,
     blocks: &mut BlockGemm<'_>,
 ) {
     let width = end - start;
-    let rows = a.rows();
+    let (rows, cols) = a.shape();
     let stride = a.row_stride();
-    let trailing_cols = columns.len();
+    let trailing_cols = cols - end;
     if trailing_cols == 0 {
         return;
     }
@@ -423,7 +327,7 @@ fn update_lu_trailing<T: LapackScalar>(
     let left = MatrixRef::new(left, rows - end, width).expect("packed LU panel");
     let (mut before, mut after) = a.split_rows(end);
     let mut upper = MatrixMut::with_stride(
-        &mut before.backing_slice_mut()[start * stride + columns.start..],
+        &mut before.backing_slice_mut()[start * stride + end..],
         width,
         trailing_cols,
         stride,
@@ -437,7 +341,7 @@ fn update_lu_trailing<T: LapackScalar>(
     }
     #[allow(unused_mut)]
     let mut trailing = MatrixMut::with_stride(
-        &mut after.backing_slice_mut()[columns.start..],
+        &mut after.backing_slice_mut()[end..],
         rows - end,
         trailing_cols,
         stride,
