@@ -1,6 +1,6 @@
 //! In-place triangular matrix-vector products and solves.
 
-use super::{add_four_rows, gemv_checked, op, transposed, upper, Result, Stored};
+use super::{add_four_rows, gemv_checked, op, packed_row, transposed, upper, Result, Stored};
 use crate::{Diagonal, MatrixError, MatrixRef, MatrixScalar, Transpose, Triangle};
 
 fn triangular_rows<'a, T: MatrixScalar + 'a>(
@@ -57,11 +57,11 @@ fn triangular_rows<'a, T: MatrixScalar + 'a>(
     }
 }
 
-fn triangular_transposed_dense<T: MatrixScalar>(
+fn triangular_transposed_rows<'a, T: MatrixScalar + 'a>(
     triangle: Triangle,
     trans: Transpose,
     unit: bool,
-    a: MatrixRef<'_, T>,
+    row: impl Fn(usize) -> (&'a [T], usize),
     x: &mut [T],
     solve: bool,
 ) {
@@ -79,30 +79,38 @@ fn triangular_transposed_dense<T: MatrixScalar>(
         // shared rectangle. Its outputs are outside the active tile.
         for (local, weight) in weights[..count].iter_mut().enumerate() {
             let i = row_index(offset + local);
-            let row = a.row(i);
+            let (data, first) = row(i);
             let xi = x[i];
             *weight = if solve {
-                let value = if unit { xi } else { xi / op(row[i], trans) };
+                let value = if unit {
+                    xi
+                } else {
+                    xi / op(data[i - first], trans)
+                };
                 x[i] = value;
                 -value
             } else {
                 if !unit {
-                    x[i] = op(row[i], trans) * xi;
+                    x[i] = op(data[i - first], trans) * xi;
                 }
                 xi
             };
             let local_columns = if upper { i + 1..end } else { start..i };
-            for (out, &value) in x[local_columns.clone()].iter_mut().zip(&row[local_columns]) {
+            let coefficients = &data[local_columns.start - first..local_columns.end - first];
+            for (out, &value) in x[local_columns].iter_mut().zip(coefficients) {
                 *out = *out + op(value, trans) * *weight;
             }
         }
+        let shared_row = |r| {
+            let (data, first) = row(row_index(offset + r));
+            &data[shared.start - first..shared.end - first]
+        };
         if count == 4 {
-            let rows = std::array::from_fn(|r| &a.row(row_index(offset + r))[shared.clone()]);
+            let rows = std::array::from_fn(shared_row);
             add_four_rows(trans, rows, weights, &mut x[shared]);
         } else {
             for (local, weight) in weights[..count].iter().copied().enumerate() {
-                let row = &a.row(row_index(offset + local))[shared.clone()];
-                for (out, &value) in x[shared.clone()].iter_mut().zip(row) {
+                for (out, &value) in x[shared.clone()].iter_mut().zip(shared_row(local)) {
                     *out = *out + op(value, trans) * weight;
                 }
             }
@@ -177,13 +185,12 @@ fn triangular<T: MatrixScalar>(
     match a {
         Stored::Dense(data) => {
             if transposed(trans) && n >= 64 {
-                triangular_transposed_dense(triangle, trans, unit, data, x, solve);
+                triangular_transposed_rows(triangle, trans, unit, |i| (data.row(i), 0), x, solve);
             } else if solve && T::TILED_TRIANGULAR_LEFT && n >= 512 {
                 triangular_solve_blocked(triangle, unit, data, x);
             } else {
                 triangular_rows(triangle, trans, unit, |i| (data.row(i), 0, i), x, solve);
             }
-            return Ok(());
         }
         Stored::Banded { data, bandwidth } => {
             triangular_rows(
@@ -202,38 +209,25 @@ fn triangular<T: MatrixScalar>(
                 x,
                 solve,
             );
-            return Ok(());
         }
-        Stored::Packed { .. } => {}
-    }
-    let flipped = transposed(trans);
-    let op_upper = upper(triangle) ^ flipped;
-    let forward = op_upper ^ solve;
-    let k = a.bandwidth();
-    for index in 0..n {
-        let i = if forward { index } else { n - 1 - index };
-        let mut result = x[i];
-        let bounds = if op_upper {
-            i + 1..i.saturating_add(k).saturating_add(1).min(n)
-        } else {
-            i.saturating_sub(k)..i
-        };
-        if !solve && !unit {
-            result = op(a.at(i, i, triangle), trans) * result;
-        }
-        for j in bounds {
-            let entry = if flipped {
-                a.at(j, i, triangle)
+        Stored::Packed { data, total, .. } => {
+            let row = |i| packed_row(data, n, total, triangle, i);
+            if transposed(trans) && n >= 64 {
+                triangular_transposed_rows(triangle, trans, unit, row, x, solve);
             } else {
-                a.at(i, j, triangle)
-            };
-            let term = op(entry, trans) * x[j];
-            result = if solve { result - term } else { result + term };
+                triangular_rows(
+                    triangle,
+                    trans,
+                    unit,
+                    |i| {
+                        let (row, start) = row(i);
+                        (row, start, i - start)
+                    },
+                    x,
+                    solve,
+                );
+            }
         }
-        if solve && !unit {
-            result = result / op(a.at(i, i, triangle), trans);
-        }
-        x[i] = result;
     }
     Ok(())
 }

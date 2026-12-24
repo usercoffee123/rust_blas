@@ -1,5 +1,80 @@
 # BLAS and LAPACK benchmark progress
 
+## Packed Level 2 and single-worker FP64 LU on Apple M4
+
+Packed triangular, symmetric and Hermitian matrix-vector routines now take a slice of each stored row. Transposed triangular operations process four rows together, and real symmetric multiply reuses the existing fused update. The native configuration uses the same portable SIMD kernels for these Level 2 operations.
+
+Median routine latency in microseconds for the order-1,024 supplemental fixtures. Each build ran in two fresh processes per worker cap with three timing rounds per case against the pinned OpenBLAS VORTEXM4 library. [Packed timing pairs](target/m4-next.slByFV/rows-verified/runs.csv)
+
+| Worker cap | Routine | OpenBLAS | Rust portable before → after | Rust with SME enabled |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | DTPMV | 66.73 | 851.02 → 56.24 | 56.31 |
+| 1 | DTPSV | 74.25 | 854.37 → 70.94 | 70.87 |
+| 1 | DTPSV transposed, lower, unit | 71.20 | 722.27 → 54.10 | 54.10 |
+| 1 | DSPMV upper | 121.00 | 882.43 → 74.08 | 72.89 |
+| 1 | DSPMV lower | 117.96 | 720.43 → 72.72 | 73.71 |
+| 1 | ZHPMV lower | 357.61 | 902.81 → 467.13 | 465.26 |
+| 1 | DSYMV dense control | 58.76 | 69.57 → 83.15 | 77.83 |
+| 2 | DTPMV | 36.50 | 849.90 → 56.51 | 56.47 |
+| 2 | DTPSV | 74.58 | 852.11 → 71.76 | 71.78 |
+| 2 | DTPSV transposed, lower, unit | 72.54 | 722.26 → 56.12 | 56.18 |
+| 2 | DSPMV upper | 121.97 | 915.84 → 73.43 | 75.17 |
+| 2 | DSPMV lower | 118.73 | 727.17 → 73.60 | 75.48 |
+| 2 | ZHPMV lower | 188.96 | 930.68 → 464.62 | 464.48 |
+| 2 | DSYMV dense control | 31.56 | 69.42 → 81.41 | 80.62 |
+| 4 | DTPMV | 26.53 | 864.05 → 57.87 | 56.40 |
+| 4 | DTPSV | 74.76 | 851.91 → 71.58 | 72.41 |
+| 4 | DTPSV transposed, lower, unit | 74.28 | 749.94 → 57.84 | 58.79 |
+| 4 | DSPMV upper | 120.99 | 881.74 → 72.39 | 72.89 |
+| 4 | DSPMV lower | 118.88 | 725.78 → 73.87 | 75.98 |
+| 4 | ZHPMV lower | 111.92 | 993.01 → 505.64 | 500.16 |
+| 4 | DSYMV dense control | 26.61 | 78.11 → 85.23 | 85.21 |
+| 8 | DTPMV | 38.43 | 851.98 → 56.25 | 56.39 |
+| 8 | DTPSV | 74.59 | 852.70 → 71.40 | 72.33 |
+| 8 | DTPSV transposed, lower, unit | 73.83 | 724.69 → 57.24 | 56.87 |
+| 8 | DSPMV upper | 121.37 | 913.49 → 75.28 | 74.15 |
+| 8 | DSPMV lower | 118.22 | 725.25 → 73.98 | 75.08 |
+| 8 | ZHPMV lower | 116.84 | 949.53 → 486.15 | 483.46 |
+| 8 | DSYMV dense control | 38.94 | 72.31 → 81.27 | 80.45 |
+
+The isolated one-worker dense DSYMV control also measured a slowdown from 70.09 to 77.24 µs. The dense kernel source was restored before this retest. [Baseline control](target/m4-next.slByFV/dense-control-0-before/summary.csv) · [Current control](target/m4-next.slByFV/dense-control-1-after/summary.csv)
+
+At one worker, portable FP64 LU on AArch64 NEON uses 128-column panels from order 1,024. The SME path uses 512-column outer panels from order 1,536. Both changes reduce the number of trailing updates. The wider SME tile and alternate loop order produced mixed results, as did the standalone narrow TRSM prototype. [Native LU screen](target/m4-next.slByFV/lu-screen/comparison.csv) · [Portable LU screen](target/m4-next.slByFV/portable-lu-screen/comparison.csv) · [TRSM screen](target/m4-next.slByFV/trsm/comparison.csv)
+
+Median one-worker LU latency in milliseconds. The baseline and the panel-width trial ran in alternating process order. The rerun validates the shipping configuration at all four caps. [SME paired runs](target/m4-next.slByFV/lu-final/runs.csv) · [Portable paired runs](target/m4-next.slByFV/portable-lu-final/runs.csv) · [Shipping 4,000-square LU](target/m4-next.slByFV/shipping-4000/comparison.csv)
+
+| Order | OpenBLAS | Rust portable before → serial panel trial | Rust SME before → serial panel trial |
+| ---: | ---: | ---: | ---: |
+| 2000 | 21.20 | 142.91 → 139.96 | 23.20 → 22.85 |
+| 4000 | 137.19 | 1219.21 → 1080.55 | 153.31 → 151.55 |
+
+Shipping Intel oneMKL workload timings at order 2,000, in milliseconds. The benchmark uses the column-major OpenBLAS LAPACK calls and row-major Rust calls. Metal runs SGEMM on the GPU and uses the selected native CPU kernels for the other fixtures. [Matched timing runs](target/m4-next.slByFV/shipping/runs.csv)
+
+| Worker cap | Routine | OpenBLAS | Rust portable | Rust SME | Rust Metal |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | SGEMM | 9.81 | 148.49 | 9.99 | **8.41** |
+| 1 | DGEMM | **35.82** | 296.52 | 36.68 | 36.50 |
+| 1 | LU | **21.09** | 138.82 | 22.63 | 22.72 |
+| 1 | Cholesky | 9.97 | 72.80 | **8.79** | 8.90 |
+| 1 | QR | 57.67 | 360.56 | **50.25** | 50.33 |
+| 2 | SGEMM | 9.75 | 76.24 | 10.05 | **7.99** |
+| 2 | DGEMM | 35.48 | 152.80 | 34.01 | **33.65** |
+| 2 | LU | **21.27** | 84.60 | 23.57 | 22.93 |
+| 2 | Cholesky | 9.93 | 55.43 | 8.89 | **8.89** |
+| 2 | QR | 62.44 | 183.03 | **50.09** | 50.12 |
+| 4 | SGEMM | 9.66 | 45.26 | 10.40 | **8.05** |
+| 4 | DGEMM | 36.47 | 90.53 | 35.29 | **35.01** |
+| 4 | LU | **20.98** | 59.22 | 23.26 | 23.46 |
+| 4 | Cholesky | 10.05 | 52.26 | 9.07 | **9.01** |
+| 4 | QR | 62.87 | 139.72 | **51.25** | 51.44 |
+| 8 | SGEMM | 10.09 | 36.24 | 9.28 | **8.26** |
+| 8 | DGEMM | 36.73 | 72.73 | 33.69 | **33.59** |
+| 8 | LU | **20.86** | 55.47 | 23.05 | 22.75 |
+| 8 | Cholesky | 10.03 | 52.00 | **8.96** | 9.00 |
+| 8 | QR | 63.29 | 124.81 | **51.09** | 52.09 |
+
+The default and accelerated release suites passed, including the packed triangle tile-tail checks and the odd-order padded LU checks.
+
 ## Vectorized pivot panels for FP64 LU on Apple M4
 
 The accelerated FP64 LU path now packs eligible 32-column pivot panels by column in reusable scratch. NEON performs the pivot scan, applies the first maximum, and updates four destination columns using the same loaded multipliers. The final transpose writes both the matrix panel and the packed input for the trailing update. The checked backend entry point bounds every strided and packed access. Existing blocked LAPACK tests cover padded rectangles, cross-panel pivots, subnormal pivots, and singularity reporting. [Pivot panel implementation](backends/sme/factor_f64.c)

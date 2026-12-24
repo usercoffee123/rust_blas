@@ -97,7 +97,7 @@ fn cholesky_reports_global_failure_index_and_preserves_rhs() {
 
 #[test]
 fn packed_lu_panel_handles_odd_order_padding_and_pivots() {
-    for n in [1000, 1024, 1025] {
+    for n in [1000, 1024, 1025, 1537] {
         for padding in [0, 7] {
             let stride = n + padding;
             let mut data = vec![123.; n * stride];

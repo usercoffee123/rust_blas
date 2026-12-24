@@ -10,9 +10,11 @@ use super::{
 };
 
 const BLOCK: usize = 64;
+const PORTABLE_SERIAL_BLOCK: usize = 128;
 const NATIVE_INNER_BLOCK: usize = 32;
 const NATIVE_OUTER_BLOCK: usize = 256;
 const LARGE_NATIVE_OUTER_BLOCK: usize = 384;
+const LARGE_SERIAL_NATIVE_OUTER_BLOCK: usize = 512;
 
 /// Factors a general `m × n` matrix in place using partial row pivoting.
 ///
@@ -42,9 +44,15 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     let mut fallback = None;
     let gemm = gemm_or_default(gemm, &mut fallback);
     let native = depth >= 8 * BLOCK && T::TILED_TRIANGULAR_LEFT && gemm.has_f64_sme();
+    #[cfg(feature = "threading")]
+    let serial = gemm.num_threads().get() == 1;
+    #[cfg(not(feature = "threading"))]
+    let serial = true;
     // Deeper updates reduce traffic through a large trailing matrix. Keep
     // the inner pivot panels narrow so their searches and updates stay local.
-    let outer_block = if depth >= 8 * LARGE_NATIVE_OUTER_BLOCK {
+    let outer_block = if serial && depth >= 3 * LARGE_SERIAL_NATIVE_OUTER_BLOCK {
+        LARGE_SERIAL_NATIVE_OUTER_BLOCK
+    } else if depth >= 8 * LARGE_NATIVE_OUTER_BLOCK {
         LARGE_NATIVE_OUTER_BLOCK
     } else {
         NATIVE_OUTER_BLOCK
@@ -55,7 +63,19 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
         && a.rows()
             .checked_mul(NATIVE_INNER_BLOCK)
             .is_some_and(|count| resize_workspace(&mut inner, count, T::zero()).is_ok());
-    let mut block = if native { NATIVE_INNER_BLOCK } else { BLOCK };
+    // Wider portable panels amortize the serial GEMM updates. Worker pools
+    // benefit from keeping the pivot panel short and parallelizing more work.
+    let mut block = if native {
+        NATIVE_INNER_BLOCK
+    } else if serial
+        && cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+        && T::TILED_TRIANGULAR_LEFT
+        && depth >= 16 * BLOCK
+    {
+        PORTABLE_SERIAL_BLOCK
+    } else {
+        BLOCK
+    };
     if use_wide_panel {
         if a.rows()
             .checked_mul(outer_block)

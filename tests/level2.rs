@@ -320,8 +320,11 @@ fn transposed_dense_triangular_tiles_match_packed_storage() {
                     close(&[u.re, u.im], &[v.re, v.im]);
                 }
                 trsv(triangle, trans, diag, a, &mut actual).unwrap();
-                for (u, v) in actual.iter().zip(&original) {
-                    close(&[u.re, u.im], &[v.re, v.im]);
+                tpsv(triangle, trans, diag, &packed, n, &mut expected).unwrap();
+                for result in [&actual, &expected] {
+                    for (u, v) in result.iter().zip(&original) {
+                        close(&[u.re, u.im], &[v.re, v.im]);
+                    }
                 }
             }
         }
@@ -698,29 +701,39 @@ fn transposed_f32_tiles_handle_padded_rows_and_both_tails() {
 }
 
 #[test]
-fn dense_symv_tiles_and_tails_do_not_read_unstored_data() {
+fn symmetric_tiles_and_tails_match_for_dense_and_packed_storage() {
     for n in [16, 17, 23, 32, 35] {
         let stride = n + 3;
         let x: Vec<_> = (0..n).map(|i| (i % 7) as f64 - 3.).collect();
         let val = |i: usize, j: usize| ((i.min(j) * 3 + i.max(j) * 5) % 13) as f64 - 6.;
         for triangle in [U, L] {
             let mut data = vec![f64::NAN; n * stride];
+            let mut packed = Vec::with_capacity(n * (n + 1) / 2);
             for i in 0..n {
                 for j in 0..n {
                     if (triangle == U && j >= i) || (triangle == L && j <= i) {
-                        data[i * stride + j] = val(i, j);
+                        let entry = val(i, j);
+                        data[i * stride + j] = entry;
+                        packed.push(entry);
                     }
                 }
             }
             let data32: Vec<_> = data.iter().map(|&v| v as f32).collect();
+            let packed32: Vec<_> = packed.iter().map(|&v| v as f32).collect();
             let x32: Vec<_> = x.iter().map(|&v| v as f32).collect();
             for (beta, initial) in [(0., f64::NAN), (-0.5, 4.)] {
                 let mut y = vec![initial; n];
                 let mut y32 = vec![initial as f32; n];
+                let mut py = y.clone();
+                let mut py32 = y32.clone();
                 let a = MatrixRef::with_stride(&data, n, n, stride).unwrap();
                 let a32 = MatrixRef::with_stride(&data32, n, n, stride).unwrap();
                 symv(triangle, 0.5, a, &x, beta, &mut y).unwrap();
                 symv(triangle, 0.5, a32, &x32, beta as f32, &mut y32).unwrap();
+                spmv(triangle, 0.5, &packed, n, &x, beta, &mut py).unwrap();
+                spmv(triangle, 0.5, &packed32, n, &x32, beta as f32, &mut py32).unwrap();
+                assert_eq!(py, y);
+                assert_eq!(py32, y32);
                 for i in 0..n {
                     let scaled = if beta == 0. { 0. } else { beta * initial };
                     let expected = scaled

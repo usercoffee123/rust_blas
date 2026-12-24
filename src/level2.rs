@@ -366,6 +366,20 @@ fn packed_index(i: usize, j: usize, n: usize, total: usize, triangle: Triangle) 
     }
 }
 
+#[inline]
+fn packed_row<T>(
+    data: &[T],
+    n: usize,
+    total: usize,
+    triangle: Triangle,
+    i: usize,
+) -> (&[T], usize) {
+    let first_column = if upper(triangle) { i } else { 0 };
+    let width = if upper(triangle) { n - i } else { i + 1 };
+    let offset = packed_index(i, first_column, n, total, triangle);
+    (&data[offset..offset + width], first_column)
+}
+
 enum Stored<'a, T> {
     Dense(MatrixRef<'a, T>),
     Banded {
