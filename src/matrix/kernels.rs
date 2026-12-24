@@ -72,6 +72,16 @@ pub trait Scalar: Sized {
         false
     }
     #[cfg(feature = "sme2-gemm")]
+    fn workspace_narrow_solve(
+        _workspace: &mut GemmWorkspace,
+        _a: MatrixRef<'_, Self>,
+        _diagonal: crate::Diagonal,
+        _b: &mut MatrixMut<'_, Self>,
+        _upper: bool,
+    ) -> bool {
+        false
+    }
+    #[cfg(feature = "sme2-gemm")]
     fn workspace_lower_solve(
         _workspace: &mut GemmWorkspace,
         _a: MatrixRef<'_, Self>,
@@ -197,13 +207,7 @@ impl Scalar for f32 {
         if options == GemmOptions::default() {
             workspace.overwrite_f32_checked(size, a, b, out)
         } else {
-            #[cfg(feature = "sme")]
-            return workspace.multiply_f32_checked(size, a, b, out, options);
-            #[cfg(not(feature = "sme"))]
-            {
-                gemm_checked(size, a, b, out, options);
-                GemmBackend::Portable
-            }
+            workspace.multiply_f32_checked(size, a, b, out, options)
         }
     }
 
@@ -272,6 +276,17 @@ impl Scalar for f64 {
         trailing: &mut MatrixMut<'_, Self>,
     ) -> bool {
         workspace.try_lu_packed(diagonal, left, upper, trailing)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_narrow_solve(
+        workspace: &mut GemmWorkspace,
+        a: MatrixRef<'_, Self>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, Self>,
+        upper: bool,
+    ) -> bool {
+        workspace.try_d_narrow_solve(a, diagonal, b, upper)
     }
 
     #[cfg(feature = "sme2-gemm")]

@@ -87,6 +87,19 @@ impl GemmWorkspace {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_d_narrow_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+        upper: bool,
+    ) -> bool {
+        self.sme
+            .as_mut()
+            .is_some_and(|sme| sme.try_narrow_solve(a, diagonal, b, upper))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_d_lower_solve(
         &mut self,
         a: MatrixRef<'_, f64>,
@@ -124,6 +137,13 @@ impl GemmWorkspace {
         let k = left.cols();
         if !sme.has_f64_sme() || m < 64 || n < 128 || !(32..=512).contains(&k) {
             return false;
+        }
+        #[cfg(feature = "threading")]
+        let serial = self.parallel.is_none();
+        #[cfg(not(feature = "threading"))]
+        let serial = true;
+        if serial && self.backend.is_none() && !SmeGemm::lu_upper_fits(n, k) {
+            return sme.try_lu_update_strips(diagonal, left, upper, trailing);
         }
         let size = GemmSize { m, n, k };
         // A configured pool uses packed U for updates that split across workers.
@@ -297,25 +317,41 @@ impl GemmWorkspace {
         GemmBackend::Portable
     }
 
-    #[cfg(feature = "sme")]
     pub(crate) fn multiply_f32_checked(
         &mut self,
         size: GemmSize,
         a: MatrixRef<'_, f32>,
         b: MatrixRef<'_, f32>,
-        mut out: MatrixMut<'_, f32>,
+        out: MatrixMut<'_, f32>,
         options: GemmOptions<f32>,
     ) -> GemmBackend {
-        if self.sme.as_mut().is_some_and(|sme| {
-            sme.gemm_f32(GemmCall {
-                size,
-                a,
-                b,
-                out: out.reborrow(),
-                options,
-            })
-        }) {
-            return GemmBackend::Sme;
+        #[cfg(feature = "sme")]
+        let out = {
+            let mut out = out;
+            if self.sme.as_mut().is_some_and(|sme| {
+                sme.gemm_f32(GemmCall {
+                    size,
+                    a,
+                    b,
+                    out: out.reborrow(),
+                    options,
+                })
+            }) {
+                return GemmBackend::Sme;
+            }
+            out
+        };
+        #[cfg(feature = "threading")]
+        if let Some(pool) = &mut self.parallel {
+            let plan = RowPlan::portable(size, pool.workers.len());
+            if plan.workers > 1 && options.alpha != 0. {
+                // The native backend already had the whole product. These
+                // jobs only apply the portable kernel to disjoint outputs.
+                return pool.run(a, b, out, options, plan, |_, a, b, out, options| {
+                    gemm_checked(size.with_rows(out.rows()), a, b, out, options);
+                    GemmBackend::Portable
+                });
+            }
         }
         gemm_checked(size, a, b, out, options);
         GemmBackend::Portable

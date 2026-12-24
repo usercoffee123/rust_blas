@@ -88,34 +88,54 @@ static inline __attribute__((always_inline)) void update_tile(
     }
 }
 
-// Pack the row panels once and reuse each column panel for all lower tiles.
+static inline void pack_syrk_columns(size_t n, size_t k, size_t j,
+                                     const double *left, double *right)
+    __arm_streaming {
+    const svbool_t all = svptrue_b64();
+    const size_t cols = n - j < 64 ? n - j : 64;
+    if (cols < 64)
+        for (size_t p = 0; p < k * 64; ++p)
+            right[p] = 0.;
+    // Interleave the existing packed rows to form this column panel.
+    for (size_t col = 0; col < cols; col += 8) {
+        const double *packed = left + (j + col) * k;
+        for (size_t p = 0; p < k; ++p)
+            svst1_f64(all, right + p * 64 + col, svld1_f64(all, packed + p * 8));
+    }
+}
+
+// Pack the rows once and reuse adjacent column panels over blocks of C.
 // Initialize ZA from C so the subtract accumulates directly into its triangle.
 __arm_new("za") __arm_locally_streaming
 int blas_sme2_dsyrk_lower_subtract(size_t n, size_t k, const double *a,
                                  size_t lda, double *c, size_t ldc,
-                                 double *left, double *right) {
+                                 double *left, double *right,
+                                 size_t right_columns) {
     if (svcntsd() != 8) return 0;
-    const svbool_t all = svptrue_b64();
     for (size_t i = 0; i < n; i += 8) {
         const size_t rows = n - i < 8 ? n - i : 8;
         pack_rows(a + i * lda, lda, rows, k, 8, left + i * k);
     }
-    for (size_t j = 0; j < n; j += 64) {
-        const size_t cols = n - j < 64 ? n - j : 64;
-        if (cols < 64)
-            for (size_t p = 0; p < k * 64; ++p)
-                right[p] = 0.;
-        // Interleave the existing packed rows to form this column panel.
-        for (size_t i = 0; i < cols; i += 8) {
-            const double *packed = left + (j + i) * k;
-            for (size_t p = 0; p < k; ++p)
-                svst1_f64(all, right + p * 64 + i, svld1_f64(all, packed + p * 8));
+    // Visit adjacent output columns while a row block's translations and
+    // packed input rows are still hot. One column panel needs only one pass.
+    const size_t row_block = right_columns == 64 ? n : 64;
+    for (size_t first = 0; first < n; first += right_columns) {
+        const size_t end = n - first < right_columns ? n : first + right_columns;
+        for (size_t j = first; j < end; j += 64)
+            pack_syrk_columns(n, k, j, left, right + (j - first) * k);
+        for (size_t row = first; row < n; row += row_block) {
+            const size_t row_end = n - row < row_block ? n : row + row_block;
+            const size_t col_end = end < row_end ? end : row_end;
+            for (size_t j = first; j < col_end; j += 64) {
+                const double *b = right + (j - first) * k;
+                const size_t diag_end = row_end - j < 64 ? row_end : j + 64;
+                size_t i = row > j ? row : j;
+                for (; i < diag_end; i += 8)
+                    update_tile(i, j, n, k, left + i * k, b, ldc, c, 1);
+                for (; i < row_end; i += 8)
+                    update_tile(i, j, n, k, left + i * k, b, ldc, c, 0);
+            }
         }
-        const size_t diag_end = n - j < 64 ? n : j + 64;
-        for (size_t i = j; i < diag_end; i += 8)
-            update_tile(i, j, n, k, left + i * k, right, ldc, c, 1);
-        for (size_t i = diag_end; i < n; i += 8)
-            update_tile(i, j, n, k, left + i * k, right, ldc, c, 0);
     }
     return 1;
 }
@@ -215,6 +235,100 @@ int blas_sme2_dtrsm_lower(size_t m, size_t n, const double *a, size_t lda,
         }
     }
     return 1;
+}
+
+// Keep the solved RHS in its row-major view. Each ZA tile updates eight
+// destination rows using one eight-column slice.
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_dtrsm_narrow(size_t m, size_t n, const double *a, size_t lda,
+                          double *b, size_t ldb, double *left,
+                          int unit, int upper) {
+    if (svcntsd() != 8) return 0;
+    if (!unit) {
+        for (size_t i = 0; i < m; ++i) {
+            const double diag = fabs(a[i * lda + i]);
+            if (!(diag >= DBL_MIN && diag <= 1. / DBL_MIN))
+                return 0;
+        }
+    }
+    const svbool_t all = svptrue_b64();
+    const svcount_t vectors = svptrue_c64();
+    const svbool_t right = svwhilelt_b64_u64(8, n);
+    for (size_t first = 0; first < m; first += 8) {
+        const size_t rows = m - first < 8 ? m - first : 8;
+        const size_t i = upper ? m - first - rows : first;
+        const size_t peer = upper ? i + rows : 0;
+        const svbool_t height = svwhilelt_b64_u64(0, rows);
+        const double *panel = a + i * lda;
+        pack_rows(panel + peer, lda, rows, first, 8, left);
+        for (size_t r = 0; r < rows; ++r) {
+            const double *rhs = b + (i + r) * ldb;
+            svld1_hor_za64(0, r, all, rhs);
+            svld1_hor_za64(1, r, right, rhs + 8);
+        }
+        // Separate odd and even depth steps into independent accumulators.
+        svzero_mask_za(12);
+        for (size_t p = 0; p < first; p += 2) {
+            const svfloat64x2_t weights = svld1_f64_x2(vectors, left + p * 8);
+            const double *even = b + (peer + p) * ldb;
+            const double *odd = even + ldb;
+            svmops_za64_f64_m(0, height, all, svget2_f64(weights, 0), svld1_f64(all, even));
+            svmops_za64_f64_m(1, height, right, svget2_f64(weights, 0), svld1_f64(right, even + 8));
+            svmops_za64_f64_m(2, height, all, svget2_f64(weights, 1), svld1_f64(all, odd));
+            svmops_za64_f64_m(3, height, right, svget2_f64(weights, 1), svld1_f64(right, odd + 8));
+        }
+        for (size_t k = 0; k < rows; ++k) {
+            const size_t r = upper ? rows - k - 1 : k;
+            const size_t diagonal = i + r;
+            double *rhs = b + diagonal * ldb;
+            const svfloat64_t x = svread_hor_za64_f64_m(svdup_f64(0.), all, 0, r);
+            const svfloat64_t y = svread_hor_za64_f64_m(svdup_f64(0.), right, 1, r);
+            const svfloat64_t xodd = svread_hor_za64_f64_m(svdup_f64(0.), all, 2, r);
+            const svfloat64_t yodd = svread_hor_za64_f64_m(svdup_f64(0.), right, 3, r);
+            const double inv = unit ? 1. : 1. / a[diagonal * lda + diagonal];
+            const svfloat64_t xsol = svmul_n_f64_x(all, svadd_f64_x(all, x, xodd), inv);
+            const svfloat64_t ysol = svmul_n_f64_x(right, svadd_f64_x(right, y, yodd), inv);
+            svst1_f64(all, rhs, xsol);
+            svst1_f64(right, rhs + 8, ysol);
+            if (k + 1 < rows) {
+                double local[8];
+                const size_t begin = upper ? 0 : r + 1;
+                const size_t end = upper ? r : rows;
+                for (size_t q = begin; q < end; ++q)
+                    local[q] = panel[q * lda + diagonal];
+                const svbool_t mask = svand_b_z(all,
+                    svcmpge_n_u64(height, svindex_u64(0, 1), begin),
+                    svcmplt_n_u64(height, svindex_u64(0, 1), end));
+                const svfloat64_t weights = svld1_f64(mask, local);
+                svmops_za64_f64_m(0, mask, all, weights, xsol);
+                svmops_za64_f64_m(1, mask, right, weights, ysol);
+            }
+        }
+    }
+    return 1;
+}
+
+// The LU strip driver reuses the triangular diagonal for every strip.
+void blas_sme2_lu_pack_diagonal(size_t k, const double *a, size_t lda,
+                                double *packed) __arm_streaming __arm_inout("za") {
+    for (size_t i = 0; i < k; i += 8) {
+        const size_t rows = k - i < 8 ? k - i : 8;
+        pack_rows(a + i * lda, lda, rows, i + rows, 8, packed + i * k);
+    }
+}
+
+void blas_sme2_lu_solve_strip(size_t k, size_t n, double *u, size_t ldu,
+                               const double *diagonal, double *right)
+    __arm_streaming __arm_inout("za") {
+    const double unit[] = {1., 1., 1., 1., 1., 1., 1., 1.};
+    for (size_t j = 0; j < n; j += 64) {
+        const size_t cols = n - j < 64 ? n - j : 64;
+        for (size_t i = 0; i < k; i += 8) {
+            const size_t rows = k - i < 8 ? k - i : 8;
+            lower_solve_tile(rows, cols, i, diagonal + i * k, unit, u + i * ldu + j,
+                             ldu, right + j * k, 0);
+        }
+    }
 }
 
 // Copy two source rows at a time through a 2-by-2 vector transpose.

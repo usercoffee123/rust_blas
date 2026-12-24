@@ -28,6 +28,56 @@ fn f32_parallel_workspace_reuses_pool_and_accepts_uneven_rows() {
 }
 
 #[test]
+fn f32_parallel_applies_beta_once_to_padded_output() {
+    let (m, n, k) = (259, 137, 251);
+    let (lda, ldb, ldc) = (m + 1, n + 2, n + 3);
+    let a: Vec<_> = (0..(k - 1) * lda + m)
+        .map(|i| (i % 11) as f32 - 5.)
+        .collect();
+    let b: Vec<_> = (0..(k - 1) * ldb + n)
+        .map(|i| (i % 13) as f32 - 6.)
+        .collect();
+    let a = MatrixRef::with_stride(&a, k, m, lda).unwrap();
+    let b = MatrixRef::with_stride(&b, k, n, ldb).unwrap();
+    let options = GemmOptions {
+        alpha: 1.5,
+        beta: -0.5,
+        op_a: Transpose::Transpose,
+        op_b: Transpose::None,
+    };
+    let mut expected = vec![3.; (m - 1) * ldc + n];
+    let mut actual = expected.clone();
+    let mut workspace = GemmWorkspace::portable();
+    workspace
+        .set_num_threads(NonZeroUsize::new(4).unwrap())
+        .unwrap();
+    // Accumulate twice into identical initial values, including row padding.
+    for _ in 0..2 {
+        a.mul_mat_into_with(
+            b,
+            MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
+            options,
+        )
+        .unwrap();
+        assert_eq!(
+            workspace
+                .mul_mat_into_with(
+                    a,
+                    b,
+                    MatrixMut::with_stride(&mut actual, m, n, ldc).unwrap(),
+                    options,
+                )
+                .unwrap(),
+            GemmBackend::Portable
+        );
+    }
+    assert_eq!(actual, expected);
+    assert!(actual
+        .chunks(ldc)
+        .all(|row| row[n..].iter().all(|&x| x == 3.)));
+}
+
+#[test]
 fn f64_parallel_handles_transposed_padded_views_and_beta() {
     let (m, n, k) = (259, 137, 251);
     let (lda, ldb, ldc) = (m + 1, k + 2, n + 3);

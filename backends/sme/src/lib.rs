@@ -155,6 +155,17 @@ extern "C" {
         panel: *mut f64,
         pivots: *mut usize,
     ) -> usize;
+    fn blas_sme2_dtrsm_narrow(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        b: *mut f64,
+        ldb: usize,
+        left: *mut f64,
+        unit: std::ffi::c_int,
+        upper: std::ffi::c_int,
+    ) -> std::ffi::c_int;
     fn blas_sme2_dtrsm_lower(
         m: usize,
         n: usize,
@@ -183,6 +194,24 @@ extern "C" {
         row_block: usize,
         col_block: usize,
     ) -> std::ffi::c_int;
+    fn blas_sme2_lu_update_strips(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const f64,
+        lda: usize,
+        l: *const f64,
+        ldl: usize,
+        u: *mut f64,
+        ldu: usize,
+        c: *mut f64,
+        ldc: usize,
+        diagonal: *mut f64,
+        left: *mut f64,
+        right: *mut f64,
+        row_block: usize,
+        strip_cols: usize,
+    ) -> std::ffi::c_int;
     fn blas_sme2_dsyrk_lower_subtract(
         n: usize,
         k: usize,
@@ -192,6 +221,7 @@ extern "C" {
         ldc: usize,
         left: *mut f64,
         right: *mut f64,
+        right_columns: usize,
     ) -> std::ffi::c_int;
     fn blas_rust_ssyrk(
         n: usize,
@@ -796,6 +826,53 @@ impl Sme {
         None
     }
 
+    /// Solves a triangular system with 9 to 16 right-hand sides in place.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dtrsm_narrow(
+        &self,
+        m: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        b: &mut [f64],
+        ldb: usize,
+        left: &mut [f64],
+        unit: bool,
+        upper: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        if m == 0 || !(9..=16).contains(&n) || !self.dgemm {
+            return Ok(false);
+        }
+        if !matrix_fits(m, m, lda, a.len())
+            || !matrix_fits(m, n, ldb, b.len())
+            || m.checked_mul(8).is_none_or(|len| len > left.len())
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: Both matrix views fit their backing slices, including live
+        // elements of partial tiles, and scratch is disjoint from both views.
+        return Ok(unsafe {
+            blas_sme2_dtrsm_narrow(
+                m,
+                n,
+                a.as_ptr(),
+                lda,
+                b.as_mut_ptr(),
+                ldb,
+                left.as_mut_ptr(),
+                unit.into(),
+                upper.into(),
+            )
+        } != 0);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (unit, upper);
+            Ok(false)
+        }
+    }
+
     /// Solves a lower triangular FP64 system in place.
     #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
@@ -901,6 +978,69 @@ impl Sme {
         rows.min(F64_BLOCK_ROWS).checked_mul(depth)
     }
 
+    /// Completes an LU unit-lower solve and its update in bounded column strips.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_lu_update_strips(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f64],
+        lda: usize,
+        l: &[f64],
+        ldl: usize,
+        u: &mut [f64],
+        ldu: usize,
+        c: &mut [f64],
+        ldc: usize,
+        diagonal: &mut [f64],
+        left: &mut [f64],
+        right: &mut [f64],
+        strip_cols: usize,
+    ) -> Result<bool, ShapeMismatch> {
+        if m < 64 || n == 0 || !(32..=512).contains(&k) || !self.dgemm {
+            return Ok(false);
+        }
+        if strip_cols == 0
+            || strip_cols % 64 != 0
+            || !matrix_fits(k, k, lda, a.len())
+            || !matrix_fits(m, k, ldl, l.len())
+            || !matrix_fits(k, n, ldu, u.len())
+            || !matrix_fits(m, n, ldc, c.len())
+            || diagonal.len() < k.div_ceil(8) * 8 * k
+            || left.len() < Self::packed_lu_left_len(m, k).ok_or(ShapeMismatch)?
+            || right.len() < Self::packed_lu_rhs_len(n.min(strip_cols), k).ok_or(ShapeMismatch)?
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: All strided operands and bounded packing buffers have been
+        // checked. Mutable views and scratch are disjoint.
+        return Ok(unsafe {
+            blas_sme2_lu_update_strips(
+                m,
+                n,
+                k,
+                a.as_ptr(),
+                lda,
+                l.as_ptr(),
+                ldl,
+                u.as_mut_ptr(),
+                ldu,
+                c.as_mut_ptr(),
+                ldc,
+                diagonal.as_mut_ptr(),
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                F64_BLOCK_ROWS,
+                strip_cols,
+            ) != 0
+        });
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Ok(false)
+    }
+
     /// Subtracts a product using the packed RHS from the LU triangular solve.
     /// The solved strided RHS supplies the remainder tiles.
     #[cfg(feature = "sme2-gemm")]
@@ -955,6 +1095,8 @@ impl Sme {
     }
 
     /// Subtracts `A A^T` from the stored lower triangle of `C`.
+    /// `right` must hold at least `64 * k` elements. Up to eight such panels
+    /// can be used to reuse packed input rows and output pages.
     #[cfg(feature = "sme2-gemm")]
     #[allow(clippy::too_many_arguments)]
     pub fn try_dsyrk_lower_subtract(
@@ -983,9 +1125,10 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: The checked spans and packed lengths cover all accesses.
+        // SAFETY: The checked spans and complete right panels cover all accesses.
         // Writable storage is exclusively borrowed and the OS enabled FP64 ZA.
         return Ok(unsafe {
+            let right_columns = (right.len() / k / 64).min(8) * 64;
             blas_sme2_dsyrk_lower_subtract(
                 n,
                 k,
@@ -995,6 +1138,7 @@ impl Sme {
                 ldc,
                 left.as_mut_ptr(),
                 right.as_mut_ptr(),
+                right_columns,
             )
         } != 0);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -1870,4 +2014,68 @@ pub struct PackedA<'a> {
     m: usize,
     k: usize,
     data: &'a [f32],
+}
+
+#[cfg(all(test, feature = "sme2-gemm"))]
+mod tests {
+    use super::Sme;
+
+    #[test]
+    fn dsyrk_grouped_panels_preserve_the_upper_triangle_and_padding() {
+        let Some(sme) = Sme::detect() else { return };
+        if !sme.grouped || !sme.supports_f64_gemm() {
+            return;
+        }
+
+        let (n, k) = (541_usize, 75_usize);
+        let (lda, ldc) = (k + 5, n + 3);
+        let row_weight = |i: usize| (i % 13) as f64 - 6.;
+        let depth_weight = |p: usize| (p % 7) as f64 - 3.;
+        let depth_norm: f64 = (0..k).map(|p| depth_weight(p).powi(2)).sum();
+        let mut a = vec![f64::NAN; (n - 1) * lda + k];
+        for (i, row) in a.chunks_mut(lda).enumerate() {
+            for (p, value) in row[..k].iter_mut().enumerate() {
+                *value = row_weight(i) * depth_weight(p);
+            }
+        }
+
+        let sentinel = 3.25;
+        let mut c = vec![sentinel; (n - 1) * ldc + n];
+        let mut left = vec![0.; n.next_multiple_of(8) * k];
+        let mut right = vec![0.; 512 * k];
+        assert!(sme
+            .try_dsyrk_lower_subtract(
+                n,
+                k,
+                &a,
+                lda,
+                &mut c,
+                ldc,
+                &mut left,
+                &mut right[..64 * k - 1]
+            )
+            .is_err());
+        assert!(c.iter().all(|&value| value == sentinel));
+        for width in [64, 512] {
+            c.fill(sentinel);
+            assert!(sme
+                .try_dsyrk_lower_subtract(
+                    n,
+                    k,
+                    &a,
+                    lda,
+                    &mut c,
+                    ldc,
+                    &mut left,
+                    &mut right[..width * k]
+                )
+                .unwrap());
+            for (i, row) in c.chunks(ldc).enumerate() {
+                for (j, &value) in row[..=i].iter().enumerate() {
+                    assert_eq!(value, sentinel - row_weight(i) * row_weight(j) * depth_norm);
+                }
+                assert!(row[i + 1..].iter().all(|&value| value == sentinel));
+            }
+        }
+    }
 }

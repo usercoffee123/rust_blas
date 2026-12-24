@@ -503,6 +503,37 @@ impl SmeGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_narrow_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+        upper: bool,
+    ) -> bool {
+        let (m, n) = b.shape();
+        let Some(left) = m.checked_mul(8) else {
+            return false;
+        };
+        if !self.has_f64_sme() || !grow(&mut self.a_f64, left) {
+            return false;
+        }
+        let ldb = b.row_stride();
+        self.sme
+            .try_dtrsm_narrow(
+                m,
+                n,
+                a.backing_slice(),
+                a.row_stride(),
+                b.backing_slice_mut(),
+                ldb,
+                &mut self.a_f64[..left],
+                diagonal == crate::Diagonal::Unit,
+                upper,
+            )
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_lower_solve(
         &mut self,
         a: MatrixRef<'_, f64>,
@@ -567,17 +598,69 @@ impl SmeGemm {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    fn bounded_lu_rhs_len(cols: usize, depth: usize) -> Option<usize> {
+        const MAX_PACKED_ELEMENTS: usize = 16 * 1024 * 1024 / size_of::<f64>();
+        Sme::packed_lu_rhs_len(cols, depth).filter(|&len| len <= MAX_PACKED_ELEMENTS)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn lu_upper_fits(cols: usize, depth: usize) -> bool {
+        Self::bounded_lu_rhs_len(cols, depth).is_some()
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_lu_update_strips(
+        &mut self,
+        diagonal: MatrixRef<'_, f64>,
+        left: MatrixRef<'_, f64>,
+        upper: &mut MatrixMut<'_, f64>,
+        trailing: &mut MatrixMut<'_, f64>,
+    ) -> bool {
+        const STRIP_COLS: usize = 2048;
+        let (m, n) = trailing.shape();
+        let k = left.cols();
+        let diagonal_len = k.div_ceil(8) * 8 * k;
+        let Some(left_len) = Sme::packed_lu_left_len(m, k) else {
+            return false;
+        };
+        let Some(right_len) = Self::bounded_lu_rhs_len(n.min(STRIP_COLS), k) else {
+            return false;
+        };
+        let ldu = upper.row_stride();
+        let ldc = trailing.row_stride();
+        grow(&mut self.product_f64, diagonal_len)
+            && grow(&mut self.a_f64, left_len)
+            && grow(&mut self.b_f64, right_len)
+            && self
+                .sme
+                .try_lu_update_strips(
+                    m,
+                    n,
+                    k,
+                    diagonal.backing_slice(),
+                    diagonal.row_stride(),
+                    left.backing_slice(),
+                    left.row_stride(),
+                    upper.backing_slice_mut(),
+                    ldu,
+                    trailing.backing_slice_mut(),
+                    ldc,
+                    &mut self.product_f64[..diagonal_len],
+                    &mut self.a_f64[..left_len],
+                    &mut self.b_f64[..right_len],
+                    STRIP_COLS,
+                )
+                .unwrap_or(false)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn solve_lu_upper_packed(
         &mut self,
         diagonal: MatrixRef<'_, f64>,
         upper: &mut MatrixMut<'_, f64>,
     ) -> Option<&[f64]> {
-        const MAX_PACKED_ELEMENTS: usize = 16 * 1024 * 1024 / size_of::<f64>();
         let (k, n) = upper.shape();
-        let rhs_len = Sme::packed_lu_rhs_len(n, k)?;
-        if rhs_len > MAX_PACKED_ELEMENTS {
-            return None;
-        }
+        let rhs_len = Self::bounded_lu_rhs_len(n, k)?;
         let diagonal_len = k.div_ceil(8) * 8 * k;
         let ldu = upper.row_stride();
         if !grow(&mut self.a_f64, diagonal_len)
@@ -676,23 +759,33 @@ impl SmeGemm {
             else {
                 return false;
             };
-            let right = 64 * k;
+            if !grow(&mut self.a_f64, left) {
+                return false;
+            }
+            let one_panel = 64 * k;
+            // Many row tiles reuse a slab, with at most 2 MiB of RHS scratch.
+            let slab = if n >= 2048 { 512 * k } else { one_panel };
+            let right = if grow(&mut self.b_f64, slab) {
+                slab
+            } else if slab > one_panel && grow(&mut self.b_f64, one_panel) {
+                one_panel
+            } else {
+                return false;
+            };
             let ldc = out.row_stride();
-            return grow(&mut self.a_f64, left)
-                && grow(&mut self.b_f64, right)
-                && self
-                    .sme
-                    .try_dsyrk_lower_subtract(
-                        n,
-                        k,
-                        a.backing_slice(),
-                        a.row_stride(),
-                        out.backing_slice_mut(),
-                        ldc,
-                        &mut self.a_f64[..left],
-                        &mut self.b_f64[..right],
-                    )
-                    .unwrap_or(false);
+            return self
+                .sme
+                .try_dsyrk_lower_subtract(
+                    n,
+                    k,
+                    a.backing_slice(),
+                    a.row_stride(),
+                    out.backing_slice_mut(),
+                    ldc,
+                    &mut self.a_f64[..left],
+                    &mut self.b_f64[..right],
+                )
+                .unwrap_or(false);
         }
         if !grow(&mut self.product_f64, n * n) {
             return false;

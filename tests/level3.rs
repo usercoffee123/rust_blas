@@ -1092,7 +1092,14 @@ fn left_triangular_adjoint_preserves_rhs_padding_and_ignores_unit_diagonal() {
 
 #[test]
 fn left_f64_triangular_tiles_preserve_rhs_padding_and_peer_order() {
-    for (rows, cols, row_padding) in [(7, 35, 3), (131, 73, 3), (129, 8, 0), (129, 8, 3)] {
+    for (rows, cols, row_padding) in [
+        (7, 35, 3),
+        (131, 73, 3),
+        (129, 8, 0),
+        (129, 8, 3),
+        (137, 16, 0),
+        (137, 16, 3),
+    ] {
         check_left_f64_triangular_tiles(rows, cols, cols + row_padding);
     }
 }
@@ -1164,15 +1171,28 @@ fn check_left_f64_triangular_tiles(rows: usize, cols: usize, stride: usize) {
 }
 
 #[test]
-fn workspace_32_rhs_triangular_solve_handles_odd_order_and_padding() {
-    let (n, rhs, stride) = (197, 32, 35);
+fn workspace_triangular_solve_handles_odd_order_and_padding() {
+    for (rhs, stride, alpha, op) in [
+        (32, 35, 2., N),
+        (9, 14, 1., N),
+        (16, 16, 1., N),
+        (16, 19, 1., N),
+        (16, 16, 2., N),
+        (16, 19, 1., T),
+    ] {
+        check_workspace_triangular_solve(rhs, stride, alpha, op);
+    }
+}
+
+fn check_workspace_triangular_solve(rhs: usize, stride: usize, alpha: f64, op: Transpose) {
+    let n = 197;
     for triangle in [Triangle::Upper, Triangle::Lower] {
         for diagonal in [Diagonal::Unit, Diagonal::NonUnit] {
-            let mut a = vec![f64::NAN; n * (n + 3)];
+            let mut a = vec![f64::NAN; (n - 1) * (n + 3) + n];
             for i in 0..n {
                 let row = &mut a[i * (n + 3)..][..n];
                 if diagonal == Diagonal::NonUnit {
-                    row[i] = 2.;
+                    row[i] = if i % 3 == 0 { -2. } else { 2. };
                 }
                 let range = if triangle == Triangle::Upper {
                     i + 1..n
@@ -1184,38 +1204,75 @@ fn workspace_32_rhs_triangular_solve_handles_odd_order_and_padding() {
                 }
             }
             let view = MatrixRef::with_stride(&a, n, n, n + 3).unwrap();
-            let mut expected = vec![123.; n * stride];
-            for (i, row) in expected.chunks_exact_mut(stride).enumerate() {
+            let mut expected = vec![123.; (n - 1) * stride + rhs];
+            for (i, row) in expected.chunks_mut(stride).enumerate() {
                 for (j, entry) in row[..rhs].iter_mut().enumerate() {
                     *entry = ((i * rhs + j) % 37) as f64 / 8.;
                 }
             }
             let mut output = expected.clone();
             trmm(
-                0.5,
+                1. / alpha,
                 view,
-                Transpose::None,
+                op,
                 Side::Left,
                 triangle,
                 diagonal,
                 MatrixMut::with_stride(&mut output, n, rhs, stride).unwrap(),
             )
             .unwrap();
-            blas_rust::GemmWorkspace::new()
+            let accelerated = blas_rust::GemmWorkspace::new()
                 .trsm(
-                    2.,
+                    alpha,
                     view,
-                    Transpose::None,
+                    op,
                     Side::Left,
                     triangle,
                     diagonal,
                     MatrixMut::with_stride(&mut output, n, rhs, stride).unwrap(),
                 )
                 .unwrap();
+            if (9..=16).contains(&rhs) {
+                #[cfg(feature = "sme2-gemm")]
+                let expected_acceleration = op == N
+                    && alpha == 1.
+                    && blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
+                #[cfg(not(feature = "sme2-gemm"))]
+                let expected_acceleration = false;
+                assert_eq!(accelerated, expected_acceleration);
+            }
             for (actual, expected) in output.iter().zip(expected) {
                 assert!((actual - expected).abs() < 1e-12);
             }
         }
+    }
+}
+
+#[cfg(feature = "sme2-gemm")]
+#[test]
+fn narrow_sme_triangular_solve_falls_back_for_extreme_diagonal() {
+    let (n, rhs) = (129, 16);
+    for diagonal in [f64::MIN_POSITIVE / 2., f64::MAX] {
+        let mut a = vec![0.; n * n];
+        for i in 0..n {
+            a[i * n + i] = if i == 0 { diagonal } else { 1. };
+        }
+        let mut b = vec![3.; n * rhs];
+        b[..rhs].fill(diagonal);
+        let used_sme = blas_rust::GemmWorkspace::new()
+            .trsm(
+                1.,
+                matrix(&a, n, n),
+                N,
+                Side::Left,
+                Triangle::Lower,
+                Diagonal::NonUnit,
+                output(&mut b, n, rhs),
+            )
+            .unwrap();
+        assert!(!used_sme);
+        assert_eq!(b[..rhs], [1.; 16]);
+        assert!(b[rhs..].iter().all(|&v| v == 3.));
     }
 }
 

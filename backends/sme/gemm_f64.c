@@ -294,13 +294,11 @@ void update_lu_rectangle(size_t rows, size_t first_col, size_t end_col, size_t k
         }
 }
 
-__arm_new("za") __arm_locally_streaming
-int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
-                                const double *a, size_t lda, const double *b, size_t ldb,
-                                double *c, size_t ldc, double *apack, const double *packed_rhs,
-                                size_t row_block, size_t col_block) {
-    if (svcntsd() != 8)
-        return 0;
+static void lu_subtract_packed(size_t m, size_t n, size_t k,
+                               const double *a, size_t lda, const double *b, size_t ldb,
+                               double *c, size_t ldc, double *apack, const double *packed_rhs,
+                               size_t row_block, size_t col_block)
+    __arm_streaming __arm_inout("za") {
     const size_t mw = m / 16 * 16;
     const size_t nw = n / 32 * 32;
     if (nw >= 2 * col_block && mw <= 2 * row_block) {
@@ -336,6 +334,42 @@ int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
     if (mw < m)
         fringe(m - mw, nw, k, -1., a + mw * lda, b, 1., c + mw * ldc, apack, NULL,
                lda, ldb, ldc, 0, 0);
+}
+
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_lu_subtract_packed(size_t m, size_t n, size_t k,
+                                const double *a, size_t lda, const double *b, size_t ldb,
+                                double *c, size_t ldc, double *apack, const double *packed_rhs,
+                                size_t row_block, size_t col_block) {
+    if (svcntsd() != 8)
+        return 0;
+    lu_subtract_packed(m, n, k, a, lda, b, ldb, c, ldc, apack, packed_rhs, row_block, col_block);
+    return 1;
+}
+
+void blas_sme2_lu_pack_diagonal(size_t k, const double *a, size_t lda,
+                                double *packed) __arm_streaming __arm_inout("za");
+
+void blas_sme2_lu_solve_strip(size_t k, size_t n, double *u, size_t ldu,
+                               const double *diagonal, double *right)
+    __arm_streaming __arm_inout("za");
+
+// Complete one column strip before reusing its packed RHS buffer.
+__arm_new("za") __arm_locally_streaming
+int blas_sme2_lu_update_strips(size_t m, size_t n, size_t k,
+                               const double *a, size_t lda, const double *l, size_t ldl,
+                               double *u, size_t ldu, double *c, size_t ldc,
+                               double *diagonal, double *left, double *right,
+                               size_t row_block, size_t strip_cols) {
+    if (svcntsd() != 8)
+        return 0;
+    blas_sme2_lu_pack_diagonal(k, a, lda, diagonal);
+    for (size_t j = 0; j < n; j += strip_cols) {
+        const size_t cols = n - j < strip_cols ? n - j : strip_cols;
+        blas_sme2_lu_solve_strip(k, cols, u + j, ldu, diagonal, right);
+        lu_subtract_packed(m, cols, k, l, ldl, u + j, ldu, c + j, ldc,
+                           left, right, row_block, strip_cols);
+    }
     return 1;
 }
 

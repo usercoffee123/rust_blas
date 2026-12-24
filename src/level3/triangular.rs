@@ -118,6 +118,14 @@ fn triangular_left_tiled<T: MatrixScalar, const SOLVE: bool, const TRANSPOSED: b
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
 ) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if SOLVE && !TRANSPOSED && b.cols() == 16 && a.rows() >= 64 {
+        if let Some(data) = b.contiguous_data_mut() {
+            let (rows, _) = data.as_chunks_mut::<16>();
+            solve_left_four_rows(alpha, a, upper, diagonal, rows);
+            return;
+        }
+    }
     match b.cols() {
         1..=3 => triangular_left_registers::<T, SOLVE, TRANSPOSED, 2>(alpha, a, upper, diagonal, b),
         4..=7 => triangular_left_registers::<T, SOLVE, TRANSPOSED, 4>(alpha, a, upper, diagonal, b),
@@ -159,34 +167,19 @@ fn triangular_left_registers<
         };
         let (dst, peer_rows) = b.row_with_peers(i, !upper);
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if SOLVE && !TRANSPOSED && TILE == 8 && dst.len() == TILE {
+        if SOLVE && !TRANSPOSED && (TILE == 8 || TILE == 16) && dst.len() == TILE {
             if let Some(data) = peer_rows.contiguous_data() {
                 let (rows, _) = data.as_chunks::<TILE>();
                 let (dst, _) = dst.as_chunks_mut::<TILE>();
-                let dst = &mut dst[0];
-                let mut values = dst.map(|value| alpha * value);
-                // Four independent sums give the fused vector operations
-                // enough work while each accumulator is in flight.
-                let (weights, tail) = coefficients.as_chunks::<4>();
-                let (groups, remaining) = rows.as_chunks::<4>();
-                let mut sums = [[T::zero(); TILE]; 4];
-                for (coefficients, rows) in weights.iter().zip(groups) {
-                    for ((sum, &coefficient), row) in sums.iter_mut().zip(coefficients).zip(rows) {
-                        for (value, &rhs) in sum.iter_mut().zip(row) {
-                            *value = T::triangular_madd(coefficient, rhs, *value);
-                        }
-                    }
-                }
-                let [sum0, sum1, sum2, sum3] = sums;
-                for (lane, value) in values.iter_mut().enumerate() {
-                    *value = *value - ((sum0[lane] + sum1[lane]) + (sum2[lane] + sum3[lane]));
-                }
-                for (&coefficient, row) in tail.iter().zip(remaining) {
-                    for (value, &rhs) in values.iter_mut().zip(row) {
-                        *value = *value - coefficient * rhs;
-                    }
-                }
-                *dst = if unit {
+                let values = dst[0].map(|value| alpha * value);
+                // Wider rows use fewer independent accumulators to fit the
+                // same number of NEON registers.
+                let values = if TILE == 8 {
+                    subtract_triangular_rows::<T, TILE, 4>(values, coefficients, rows)
+                } else {
+                    subtract_triangular_rows::<T, TILE, 2>(values, coefficients, rows)
+                };
+                dst[0] = if unit {
                     values
                 } else {
                     values.map(|value| value / diag)
@@ -233,6 +226,118 @@ fn triangular_left_registers<
             } else {
                 alpha * v
             };
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn subtract_triangular_rows<T: MatrixScalar, const WIDTH: usize, const GROUP: usize>(
+    mut values: [T; WIDTH],
+    coefficients: &[T],
+    rows: &[[T; WIDTH]],
+) -> [T; WIDTH] {
+    let (weights, tail) = coefficients.as_chunks::<GROUP>();
+    let (groups, remaining) = rows.as_chunks::<GROUP>();
+    let mut sums = [[T::zero(); WIDTH]; GROUP];
+    for (coefficients, rows) in weights.iter().zip(groups) {
+        for ((sum, &coefficient), row) in sums.iter_mut().zip(coefficients).zip(rows) {
+            for (value, &rhs) in sum.iter_mut().zip(row) {
+                *value = T::triangular_madd(coefficient, rhs, *value);
+            }
+        }
+    }
+    for (lane, value) in values.iter_mut().enumerate() {
+        let leading = sums[0][lane] + sums[1][lane];
+        let sum = if GROUP == 4 {
+            leading + (sums[2][lane] + sums[3][lane])
+        } else {
+            leading
+        };
+        *value = *value - sum;
+    }
+    for (&coefficient, row) in tail.iter().zip(remaining) {
+        for (value, &rhs) in values.iter_mut().zip(row) {
+            *value = *value - coefficient * rhs;
+        }
+    }
+    values
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn solve_left_four_rows<T: MatrixScalar>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut [[T; 16]],
+) {
+    const ROWS: usize = 4;
+    for completed in (0..b.len()).step_by(ROWS) {
+        let count = ROWS.min(b.len() - completed);
+        let first = if upper {
+            b.len() - completed - count
+        } else {
+            completed
+        };
+        let end = first + count;
+        let (preceding, dst) = b.split_at_mut(first);
+        let (dst, following) = dst.split_at_mut(count);
+        let (solved, peer) = if upper {
+            (following, end)
+        } else {
+            (preceding, 0)
+        };
+        let panel = std::array::from_fn(|r| {
+            if r < count {
+                a.row(first + r)
+            } else {
+                a.row(first)
+            }
+        });
+        subtract_solved_panel::<T, 0>(alpha, &panel, solved, peer, dst);
+        subtract_solved_panel::<T, 8>(alpha, &panel, solved, peer, dst);
+        for k in 0..count {
+            let r = reverse_if(k, count, upper);
+            let col = first + r;
+            if diagonal == Diagonal::NonUnit {
+                dst[r] = dst[r].map(|value| value / panel[r][col]);
+            }
+            let x = dst[r];
+            let updates = if upper { 0..r } else { r + 1..count };
+            for q in updates {
+                for (value, rhs) in dst[q].iter_mut().zip(x) {
+                    *value = *value - panel[q][col] * rhs;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn subtract_solved_panel<T: MatrixScalar, const START: usize>(
+    alpha: T,
+    panel: &[&[T]; 4],
+    solved: &[[T; 16]],
+    first: usize,
+    dst: &mut [[T; 16]],
+) {
+    let [w0, w1, w2, w3] = panel.map(|row| &row[first..first + solved.len()]);
+    let mut sums = [[T::zero(); 8]; 4];
+    let [s0, s1, s2, s3] = &mut sums;
+    for ((((row, &a0), &a1), &a2), &a3) in solved.iter().zip(w0).zip(w1).zip(w2).zip(w3) {
+        for lane in 0..8 {
+            let x = row[START + lane];
+            s0[lane] = T::triangular_madd(a0, x, s0[lane]);
+            s1[lane] = T::triangular_madd(a1, x, s1[lane]);
+            s2[lane] = T::triangular_madd(a2, x, s2[lane]);
+            s3[lane] = T::triangular_madd(a3, x, s3[lane]);
+        }
+    }
+    for (row, sum) in dst.iter_mut().zip(sums) {
+        for (entry, update) in row[START..START + 8].iter_mut().zip(sum) {
+            *entry = alpha * *entry - update;
         }
     }
 }
@@ -430,6 +535,20 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     }
     let upper = logical_triangle(triangle, op) == Triangle::Upper;
     let tiled = crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None;
+    #[cfg(feature = "sme2-gemm")]
+    if SOLVE
+        && tiled
+        && side == Side::Left
+        && alpha == T::one()
+        && dim >= 128
+        && (9..=16).contains(&b.cols())
+        && blocks.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_narrow_solve(workspace, a, diagonal, &mut b, upper)
+        })
+    {
+        blocks.used_sme = true;
+        return Ok(());
+    }
     let block_cols = if blocks
         .workspace
         .as_deref()
@@ -492,8 +611,8 @@ impl GemmWorkspace {
         Ok(blocks.used_acceleration())
     }
 
-    /// Solves a triangular system using this workspace for rectangular updates.
-    /// Returns true if an accelerated update ran.
+    /// Solves a triangular system with the workspace's selected backend.
+    /// Returns true if the backend accelerated the solve or its rectangular updates.
     pub fn trsm<T: MatrixScalar>(
         &mut self,
         alpha: T,
