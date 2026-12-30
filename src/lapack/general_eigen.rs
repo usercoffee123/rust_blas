@@ -1,9 +1,7 @@
 //! Complex Schur forms and nonsymmetric eigensystems.
 
 use super::{
-    complex_qr, filled_workspace, getrs,
-    qr_views::subview,
-    symmetric_eigen::{finite_hypot, rotate_complex64},
+    complex_qr, filled_workspace, getrs, qr_views::subview, symmetric_eigen::finite_hypot,
     LapackError, LapackScalar,
 };
 use crate::{Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Vector};
@@ -411,6 +409,28 @@ fn rotation(a: C, b: C) -> (f64, C) {
     (abs_a / length, phase * divide_real(b.conj(), length))
 }
 
+#[inline]
+fn rotate_complex64(c: f64, s: C, x: &mut [C], y: &mut [C]) {
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    if x.len() >= 16 {
+        #[cfg(feature = "openblas-bench")]
+        if super::benchmark::force_portable() {
+            return super::symmetric_eigen::rotate_complex64(c, s, x, y);
+        }
+        if let Some(cpu) = crate::backend::x86::detect() {
+            super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+            return blas_rust_x86::eigen::rotate(
+                cpu,
+                c,
+                [s.re, s.im],
+                bytemuck::cast_slice_mut(x),
+                bytemuck::cast_slice_mut(y),
+            );
+        }
+    }
+    super::symmetric_eigen::rotate_complex64(c, s, x, y);
+}
+
 fn left_rotate(a: &mut [C], n: usize, p: usize, first_col: usize, end: usize, c: f64, s: C) {
     let (head, tail) = a.split_at_mut((p + 1) * n);
     let upper = &mut head[p * n + first_col..p * n + end];
@@ -476,6 +496,9 @@ fn reduce_to_hessenberg(
     if n <= 2 {
         return Ok(());
     }
+    // Save the Householder tails in the future basis itself. Forming Q in
+    // reverse uses only the shrinking trailing square for each reflector.
+    let mut taus = filled_workspace(if basis_t.is_some() { n - 2 } else { 0 }, ZERO)?;
     let mut reflector = filled_workspace(n - 1, ZERO)?;
     let mut work = filled_workspace(n, ZERO)?;
     for j in 0..n - 2 {
@@ -509,17 +532,22 @@ fn reduce_to_hessenberg(
             &mut work,
         );
         if let Some(basis_t) = basis_t.as_mut() {
-            // Zᵀ ← Hᵀ Zᵀ.
-            for value in v.iter_mut() {
-                *value = value.conj();
+            taus[j] = tau;
+            for (i, &value) in v.iter().enumerate().skip(1) {
+                basis_t[(first + i, first)] = value;
             }
-            complex_qr::apply_one(
-                Side::Left,
-                v,
-                tau,
-                subview(basis_t, first, 0, len, n),
-                &mut work,
-            );
+        }
+    }
+    if let Some(mut basis) = basis_t {
+        // Every reflector leaves the first coordinate alone. The trailing
+        // basis is Q = H₁ … Hₙ₋₂. Store its transpose for the QR sweeps.
+        complex_qr::ungqr(subview(&mut basis, 1, 1, n - 1, n - 1), &taus)?;
+        for i in 1..n {
+            for j in 1..i {
+                let lower = basis[(i, j)];
+                basis[(i, j)] = basis[(j, i)];
+                basis[(j, i)] = lower;
+            }
         }
     }
     Ok(())
@@ -767,4 +795,30 @@ fn normalize_columns(matrix: &mut [C], n: usize) -> Result<(), LapackError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "x86", target_arch = "x86_64"))]
+#[test]
+fn schur_simd_matches_portable_on_unaligned_tails() {
+    use crate::backend::x86::Cpu;
+    for cpu in [Cpu::avx2(), Cpu::avx512()].into_iter().flatten() {
+        for n in 0..=35 {
+            let mut x = (0..n + 2)
+                .map(|i| C::new((i as f64).sin(), i as f64 - 7.5))
+                .collect::<Vec<_>>();
+            let mut y = x.iter().rev().copied().collect::<Vec<_>>();
+            let (mut a, mut b) = (x.clone(), y.clone());
+            let s = C::new(0.36, -0.48);
+            super::symmetric_eigen::rotate_complex64(0.8, s, &mut a[1..=n], &mut b[1..=n]);
+            blas_rust_x86::eigen::rotate(
+                cpu,
+                0.8,
+                [s.re, s.im],
+                bytemuck::cast_slice_mut(&mut x[1..=n]),
+                bytemuck::cast_slice_mut(&mut y[1..=n]),
+            );
+            assert_eq!(x, a);
+            assert_eq!(y, b);
+        }
+    }
 }
