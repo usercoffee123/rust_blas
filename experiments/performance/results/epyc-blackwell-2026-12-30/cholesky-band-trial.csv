@@ -1,0 +1,5 @@
+case,route,before_us,after_us,openblas_us,before_over_after,paired_openblas_over_after
+LAPACK-dpotrf-2000x2000-cond2,portable+x86,31838.4595,31862.3035,14558.1555,0.9993,0.4705
+LAPACK-dpotrf-4000x4000-cond2,portable+x86,104575.2315,104626.8405,91910.6275,0.9995,0.8785
+LAPACK-dpotrf-6000x6000-cond2,portable+x86,328708.107,306613.292,264699.14,1.0721,0.8864
+LAPACK-dpotrf-8000x8000-cond2,portable+x86,703862.733,684923.393,591354.1045,1.0277,0.8712

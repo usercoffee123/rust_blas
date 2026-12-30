@@ -1,0 +1,3 @@
+case,before_us,after_us,median_paired_before_over_after,wins,pairs,ratio_1,ratio_2,ratio_3
+LAPACK-dpotrf-6000x6000-cond2,298182.361,296887.337,1.0086,2,3,1.0197,0.6333,1.0086
+LAPACK-dpotrf-8000x8000-cond2,683088.5655,758948.349,0.8912,1,3,0.7337,1.0313,0.8912
