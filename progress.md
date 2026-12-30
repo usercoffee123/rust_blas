@@ -1,5 +1,100 @@
 # BLAS and LAPACK benchmark progress
 
+## December 30 follow-up from e7666f4
+
+### CPU follow-up
+
+The [40-case comparison](experiments/performance/results/epyc-blackwell-2026-12-30/cpu-follow-up.csv)
+ran on CPU 80 of the EPYC 9554. The baseline uses the same implementation
+as e7666f4. Each build ran three blocks of two rounds with a 20 ms sample
+floor and one worker. All cases validated. Rust improved on 35 of 40
+medians, with 23 speedups above 1.05×. Against OpenBLAS, the updated
+build won 22 cases, 19 by more than 5%. The CSV reports median paired
+OpenBLAS speedups, which can differ from ratios of separate medians.
+These targeted cases do not update the full-suite counts below.
+
+| Workload | Before ms | After ms | OpenBLAS ms |
+| --- | ---: | ---: | ---: |
+| LU solve, 2,048², one RHS | 1.171 | 0.840 | 1.156 |
+| Prepared LU, 2,048², 32 RHS, eight solves | 75.03 | 38.61 | 67.25 |
+| LU factorization, 2,048² | 139.34 | 134.44 | 124.79 |
+| Complex eigenvectors, 512² | 646.07 | 508.21 | 474.84 |
+| Real pivoted QR, 1,024² | 127.92 | 115.18 | 75.36 |
+| Rank-deficient regression, 8,192 × 256, one RHS | 163.86 | 136.13 | 80.20 |
+| Rank-deficient regression, 8,192 × 256, eight RHS | 204.23 | 145.16 | 84.54 |
+
+The earlier baseline measured 592 ms for complex eigenvectors and 173 ms
+for the eight-RHS regression. Both improved in the repeat comparison,
+but the size of the gain is sensitive to baseline variation. The two
+4,096 × 128 regression cases changed by less than 2%.
+
+The new FP64 LU solver updates blocks of 16 rows for one right-hand side.
+For 32 right-hand sides it solves four rows together. The LU panel
+factorization now searches for the next pivot while updating the current
+column. A test compares the fused path against the original algorithm
+through a tied maximum and a singular column. The NEON update is unchanged.
+
+Real pivoted QR uses x86 vector operations for reflectors with 128 to
+2,048 elements. Longer columns retain the four-row update. Complex
+reflectors use x86 row updates during Hessenberg reduction. Strided
+complex norms accumulate four pairs of FP64 sums and fall back to
+ordered scaling for exceptional inputs. At 4,096 elements with stride
+four, FP64 fell from 10.37 to 2.28 µs and FP32 from 7.23 to 1.71 µs.
+FP32 still trails OpenBLAS at 1.20 µs. Neither contiguous control
+regressed by more than 1%.
+
+### LU and Schur profiles
+
+An instrumented build ran four times on deterministic dense random
+inputs. The figures below are medians of the last three runs. With six
+workers on CPUs 88–93, outer LU panels and pivot handling took 20.92 ms
+at order 2,000 and 309.45 ms at order 8,000. The corresponding outer
+trailing updates took 33.61 and 1,334.70 ms. The latter remains the
+largest part of the 8,000² factorization. Separate 32-column leaf tests
+measured 332 to 280 µs at 2,000 rows and 1,530 to 1,269 µs at 8,000.
+
+At order 512, complex Hessenberg reduction took 98.16 ms, basis
+rotations took 138.87 ms and the remaining Schur work took 255.86 ms.
+These times exclude subsequent eigenvector recovery.
+
+### FP64 GEMV
+
+The [six GEMV comparisons](experiments/performance/results/epyc-blackwell-2026-12-30/gemv-follow-up.csv)
+used five blocks of two rounds with a 50 ms sample floor on CPU 80.
+All validated. The combined build won three cases against OpenBLAS,
+two by more than 5%. The AVX-512 kernel now streams one row at a time
+for long FP64 rows in the 4–16 MiB range. At 1,024², rotating padded
+inputs fell from 164.11 to 152.52 µs and rotating contiguous inputs
+from 181.80 to 172.72 µs. Hot padded inputs rose from 108.77 to
+111.09 µs. The isolated trial took 108.73 µs, so a hot-input gain
+remains unconfirmed.
+
+### Rust CUDA with transposed B
+
+The [six-block measurements](experiments/performance/results/epyc-blackwell-2026-12-30/cuda-transpose-b.csv)
+cover FP32 A·Bᵀ with and without prepared B on Blackwell. At order 2,048,
+prepared Rust time fell from 13.71 to 5.05 ms. Without preparation it
+fell from 14.62 to 5.85 ms. At 513, the existing path stayed within 1%.
+cuBLAS remained faster in all eight comparisons. The new path uses an
+extra device buffer the size of B and falls back to the original kernel
+if allocation fails. Both paths use the existing host transfers.
+
+All six CUDA tests passed with the GPU required, hidden, and with both
+engines compiled. Compute Sanitizer reported zero memory errors. The
+standalone Rust example loaded neither cuBLAS nor NVRTC.
+
+### Verification
+
+The final implementation at d3cd0b7 passed 359 all-feature workspace
+tests and 203 default tests in release mode. Formatting, strict x86
+and CUDA backend Clippy checks, and all 38 Python benchmark tests
+passed. The main crate still has existing Clippy warnings. The
+portable Rust tests compiled
+for aarch64-apple-darwin. The Apple backend Rust code also passed a
+separate cross-check with native build scripts omitted. The 102 Linux
+fallback checks passed. The new macOS CI job covers SME, SME2 and Metal
+dispatch. Native compilation and execution still require an Apple host.
+
 ## Rust CUDA and CPU follow-up from c859233
 
 The host has a 6.8 CPU quota and 31 GB memory limit. CUDA development uses GPU 0 and CPUs 72–73. CPU benchmarks run sequentially after compilation. Each run records the worker hashes, validation status and timing data under `target/round2`.
