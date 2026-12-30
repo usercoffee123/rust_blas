@@ -96,6 +96,11 @@ pub trait LapackScalar: MatrixScalar {
     }
     #[cfg(all(feature = "x86", target_arch = "x86_64"))]
     #[doc(hidden)]
+    fn try_lu_solve(_factor: MatrixRef<'_, Self>, _b: &mut MatrixMut<'_, Self>) -> bool {
+        false
+    }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    #[doc(hidden)]
     fn try_lower_cholesky_solve(
         _factor: MatrixRef<'_, Self>,
         _b: &mut MatrixMut<'_, Self>,
@@ -123,6 +128,10 @@ macro_rules! lapack_scalar {
                     below: MatrixMut<'_, Self>,
                 ) -> bool {
                     cholesky::try_parallel_panel(gemm, diagonal, below)
+                }
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                fn try_lu_solve(factor: MatrixRef<'_, Self>, b: &mut MatrixMut<'_, Self>) -> bool {
+                    lu::try_solve(factor, b)
                 }
                 #[cfg(all(feature = "x86", target_arch = "x86_64"))]
                 fn try_lower_cholesky_solve(factor: MatrixRef<'_, Self>, b: &mut MatrixMut<'_, Self>) -> bool {

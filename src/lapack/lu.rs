@@ -177,12 +177,19 @@ fn factor_packed_lu_panel<T: LapackScalar>(
     for (row, packed) in panel.chunks_exact_mut(width).enumerate() {
         packed.copy_from_slice(&a.row(start + row)[start..end]);
     }
-    let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
-    let result = factor_lu_panel(&mut view, pivots, 0, width);
-    for (offset, pivot) in pivots.iter_mut().enumerate() {
-        *pivot += start;
-        swap_rows(a, start + offset, *pivot);
-    }
+    // Keep the NEON row update on Apple Silicon.
+    let result = if width == NATIVE_INNER_BLOCK
+        && T::TILED_TRIANGULAR_LEFT
+        && !crate::backend::portable::NEON
+    {
+        factor_lu_leaf(panel.as_chunks_mut::<NATIVE_INNER_BLOCK>().0, pivots)
+    } else {
+        let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
+        factor_lu_panel(&mut view, pivots, 0, width)
+    };
+    // The packed columns already contain the swaps and overwrite this
+    // part of the matrix below. Only replay on the remaining columns.
+    replay_panel_pivots(a, pivots, start, end);
     for (row, packed) in panel.chunks_exact(width).enumerate() {
         a.row_mut(start + row)[start..end].copy_from_slice(packed);
     }
@@ -255,6 +262,63 @@ fn offset_lu_error(result: Result<(), LapackError>, start: usize) -> Result<(), 
         },
         other => other,
     })
+}
+
+// A 32-column leaf is tall enough to exceed L1. Choose the next pivot
+// while its freshly updated column is still in cache, retaining the first
+// maximum even when several rows tie.
+fn factor_lu_leaf<T: LapackScalar>(
+    panel: &mut [[T; NATIVE_INNER_BLOCK]],
+    pivots: &mut [usize],
+) -> Result<(), LapackError> {
+    let mut first_zero = None;
+    let mut selected = None;
+    for (k, pivot) in pivots.iter_mut().enumerate() {
+        let row = selected.take().unwrap_or_else(|| {
+            let mut largest = panel[k][k].pivot_magnitude();
+            let mut best = k;
+            for (i, row) in panel.iter().enumerate().skip(k + 1) {
+                let value = row[k].pivot_magnitude();
+                if value > largest {
+                    largest = value;
+                    best = i;
+                }
+            }
+            best
+        });
+        *pivot = row;
+        panel.swap(k, row);
+        let (head, tail) = panel.split_at_mut(k + 1);
+        let upper = &head[k];
+        let diagonal = upper[k];
+        if diagonal == T::zero() {
+            first_zero.get_or_insert(k);
+            continue;
+        }
+        let next = k + 1;
+        if next == NATIVE_INNER_BLOCK {
+            for row in tail {
+                row[k] = row[k] / diagonal;
+            }
+            break;
+        }
+        let mut best = next;
+        let mut largest = 0.;
+        for (i, row) in tail.iter_mut().enumerate() {
+            let multiplier = row[k] / diagonal;
+            row[k] = multiplier;
+            for j in next..NATIVE_INNER_BLOCK {
+                row[j] = row[j] - multiplier * upper[j];
+            }
+            let value = row[next].pivot_magnitude();
+            if i == 0 || value > largest {
+                largest = value;
+                best = next + i;
+            }
+        }
+        selected = Some(best);
+    }
+    first_zero.map_or(Ok(()), |index| Err(LapackError::Singular { index }))
 }
 
 fn factor_lu_panel<T: LapackScalar>(
@@ -495,6 +559,14 @@ pub(crate) fn getrs_with_workspace<T: LapackScalar>(
         for (index, &pivot) in pivots.iter().enumerate() {
             swap_rows(&mut b, index, pivot);
         }
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        if n >= 256
+            && matches!(b.cols(), 1 | 32)
+            && gemm.as_deref().is_none_or(GemmWorkspace::uses_x86)
+            && T::try_lu_solve(lu, &mut b)
+        {
+            return Ok(());
+        }
         solve_triangle_with_workspace(
             lu,
             op,
@@ -543,4 +615,99 @@ pub(crate) fn gesv_with_workspace<T: LapackScalar>(
     check_solve_shapes(a.shape(), b.rows())?;
     getrf_with_workspace(a.reborrow(), pivots, panel, gemm.as_deref_mut())?;
     getrs_with_workspace(Transpose::None, a.as_ref(), pivots, b, gemm)
+}
+
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+pub(super) fn try_solve(lu: MatrixRef<'_, f64>, b: &mut MatrixMut<'_, f64>) -> bool {
+    #[cfg(feature = "openblas-bench")]
+    if super::benchmark::force_portable() {
+        return false;
+    }
+    let Some(cpu) = crate::backend::x86::detect() else {
+        return false;
+    };
+    let cols = b.cols();
+    let Some(data) = b.contiguous_data_mut() else {
+        return false;
+    };
+    match cols {
+        1 => solve_vector(cpu, lu, data),
+        32 => blas_rust_x86::solve::lu_panel(
+            cpu,
+            lu.backing_slice(),
+            lu.row_stride(),
+            data.as_chunks_mut::<32>().0,
+        ),
+        _ => return false,
+    }
+    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+    true
+}
+
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+fn solve_vector(cpu: blas_rust_x86::Cpu, lu: MatrixRef<'_, f64>, x: &mut [f64]) {
+    use blas_rust_x86::Real;
+    const TILE: usize = 16;
+    let n = x.len();
+    // Update a whole tile from the solved rows using the native GEMV kernel.
+    // Only the dependencies inside the diagonal tile are serial.
+    for upper in [false, true] {
+        for offset in (0..n).step_by(TILE) {
+            let count = TILE.min(n - offset);
+            let start = if upper { n - offset - count } else { offset };
+            let end = start + count;
+            let (pending, known, first) = if upper {
+                let (pending, known) = x.split_at_mut(end);
+                (&mut pending[start..], known, end)
+            } else {
+                let (known, pending) = x.split_at_mut(start);
+                (&mut pending[..count], known, 0)
+            };
+            let stride = lu.row_stride();
+            f64::gemv(
+                cpu,
+                &lu.backing_slice()[start * stride + first..],
+                stride,
+                known,
+                pending,
+                [-1., 1.],
+                false,
+            );
+            for k in 0..count {
+                let i = if upper { count - 1 - k } else { k };
+                let row = &lu.row(start + i)[start..end];
+                let range = if upper { i + 1..count } else { 0..i };
+                let mut value = pending[i];
+                for j in range {
+                    value -= row[j] * pending[j];
+                }
+                pending[i] = if upper { value / row[i] } else { value };
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_leaf_preserves_ties_and_resumes_pivot_search_after_a_zero() {
+    const N: usize = NATIVE_INNER_BLOCK;
+    let mut panel = [[0.0_f64; N]; N + 3];
+    for (i, row) in panel.iter_mut().take(N).enumerate() {
+        row[i] = 1.0;
+    }
+    panel[1][1] = 0.0;
+    panel[2][2] = 0.0;
+    panel[N][1] = -2.0;
+    panel[N + 1][1] = 2.0;
+    panel[N + 2][3] = 3.0;
+    let mut reference = panel;
+    let mut expected = [0; N];
+    let mut pivots = [0; N];
+    let mut view = MatrixMut::new(reference.as_flattened_mut(), N + 3, N).unwrap();
+    let result = factor_lu_panel(&mut view, &mut expected, 0, N);
+    assert_eq!(result, Err(LapackError::Singular { index: 2 }));
+    assert_eq!(factor_lu_leaf(&mut panel, &mut pivots), result);
+    assert_eq!(pivots[1], N);
+    assert_eq!(pivots[3], N + 2);
+    assert_eq!(pivots, expected);
+    assert_eq!(panel, reference);
 }

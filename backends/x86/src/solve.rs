@@ -1,4 +1,4 @@
-//! Narrow Cholesky solves with row-major right-hand sides.
+//! Narrow Cholesky and LU solves with row-major right-hand sides.
 
 use super::Cpu;
 use std::arch::x86_64::*;
@@ -63,6 +63,20 @@ pub fn unit_lower_panel(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; 32]])
     }
 }
 
+/// Solve L U X = B after pivoting. Both triangles share the LU storage.
+pub fn lu_panel(cpu: Cpu, lu: &[f64], stride: usize, b: &mut [[f64; 32]]) {
+    unit_lower_panel(cpu, lu, stride, b);
+    // SAFETY: unit_lower_panel checked the matrix extent and Cpu guarantees
+    // the selected feature set.
+    unsafe {
+        if cpu.wide {
+            upper_wide::<4>(lu, stride, b);
+        } else {
+            upper_narrow::<2>(lu, stride, b);
+        }
+    }
+}
+
 // Partial panels repeat the final valid row. Only the first count lanes
 // of the panel are solved, so unused destinations carry zero on the reverse pass.
 #[inline]
@@ -74,7 +88,7 @@ fn panel(l: &[f64], stride: usize, start: usize, count: usize) -> [&[f64]; 4] {
 }
 
 macro_rules! solve {
-    ($name:ident, $feature:literal, $lanes:literal, $load:ident, $store:ident,
+    ($name:ident, $upper:ident, $feature:literal, $lanes:literal, $load:ident, $store:ident,
      $splat:ident, $submul:ident, $div:ident) => {
         #[target_feature(enable = $feature)]
         unsafe fn $name<const N: usize, const V: usize, const BACKWARD: bool, const UNIT: bool>(
@@ -166,11 +180,59 @@ macro_rules! solve {
                 }
             }
         }
+
+        #[target_feature(enable = $feature)]
+        unsafe fn $upper<const V: usize>(lu: &[f64], stride: usize, b: &mut [[f64; 32]]) {
+            let n = b.len();
+            for offset in (0..32).step_by(V * $lanes) {
+                for start in (0..n).step_by(4).rev() {
+                    let count = (n - start).min(4);
+                    let (pending, solved) = b[start..].split_at_mut(count);
+                    let rows: [_; 4] = std::array::from_fn(|r| {
+                        let base = (start + r.min(count - 1)) * stride;
+                        &lu[base + start..base + n]
+                    });
+                    let mut sums = [[$splat(0.); V]; 4];
+                    // SAFETY: V * lanes divides 32 and each load/store accesses
+                    // one whole vector within the current right-hand-side row.
+                    unsafe {
+                        for i in 0..count {
+                            for v in 0..V {
+                                sums[i][v] = $load(pending[i][offset + v * $lanes..].as_ptr());
+                            }
+                        }
+                        let suffix = rows.map(|row| &row[count..]);
+                        for (j, row) in solved.iter().enumerate() {
+                            let x = std::array::from_fn::<_, V, _>(|v| {
+                                $load(row[offset + v * $lanes..].as_ptr())
+                            });
+                            for i in 0..4 {
+                                let weight = $splat(suffix[i][j]);
+                                for v in 0..V {
+                                    sums[i][v] = $submul(weight, x[v], sums[i][v]);
+                                }
+                            }
+                        }
+                        for i in (0..count).rev() {
+                            for v in 0..V {
+                                let mut value = sums[i][v];
+                                for j in i + 1..count {
+                                    value = $submul($splat(rows[i][j]), sums[j][v], value);
+                                }
+                                sums[i][v] = $div(value, $splat(rows[i][i]));
+                                $store(pending[i][offset + v * $lanes..].as_mut_ptr(), sums[i][v]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     };
 }
 
 solve!(
     wide,
+    upper_wide,
     "avx512f",
     8,
     _mm512_loadu_pd,
@@ -181,6 +243,7 @@ solve!(
 );
 solve!(
     narrow,
+    upper_narrow,
     "avx2,fma",
     4,
     _mm256_loadu_pd,
