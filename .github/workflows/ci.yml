@@ -27,6 +27,27 @@ jobs:
       - name: Check Rust CUDA fallback without a GPU
         run: CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda-rust --test cuda
 
+  apple-silicon:
+    name: Apple Silicon backends
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test SME and Metal dispatch on arm64
+        run: |
+          test "$(uname -m)" = arm64
+          if [ "$(sysctl -n hw.optional.arm.FEAT_SME 2>/dev/null)" = 1 ]; then
+            export BLAS_REQUIRE_SME=1
+          fi
+          if [ "$(sysctl -n hw.optional.arm.FEAT_SME2 2>/dev/null)" = 1 ] &&
+             [ "$(sysctl -n hw.optional.arm.FEAT_SME_F64F64 2>/dev/null)" = 1 ]; then
+            export BLAS_REQUIRE_SME2=1
+          fi
+          cargo test --locked --release --features sme2-gemv,sme2-gemm,metal,threading \
+            --lib --test sme --test sme2_gemm --test sme2_gemv --test metal \
+            --test lapack_blocked --test lapack_pivoted --test lapack_general_eigen --test level1
+
   ndarray-downstream:
     name: Rust ndarray integration (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
