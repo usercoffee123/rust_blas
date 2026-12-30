@@ -786,3 +786,52 @@ fn strided_gemv_padded_reverse_input_and_output_with_scaling() {
         }
     }
 }
+
+#[test]
+fn rank_updates_stream_only_the_stored_triangle() {
+    let n = 67;
+    let stride = n + 5;
+    let spare = c(-8., 99.);
+    let x: Vec<_> = (0..n).map(|i| c((i % 7) as f64, -2.)).collect();
+    let y: Vec<_> = (0..n).map(|i| c(-3., (i % 5) as f64)).collect();
+    let alpha = c(2., -1.);
+    for triangle in [U, L] {
+        let len = n * (n + 1) / 2;
+        for rank_two in [false, true] {
+            let mut dense = vec![spare; n * stride];
+            let mut packed = vec![spare; len + 3];
+            let view = MatrixMut::with_stride(&mut dense, n, n, stride).unwrap();
+            if rank_two {
+                her2(triangle, alpha, &x, &y, view).unwrap();
+                hpr2(triangle, alpha, &x, &y, &mut packed, n).unwrap();
+            } else {
+                her(triangle, 2., &x, view).unwrap();
+                hpr(triangle, 2., &x, &mut packed, n).unwrap();
+            }
+            let mut offset = 0;
+            for i in 0..n {
+                for j in 0..stride {
+                    let actual = dense[i * stride + j];
+                    if j >= n || (if triangle == U { j < i } else { j > i }) {
+                        assert_eq!(actual, spare);
+                        continue;
+                    }
+                    let mut expected = spare
+                        + if rank_two {
+                            alpha * x[i] * y[j].conj() + alpha.conj() * y[i] * x[j].conj()
+                        } else {
+                            c(2., 0.) * x[i] * x[j].conj()
+                        };
+                    if i == j {
+                        expected.im = 0.;
+                    }
+                    assert_eq!(actual, expected);
+                    assert_eq!(packed[offset], expected);
+                    offset += 1;
+                }
+            }
+            assert_eq!(offset, len);
+            assert_eq!(packed[len..], [spare; 3]);
+        }
+    }
+}

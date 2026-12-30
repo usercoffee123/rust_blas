@@ -595,21 +595,28 @@ impl<'a, T> Update<'a, T> {
     }
 
     #[inline]
-    fn at_mut(&mut self, i: usize, j: usize, triangle: Triangle) -> &mut T {
+    fn row_mut(
+        &mut self,
+        i: usize,
+        columns: std::ops::Range<usize>,
+        triangle: Triangle,
+    ) -> &mut [T] {
         match self {
-            Self::Dense(data) => &mut data[(i, j)],
-            Self::Packed { data, n, total } => &mut data[packed_index(i, j, *n, *total, triangle)],
+            Self::Dense(data) => &mut data.row_mut(i)[columns],
+            Self::Packed { data, n, total } => {
+                let start = packed_index(i, columns.start, *n, *total, triangle);
+                &mut data[start..start + columns.len()]
+            }
         }
     }
 }
 
-fn rank_update<T: MatrixScalar>(
+fn rank_update<T: MatrixScalar, const HERMITIAN: bool>(
     triangle: Triangle,
     alpha: T,
     x: &[T],
     y: Option<&[T]>,
     mut a: Update<'_, T>,
-    hermitian: bool,
 ) -> Result<()> {
     let n = a.n();
     if x.len() != n || y.is_some_and(|vec| vec.len() != n) {
@@ -618,21 +625,29 @@ fn rank_update<T: MatrixScalar>(
     if alpha == T::zero() {
         return Ok(());
     }
+    let conj = |v: T| if HERMITIAN { v.conj() } else { v };
     for i in 0..n {
-        let bounds = if upper(triangle) { i..n } else { 0..i + 1 };
-        for j in bounds {
-            let conj = |v: T| if hermitian { v.conj() } else { v };
-            let update = if let Some(y) = y {
-                alpha * x[i] * conj(y[j]) + conj(alpha) * y[i] * conj(x[j])
-            } else {
-                alpha * x[i] * conj(x[j])
-            };
-            let aij = a.at_mut(i, j, triangle);
-            *aij = if hermitian && i == j {
-                T::from_real(aij.real() + update.real())
-            } else {
-                *aij + update
-            };
+        // Dense and packed triangles both store the selected part of a row
+        // contiguously. Resolve its offset once and stream the update.
+        let columns = if upper(triangle) { i..n } else { 0..i + 1 };
+        let row = a.row_mut(i, columns.clone(), triangle);
+        let ax = alpha * x[i];
+        let xs = &x[columns.clone()];
+        if let Some(y) = y {
+            let ay = conj(alpha) * y[i];
+            for ((dst, &xj), &yj) in row.iter_mut().zip(xs).zip(&y[columns.clone()]) {
+                *dst = *dst + (ax * conj(yj) + ay * conj(xj));
+            }
+        } else if HERMITIAN {
+            for (dst, &xj) in row.iter_mut().zip(xs) {
+                *dst = *dst + ax * xj.conj();
+            }
+        } else {
+            T::add_scaled_row(ax, xs, row);
+        }
+        if HERMITIAN {
+            let diagonal = &mut row[i - columns.start];
+            *diagonal = T::from_real(diagonal.real());
         }
     }
     Ok(())
@@ -644,7 +659,7 @@ macro_rules! symmetric_updates {
         pub fn $r1<T: MatrixScalar>(
             triangle: Triangle, alpha: $alpha, x: &[T], a: MatrixMut<'_, T>,
         ) -> Result<()> {
-            rank_update(triangle, ($convert)(alpha), x, None, Update::dense(a)?, $herm)
+            rank_update::<T, $herm>(triangle, ($convert)(alpha), x, None, Update::dense(a)?)
         }
 
         #[doc = concat!("Applies a rank-one update to a packed ", $kind, " matrix.")]
@@ -653,14 +668,14 @@ macro_rules! symmetric_updates {
         pub fn $p1<T: MatrixScalar>(
             triangle: Triangle, alpha: $alpha, x: &[T], packed: &mut [T], n: usize,
         ) -> Result<()> {
-            rank_update(triangle, ($convert)(alpha), x, None, Update::packed(packed, n)?, $herm)
+            rank_update::<T, $herm>(triangle, ($convert)(alpha), x, None, Update::packed(packed, n)?)
         }
 
         #[doc = concat!("Applies a rank-two update to the selected triangle of a dense ", $kind, " matrix.")]
         pub fn $r2<T: MatrixScalar>(
             triangle: Triangle, alpha: T, x: &[T], y: &[T], a: MatrixMut<'_, T>,
         ) -> Result<()> {
-            rank_update(triangle, alpha, x, Some(y), Update::dense(a)?, $herm)
+            rank_update::<T, $herm>(triangle, alpha, x, Some(y), Update::dense(a)?)
         }
 
         #[doc = concat!("Applies a rank-two update to a packed ", $kind, " matrix.")]
@@ -669,7 +684,7 @@ macro_rules! symmetric_updates {
         pub fn $p2<T: MatrixScalar>(
             triangle: Triangle, alpha: T, x: &[T], y: &[T], packed: &mut [T], n: usize,
         ) -> Result<()> {
-            rank_update(triangle, alpha, x, Some(y), Update::packed(packed, n)?, $herm)
+            rank_update::<T, $herm>(triangle, alpha, x, Some(y), Update::packed(packed, n)?)
         }
     }
 }
