@@ -125,8 +125,8 @@ so measure representative shapes on the target device.
 ### Rust CUDA kernel
 
 The `cuda-rust` feature selects a [Rust SGEMM kernel](backends/cuda/kernels/sgemm.rs)
-with `CudaWorkspace::rust()`. The backend loads the embedded PTX through
-the driver's module API. The `cudarc/nvrtc` feature exposes the PTX container
+with `CudaWorkspace::rust()`. The [Rust kernel launcher](backends/cuda/src/rust_kernel.rs)
+loads the embedded PTX through the driver's module API. The `cudarc/nvrtc` feature exposes the PTX container
 used by that API. The code never invokes NVRTC. Building with only `cuda-rust`
 leaves `cudarc/cublas` disabled.
 
@@ -159,7 +159,8 @@ CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda-rust --tes
 ### cuBLAS kernel
 
 [The driver](backends/cuda/src/lib.rs) packs logical rows into reusable
-pinned buffers. cuBLAS sees column-major transposes of those buffers.
+pinned buffers. The [cuBLAS adapter](backends/cuda/src/cublas.rs) owns the
+handle and presents these buffers as column-major transposes.
 To compute the transpose of the requested product it takes B before A,
 swaps their operation flags, and uses dimensions N, M, K. Device leading
 dimensions are the stored column counts. The host output changes only

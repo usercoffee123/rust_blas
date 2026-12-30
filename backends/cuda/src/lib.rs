@@ -4,17 +4,12 @@
 //! workspace, so CUDA never retains a pointer into caller memory.
 
 use cudarc::driver::{self, CudaContext, CudaSlice, CudaStream, PinnedHostSlice};
-#[cfg(feature = "cublas")]
-use cudarc::{
-    cublas::{result, sys},
-    driver::{DevicePtr, DevicePtrMut},
-};
-#[cfg(feature = "rust-kernel")]
-use cudarc::{
-    driver::{CudaFunction, LaunchConfig, PushKernelArg},
-    nvrtc::Ptx,
-};
 use std::{cell::Cell, sync::Arc};
+
+#[cfg(feature = "cublas")]
+mod cublas;
+#[cfg(feature = "rust-kernel")]
+mod rust_kernel;
 
 /// Logical product dimensions and physical row strides in elements.
 #[derive(Clone, Copy, Debug)]
@@ -141,15 +136,20 @@ pub struct PreparedRhs {
     cols: usize,
 }
 
+// Both engines receive compact, disjoint matrices on their own stream.
+// The strides in p refer to device storage, with host padding removed.
+struct DeviceGemm<'a> {
+    p: Gemm,
+    a: &'a CudaSlice<f32>,
+    b: &'a CudaSlice<f32>,
+    c: &'a mut CudaSlice<f32>,
+}
+
 enum Engine {
     #[cfg(feature = "cublas")]
-    CuBlas(sys::cublasHandle_t),
+    CuBlas(cublas::Handle),
     #[cfg(feature = "rust-kernel")]
-    Rust {
-        normal: CudaFunction,
-        transposed: CudaFunction,
-        pack_rhs: CudaFunction,
-    },
+    Rust(rust_kernel::Kernels),
 }
 
 /// One stream and its GEMM engine. No CUDA libraries are linked at build time.
@@ -160,24 +160,12 @@ pub struct Cuda {
     a: Option<Buffer>,
     b: Option<Buffer>,
     c: Option<Buffer>,
-    #[cfg(feature = "rust-kernel")]
-    packed_rhs: Option<CudaSlice<f32>>,
 }
 
 impl Drop for Cuda {
     fn drop(&mut self) {
-        if self.stream.context().bind_to_thread().is_ok() {
-            let _ = self.stream.synchronize();
-            match &self.engine {
-                #[cfg(feature = "cublas")]
-                Engine::CuBlas(handle) => {
-                    // SAFETY: Sole owner of this handle, destroyed before its stream.
-                    let _ = unsafe { result::destroy_handle(*handle) };
-                }
-                #[cfg(feature = "rust-kernel")]
-                Engine::Rust { .. } => {} // CudaFunction retains and drops its module.
-            }
-        }
+        // Drain before dropping the engine and its scratch allocations.
+        let _ = self.stream.synchronize();
     }
 }
 
@@ -198,8 +186,6 @@ impl Cuda {
             a: None,
             b: None,
             c: None,
-            #[cfg(feature = "rust-kernel")]
-            packed_rhs: None,
         }
     }
 
@@ -207,35 +193,16 @@ impl Cuda {
     #[cfg(feature = "cublas")]
     pub fn detect() -> Option<Self> {
         let stream = Self::stream()?;
-        // SAFETY: probe the shared library before using its bindings.
-        if !unsafe { sys::is_culib_present() } {
-            return None;
-        }
-        let handle = result::create_handle().ok()?;
-        let cuda = Self::new(stream, Engine::CuBlas(handle));
-        // SAFETY: Both objects belong to the current context and the stream
-        // outlives the handle. Failure drops the partially initialized owner.
-        unsafe { result::set_stream(handle, cuda.stream.cu_stream().cast()).ok()? };
-        Some(cuda)
+        let handle = cublas::Handle::new(stream.clone())?;
+        Some(Self::new(stream, Engine::CuBlas(handle)))
     }
 
     /// Load the Rust kernel on the first visible device using only the driver.
     #[cfg(feature = "rust-kernel")]
     pub fn detect_rust() -> Option<Self> {
         let stream = Self::stream()?;
-        let ptx = Ptx::from_src(include_str!("../kernels/sgemm.ptx"));
-        let module = stream.context().load_module(ptx).ok()?;
-        let normal = module.load_function("sgemm").ok()?;
-        let transposed = module.load_function("sgemm_transpose_b").ok()?;
-        let pack_rhs = module.load_function("pack_rhs").ok()?;
-        Some(Self::new(
-            stream,
-            Engine::Rust {
-                normal,
-                transposed,
-                pack_rhs,
-            },
-        ))
+        let kernels = rust_kernel::Kernels::load(&stream)?;
+        Some(Self::new(stream, Engine::Rust(kernels)))
     }
 
     /// A failed stream synchronization retires this workspace. The caller
@@ -320,121 +287,22 @@ impl Cuda {
                 out.upload(lc, c)?;
             }
 
-            match &self.engine {
+            let job = DeviceGemm {
+                p: Gemm {
+                    lda: la.cols,
+                    ldb: lb.cols,
+                    ldc: lc.cols,
+                    ..p
+                },
+                a: &left.device,
+                b: right,
+                c: &mut out.device,
+            };
+            match &mut self.engine {
                 #[cfg(feature = "cublas")]
-                Engine::CuBlas(handle) => {
-                    use sys::{
-                        cublasComputeType_t::*, cublasOperation_t::*, cudaDataType::CUDA_R_32F,
-                    };
-                    let op = |t| if t { CUBLAS_OP_T } else { CUBLAS_OP_N };
-                    let compute = if p.allow_tf32 {
-                        CUBLAS_COMPUTE_32F_FAST_TF32
-                    } else {
-                        CUBLAS_COMPUTE_32F_PEDANTIC
-                    };
-                    let (x, _x) = left.device.device_ptr(stream);
-                    let (y, _y) = right.device_ptr(stream);
-                    let (z, _z) = out.device.device_ptr_mut(stream);
-                    // SAFETY: All dimensions fit i32. The compact buffers above hold
-                    // complete, disjoint matrices on this handle's stream. Host-mode
-                    // alpha/beta live through submission. cuBLAS sees column-major
-                    // C^T = op(B)^T op(A)^T, so swap operands and their flags.
-                    unsafe {
-                        result::gemm_ex(
-                            *handle,
-                            op(p.transpose_b),
-                            op(p.transpose_a),
-                            p.n as i32,
-                            p.m as i32,
-                            p.k as i32,
-                            (&p.alpha as *const f32).cast(),
-                            y as _,
-                            CUDA_R_32F,
-                            lb.cols as i32,
-                            x as _,
-                            CUDA_R_32F,
-                            la.cols as i32,
-                            (&p.beta as *const f32).cast(),
-                            z as _,
-                            CUDA_R_32F,
-                            p.n as i32,
-                            compute,
-                            sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                        )
-                        .ok()?;
-                    }
-                    drop((_x, _y, _z));
-                }
+                Engine::CuBlas(handle) => handle.submit(job)?,
                 #[cfg(feature = "rust-kernel")]
-                Engine::Rust {
-                    normal,
-                    transposed,
-                    pack_rhs,
-                } => {
-                    let (m, n, k) = (p.m as u32, p.n as u32, p.k as u32);
-                    // With only B transposed, swapping leaves the inner loop
-                    // strided. Amortize one device transpose across many rows.
-                    let pack = !p.transpose_a
-                        && p.transpose_b
-                        && m >= 256
-                        && n >= 512
-                        && (k >= 1024 || (k >= 512 && k.is_multiple_of(32)))
-                        && n.div_ceil(8) <= u32::from(u16::MAX)
-                        && m.div_ceil(32) <= u32::from(u16::MAX);
-                    let len = lb.len();
-                    if pack && self.packed_rhs.as_ref().is_none_or(|buf| buf.len() < len) {
-                        // SAFETY: pack_rhs writes the full compact operand before GEMM reads it.
-                        // If memory is tight, retain the original one-kernel route.
-                        self.packed_rhs = unsafe { stream.alloc(len).ok() };
-                    }
-                    let mut tb = u32::from(p.transpose_b);
-                    let right = if let Some(dst) = self.packed_rhs.as_mut().filter(|_| pack) {
-                        let mut args = stream.launch_builder(pack_rhs);
-                        args.arg(right).arg(&mut *dst).arg(&k).arg(&n);
-                        let config = LaunchConfig {
-                            grid_dim: (k.div_ceil(32), n.div_ceil(8), 1),
-                            block_dim: (32, 8, 1),
-                            shared_mem_bytes: 0,
-                        };
-                        // SAFETY: both allocations hold n*k floats and the
-                        // launch matches the pack_rhs ABI and block layout.
-                        unsafe { args.launch(config) }.ok()?;
-                        tb = 0;
-                        &*dst
-                    } else {
-                        right
-                    };
-                    let ta = u32::from(p.transpose_a);
-                    // For Bᵀ compute the product in swapped coordinates. Keep the
-                    // normal path if swapping would exceed CUDA's grid Y limit.
-                    let (function, grid_dim, block_dim) =
-                        if tb != 0 && n.div_ceil(32) <= u32::from(u16::MAX) {
-                            (transposed, (m.div_ceil(64), n.div_ceil(32), 1), (16, 8, 1))
-                        } else {
-                            (normal, (n.div_ceil(128), m.div_ceil(32), 1), (32, 4, 1))
-                        };
-                    let config = LaunchConfig {
-                        grid_dim,
-                        block_dim,
-                        shared_mem_bytes: 0,
-                    };
-                    let mut launch = stream.launch_builder(function);
-                    launch
-                        .arg(&left.device)
-                        .arg(right)
-                        .arg(&mut out.device)
-                        .arg(&m)
-                        .arg(&n)
-                        .arg(&k)
-                        .arg(&ta)
-                        .arg(&tb)
-                        .arg(&p.alpha)
-                        .arg(&p.beta);
-                    // SAFETY: the ABI and block dimensions match kernels/sgemm.rs.
-                    // Checked layouts bound all accesses to the compact allocations.
-                    // Input copies, launch and output copy use the same stream.
-                    unsafe { launch.launch(config) }.ok()?;
-                }
+                Engine::Rust(kernels) => kernels.submit(job)?,
             }
             let dst = &mut out.host.as_mut_slice().ok()?[..lc.len()];
             stream.memcpy_dtoh(&out.device.slice(..lc.len()), dst).ok()
