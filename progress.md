@@ -4,6 +4,44 @@
 
 The host has a 6.8 CPU quota and 31 GB memory limit. CUDA development uses GPU 0 and CPUs 72–73. CPU benchmarks run sequentially after compilation. Each run records the worker hashes, validation status and timing data under `target/round2`.
 
+### Full results on 5bf42fe
+
+Native Rust won **672 of 1,401 valid single-worker pairs (48.0%)** and
+**4 of 21 six-worker pairs (19.0%)**. The first figure rose from 530 in
+the original sweep and 602 on `56f270c`. Both 80% and 75% targets remain
+open. These are one-block comparisons with a 5 ms sample floor. Among
+single-worker pairs, 143 changed from a loss to a win since `56f270c`,
+while 73 moved the other way. Small changes can reflect measurement noise.
+
+| Workers | Rust provider | Wins | Wins above 5% | Median OpenBLAS time ÷ Rust time |
+|---:|---|---:|---:|---:|
+| 1 | Native | 672 | 526 | 0.993× |
+| 1 | AVX2 | 584 | 464 | 0.963× |
+| 1 | Portable | 420 | 368 | 0.683× |
+| 6 | Native | 4 | 1 | 0.920× |
+| 6 | AVX2 | 1 | 0 | 0.796× |
+| 6 | Portable | 0 | 0 | 0.159× |
+
+All 4,212 Rust measurements passed in the [single-worker sweep](experiments/performance/results/epyc-blackwell-2026-12-30/5bf42fe-1t.csv).
+OpenBLAS 0.3.26 again failed DSDOT at length 32, CROTG and ZROTG.
+Those three pairs are excluded. Validation tolerances were unchanged.
+
+| Family | Valid pairs | Wins on 56f270c | Wins on 5bf42fe | Updated wins above 5% |
+|---|---:|---:|---:|---:|
+| Level 1 | 291 | 156 | 149 | 106 |
+| Level 2 | 262 | 104 | 134 | 117 |
+| Level 3 | 260 | 80 | 103 | 49 |
+| LAPACK | 459 | 197 | 211 | 199 |
+| Workflows | 129 | 65 | 75 | 55 |
+
+In the full sweep, Rust won 24 of 48 symmetric and Hermitian updates
+and all 16 FP64 values-only SVD cases. The largest extra times were
+127.5 ms for 512² complex eigenvectors, 87.1 ms for 4096² DGEMM and
+83.5 ms for the 8192×256 rank-deficient regression with eight right-hand
+sides. By ratio, FP32 192×96 SVD was 6.55× slower, complex norm at stride
+four was 5.94× slower, and the 512² complex symmetric solve with 16
+right-hand sides was 5.88× slower.
+
 ### Updated six-worker comparison on 5bf42fe
 
 All 84 measurements passed validation. In the [21-case sweep](experiments/performance/results/epyc-blackwell-2026-12-30/5bf42fe-6t.csv),
@@ -22,6 +60,18 @@ These are all four wins. Only DGEMM exceeded 5%, by a small margin.
 The largest losses were 8000² LU (512 ms extra), 8000² DGEMM (256 ms)
 and 6000² LU (249 ms). The 2000² LU case took 3.18× OpenBLAS time.
 The 75% target remains open.
+
+### Matched six-worker repeats
+
+The [eight-case comparison](experiments/performance/results/epyc-blackwell-2026-12-30/confirm.csv)
+used three blocks per revision with the same validation timeout on both.
+At 4000², Cholesky fell from 172.99 to 108.63 ms and LU from 272.78 to
+252.83 ms. OpenBLAS won both repeat comparisons. DGEMM at 2000² was
+the sole Rust win out of eight, by 2.2%. No win cleared 5%.
+
+SGEMM at 2000² rose from 27.08 to 32.63 ms, and LU at 2000² rose from
+59.66 to 69.03 ms. Individual block times varied substantially. These
+runs give a more cautious estimate than the synthetic factorization tests.
 
 ### First full comparison on 56f270c
 
@@ -198,6 +248,9 @@ the packaged ndarray consumer passed. Apple Silicon was unavailable.
 - 2026-12-30 20:10 UTC — The second five-block GEMV run did not reproduce the hot-input gain consistently. Across ten blocks the candidate slowed both rotating cases and the odd padded matrix. Kept the original streaming path and froze 5bf42fe for release verification and both full sweeps.
 - 2026-12-30 20:15 UTC — All release checks passed on 5bf42fe. Default ran 201 tests, combined features ran 299 and the all-feature workspace ran 355. All 38 Python tests, strict x86 Clippy, formatting and the packaged ndarray consumer passed. Fresh workers finished building. The scaling and four-provider sweeps are running sequentially. The updated six-worker sweep has recorded 21 of 84 measurements, including 0 that did not validate.
 - 2026-12-30 20:20 UTC — Published benchmark tables in 265bffc. In the new six-worker sweep 4000² Cholesky took 102.9 ms versus 105.0 ms for OpenBLAS. LU improved to 246.5 ms at that order but still trails 157.0 ms for OpenBLAS. These one-block timings need the queued repeat comparison. The updated six-worker sweep has recorded 70 of 84 measurements, including 0 that did not validate.
+- 2026-12-30 20:25 UTC — The second six-worker run validated all 84 measurements. Native Rust still won 4 of 21 pairs. Median paired speedup rose from 0.703× to 0.920×. The largest remaining loss was 512 ms for 8000² LU. The second single-worker comparison is in progress. The updated single-thread sweep has recorded 1,380 of 5,616 measurements, including 0 that did not validate.
+- 2026-12-30 20:30 UTC — During the second full comparison 421 of the first 899 valid pairs favored native Rust. Fourteen of 31 completed rank updates and all six completed FP64 values-only SVD cases were wins. OpenBLAS failed DSDOT at length 32 again. The controlled six-worker repeats are queued behind this sweep. The updated single-thread sweep has recorded 3,984 of 5,616 measurements, including 1 that did not validate.
+- 2026-12-30 20:35 UTC — Both full sweeps finished. Native Rust won 672 of 1,401 valid single-worker pairs, including 526 by over 5%. Rust passed all 1,404 cases. The same three OpenBLAS failures were excluded. Running three-block checks on eight threaded cases under the same validation policy, then 91 single-worker cases on the combined build.
 <!-- parallel-run -->
 
 ## Linux x86-64 tuning on AMD EPYC 9554

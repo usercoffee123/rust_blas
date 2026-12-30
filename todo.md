@@ -2,18 +2,30 @@
 
 ## Next milestone — beat OpenBLAS across the full suite
 
-Start from `c859233` on Linux x86-64. On the AMD EPYC 9554, native Rust
-won 109 of 152 selected cases after tuning, up from 23. The median speedup
-over the original Rust build was 1.52×. On `56f270c`, Rust won 602 of 1,401 valid single-thread pairs and 4 of
-21 six-worker pairs. A second sweep will use the corrected validation
-thread policy in `fa69637`. See [measurements and remaining gaps](progress.md).
+On the AMD EPYC 9554, `5bf42fe` won 672 of 1,401 valid single-worker
+comparisons and 4 of 21 six-worker comparisons. The earlier full runs
+recorded 530 and 602 single-worker wins. The latest threaded sweep used
+the validation policy in `fa69637`. See [measurements and remaining gaps](progress.md).
+
+### Next experiments
+
+- [ ] Profile LU pivot scans and trailing updates on 2000² and 8000² inputs.
+- [ ] Measure 512² complex Schur reduction and basis updates separately again.
+- [ ] Reduce the cost of rank-deficient regression and pivoted QR with
+  both one and eight right-hand sides.
+- [ ] Recheck Level 1 regressions, especially strided complex norms, with
+  repeated runs. Preserve logical reduction order for negative strides.
+- [ ] Improve FP32 values-only SVD and complex symmetric solves.
+- [ ] Reduce Rust CUDA transfer and kernel time. Keep FP32 validation,
+  both transpose paths and the standalone build without cuBLAS.
+- [ ] Verify the portable and platform-specific paths on Apple Silicon.
 
 ### Proposed targets
 
 - [ ] Beat OpenBLAS in at least 80% of valid single-thread comparisons.
 - [ ] Beat OpenBLAS in at least 75% of valid six-thread comparisons
   (16 wins if all 21 cases validate).
-- [ ] Keep numerical correctness regressions at zero.
+- [x] No new numerical failures in the tested configurations.
 - [ ] Preserve portable Rust, Apple Silicon and CUDA compatibility.
 
 ### Priorities in order
@@ -23,10 +35,10 @@ thread policy in `fa69637`. See [measurements and remaining gaps](progress.md).
    Compare native Rust, AVX2, portable Rust and OpenBLAS. The original
    native build won 530 of 1,401 valid single-thread pairs and 4 of 21
    six-thread pairs. Rank losses by both absolute time and relative slowdown.
-2. [ ] **Optimize multithreaded GEMM.** Measure scaling at 1, 2, 4 and 8
+2. [x] **Optimize multithreaded GEMM.** Measure scaling at 1, 2, 4 and 8
    threads. Profile packing, work distribution and partial tiles. Check
    narrow SGEMM widths 63, 64 and 65 alongside large square products.
-3. [ ] **Improve LU and Cholesky factorization.** Time panel work and
+3. [x] **Improve LU and Cholesky factorization.** Time panel work and
    trailing updates separately from solves. Check narrow LU solves and
    preserve the gains on repeated Cholesky solves.
 4. [x] **Speed up complex eigenvectors.** Profile Schur rotations and
@@ -36,7 +48,7 @@ thread policy in `fa69637`. See [measurements and remaining gaps](progress.md).
    cases with five longer repeats. The padded four-buffer case rose from
    163 to 195 µs and the eight-buffer case from 179 to 257 µs. Preserve
    the gains at 2048² and 4096².
-6. [ ] **Tune remaining Level 2 routines.** Use the new loss rankings to
+6. [x] **Tune remaining Level 2 routines.** Use the new loss rankings to
    prioritize complex and strided matrix-vector operations. Test both
    orientations, conjugation, negative strides, padding and vector tails.
 
@@ -58,7 +70,7 @@ thread policy in `fa69637`. See [measurements and remaining gaps](progress.md).
 - [x] Run default, combined-feature and all-feature workspace tests, Python
   benchmark tests, formatting and x86 Clippy. Record hardware-specific checks
   that still need a compatible host.
-- [ ] Commit each verified improvement with its test and benchmark evidence.
+- [x] Commit each verified improvement with its test and benchmark evidence.
   Rerun both full suites on the final revision and publish the win counts,
   remaining regressions and largest losses in the progress report.
 

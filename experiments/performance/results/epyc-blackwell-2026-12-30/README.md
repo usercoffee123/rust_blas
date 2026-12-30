@@ -52,3 +52,13 @@ runs with only the `cuda-rust` feature and needs no cuBLAS.
 [Final scaling](scale2.csv) uses the code at `5bf42fe`, the corrected
 validation policy and two rounds per block. The eight-worker results are
 quota-limited. Each series has its own single-worker denominator.
+
+## Repeated six-worker controls
+
+[Eight repeated cases](confirm.csv) use the same validation timeout on
+both revisions. Each median covers three blocks with one timed round.
+The previous binary was built from `56f270c`, the new one from `5bf42fe`.
+The last column is the previous Rust time divided by the new Rust time.
+The OpenBLAS comparison uses the new run's paired times. This isolates
+the runner policy from the code changes, though process order, frequency
+changes and shared host conditions can still affect timings.
