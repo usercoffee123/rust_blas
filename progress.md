@@ -6,6 +6,7 @@
 - 21:15 UTC — Pushed the seven completed commits through 843b2e1 and verified the remote branch. Started clean builds for the six-worker and single-worker comparisons. Next up are FP32 values-only SVD and symmetric and Hermitian indefinite solves.
 - 21:19 UTC — The first 49 of 84 six-worker measurements passed validation. Queued isolated tests for FP32 values-only SVD, multi-RHS indefinite solves and mirrored matrix-vector products. Builds and timing runs share a hardware lock.
 - 21:24 UTC — All 84 measurements in the [six-worker sweep](experiments/performance/results/epyc-blackwell-2026-12-30/843b2e1-6t.csv) validated. Native Rust won 5 of 21 pairs, four by over 5%, with a median paired speedup of 0.921×. AVX2 won four and portable Rust won none. The 25 focused SVD and solve tests passed.
+- 21:25 UTC — All [34 SVD and indefinite solve comparisons](experiments/performance/results/epyc-blackwell-2026-12-30/svd-indefinite.csv) validated across three two-round blocks. Of those, 30 improved by over 5% against 843b2e1. The updated Rust build beat OpenBLAS on 16 cases, 12 by over 5%. FP32 values-only SVD at 192 × 96 fell from 3.47 ms to 0.498 ms. Complex FP32 symmetric solves at 512² with 16 right-hand sides fell from 4.44 to 1.72 ms.
 
 ## December 30 follow-up from e7666f4
 

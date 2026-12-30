@@ -463,6 +463,69 @@ fn pivot_at(
     Ok((width, pivot))
 }
 
+// Keep each pivot row local across the sweep. Fixed widths let the
+// compiler vectorize across right-hand sides without changing the order
+// of the updates to any entry. Upper storage reverses the row walk.
+fn update_rows<T: LapackScalar, const BACKWARD: bool>(
+    order: Order,
+    a: MatrixRef<'_, T>,
+    b: &mut MatrixMut<'_, T>,
+    start: usize,
+    end: usize,
+) {
+    fn fixed<T: LapackScalar, const N: usize, const BACKWARD: bool>(
+        order: Order,
+        a: MatrixRef<'_, T>,
+        b: &mut MatrixMut<'_, T>,
+        start: usize,
+        end: usize,
+    ) {
+        for i in start..end {
+            let pivot = order.index(i);
+            let mut row: [T; N] = b.row(pivot).try_into().unwrap();
+            for j in end..order.n {
+                let other = order.index(j);
+                let scale = a[(other, pivot)];
+                if BACKWARD {
+                    let scale = order.conj(scale);
+                    let src: &[T; N] = b.row(other).try_into().unwrap();
+                    for c in 0..N {
+                        row[c] = row[c] - scale * src[c];
+                    }
+                } else {
+                    let dst: &mut [T; N] = b.row_mut(other).try_into().unwrap();
+                    for c in 0..N {
+                        dst[c] = dst[c] - scale * row[c];
+                    }
+                }
+            }
+            if BACKWARD {
+                b.row_mut(pivot).copy_from_slice(&row);
+            }
+        }
+    }
+
+    match b.cols() {
+        1 => fixed::<T, 1, BACKWARD>(order, a, b, start, end),
+        4 => fixed::<T, 4, BACKWARD>(order, a, b, start, end),
+        8 => fixed::<T, 8, BACKWARD>(order, a, b, start, end),
+        16 => fixed::<T, 16, BACKWARD>(order, a, b, start, end),
+        _ => {
+            for i in start..end {
+                for j in end..order.n {
+                    let (p, q) = (order.index(i), order.index(j));
+                    let scale = a[(q, p)];
+                    if BACKWARD {
+                        subtract_row(b, p, q, order.conj(scale));
+                    } else {
+                        subtract_row(b, q, p, scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn solve<T: LapackScalar>(
     triangle: Triangle,
     a: MatrixRef<'_, T>,
@@ -508,16 +571,7 @@ where
     while k < n {
         let (width, pivot) = pivot_at(order, pivots, k)?;
         swap_rows(&mut b, order.index(k + width - 1), pivot);
-        for j in k + width..n {
-            for i in k..k + width {
-                subtract_row(
-                    &mut b,
-                    order.index(j),
-                    order.index(i),
-                    order.stored(a, j, i),
-                );
-            }
-        }
+        update_rows::<T, false>(order, a, &mut b, k, k + width);
         if width == 1 {
             let diagonal = order.stored(a, k, k);
             for value in b.row_mut(order.index(k)) {
@@ -543,16 +597,7 @@ where
         };
         let k = end - width;
         let (_, pivot) = pivot_at(order, pivots, k)?;
-        for i in k..end {
-            for j in end..n {
-                subtract_row(
-                    &mut b,
-                    order.index(i),
-                    order.index(j),
-                    order.conj(order.stored(a, j, i)),
-                );
-            }
-        }
+        update_rows::<T, true>(order, a, &mut b, k, end);
         swap_rows(&mut b, order.index(end - 1), pivot);
         end = k;
     }

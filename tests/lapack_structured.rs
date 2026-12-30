@@ -239,8 +239,13 @@ fn structured_singular_and_invalid_factors_leave_rhs_unchanged() {
 
 #[test]
 fn indefinite_factors_use_two_by_two_pivots_and_keep_unused_triangle() {
+    for columns in [1, 2, 4, 8, 16, 17] {
+        check_indefinite_columns(columns);
+    }
+}
+
+fn check_indefinite_columns(columns: usize) {
     let n = 7;
-    let columns = 2;
     for hermitian in [false, true] {
         let mut a = vec![Complex64::default(); n * n];
         for i in 0..n {
