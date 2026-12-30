@@ -12,6 +12,8 @@
 - 21:33 UTC — All first 804 fixtures validated across native, AVX2, portable Rust and OpenBLAS. The 1,024 × 512 DGELS timing was unusually slow. Queued a matched rerun of 25 QR, least-squares and SVD cases to separate timing spread from regressions.
 - 21:38 UTC — The [843b2e1 single-worker sweep](experiments/performance/results/epyc-blackwell-2026-12-30/843b2e1-1t.csv) finished with 672 native wins in 1,401 valid pairs, unchanged from 5bf42fe. Of those wins, 517 exceeded 5%. Median paired speedup was 0.995×. All 4,212 Rust measurements validated. The three invalid results were OpenBLAS DSDOT at length 32, CROTG and ZROTG.
 - 21:41 UTC — The [22-case LU repeat](experiments/performance/results/epyc-blackwell-2026-12-30/lu-widths.csv) validated in three blocks. Rust won 18 pairs against OpenBLAS, 15 by over 5%. FP64 GETRS with eight RHS at 1,024² fell from 1.20 to 0.306 ms. The 2,048² workflow with 32 repeated eight-RHS solves fell from 320 to 201 ms. The expanded tests cover 1, 8, 16 and 32 RHS, padded factors, pivots and partial tiles.
+- 21:42 UTC — The [25-case recheck](experiments/performance/results/epyc-blackwell-2026-12-30/qr-gap-recheck.csv) compared 5bf42fe with 843b2e1. The 1,024 × 512 DGELS slowdown did not repeat. Medians were 29.64 and 29.63 ms. Three pivoted QR cases improved by 7.6–15.6% in speed. No case lost more than 5%.
+- 21:44 UTC — The integrated trial passed 362 all-feature workspace tests, 306 combined-feature tests, 205 default tests and 38 Python benchmark tests. Formatting, strict x86 and CUDA backend Clippy checks, and portable Apple target compilation passed. The added indefinite solve test checks row padding for both triangles.
 
 ## December 30 follow-up from e7666f4
 

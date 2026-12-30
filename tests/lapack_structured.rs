@@ -293,10 +293,17 @@ fn check_indefinite_columns(columns: usize) {
                 n - 1
             };
             assert!(matches!(pivots[first], SymmetricPivot::Pair(_)));
-            let mut b = rhs(&a, n, &x, columns, Transpose::None);
-            let mut b_driver = b.clone();
+            let mut b_driver = rhs(&a, n, &x, columns, Transpose::None);
+            let stride = columns + 3;
+            let mut b = vec![sentinel; n * stride];
+            for (dst, src) in b
+                .chunks_exact_mut(stride)
+                .zip(b_driver.chunks_exact(columns))
+            {
+                dst[..columns].copy_from_slice(src);
+            }
             let a_view = MatrixRef::new(&factor, n, n).unwrap();
-            let b_view = MatrixMut::new(&mut b, n, columns).unwrap();
+            let b_view = MatrixMut::with_stride(&mut b, n, columns, stride).unwrap();
             if hermitian {
                 hetrs(triangle, a_view, &pivots, b_view)
             } else {
@@ -311,9 +318,14 @@ fn check_indefinite_columns(columns: usize) {
                 sysv(triangle, a_view, &mut pivots, b_view)
             }
             .unwrap();
-            for ((actual, other), &wanted) in b.into_iter().zip(b_driver).zip(&x) {
+            for (row, want) in b.chunks_exact(stride).zip(x.chunks_exact(columns)) {
+                for (&actual, &wanted) in row.iter().zip(want) {
+                    close(actual, wanted);
+                }
+                assert_eq!(&row[columns..], &[sentinel; 3]);
+            }
+            for (actual, &wanted) in b_driver.into_iter().zip(&x) {
                 close(actual, wanted);
-                close(other, wanted);
             }
             for i in 0..n {
                 for j in 0..n {

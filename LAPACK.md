@@ -70,6 +70,12 @@ factorization failure. Fortran LAPACK's argument order, column-major
 storage, one-based pivots, and integer `INFO` codes differ from this API.
 [Reference LAPACK routine documentation](https://www.netlib.org/lapack/explore-html/)
 
+On x86-64, a non-transposed FP64 `getrs` can use AVX2 or AVX-512 for
+contiguous B with 1, 8, 16 or 32 columns and at least 128 rows.
+The factor may have row padding. A single right-hand side uses
+matrix-vector updates between diagonal blocks. Wider panels reuse
+each solved row for four destinations.
+
 ## QR and least squares
 
 `geqrf` stores R and the Householder vector tails in A. Pass a tau
@@ -120,10 +126,16 @@ triangle. Eigenvalues are returned in ascending order. With
 The Hermitian path uses only the real part of each diagonal entry.
 
 `gesvd` borrows A read-only and computes singular values in descending
-order with one-sided Jacobi sweeps. Optional U and Vᴴ views can request
-thin or full singular vectors independently. `gelss` uses the singular
-values and the supplied cutoff to determine rank and find a minimum-norm
-least-squares solution. The driver accepts a negative cutoff to select
+order. Optional U and Vᴴ views can request thin or full singular vectors
+independently. For real values-only problems with smaller dimension
+16–512 and aspect ratio at most 8, the routine first tries the smaller
+of AᵀA and AAᵀ. Products and sums use FP64 even for FP32 inputs. The
+routine accepts the result only when the scale and spectrum checks pass
+and the estimated condition number is below 8. Otherwise it falls back
+to the existing Jacobi path, which can retain small singular directions.
+
+`gelss` uses the singular values and the supplied cutoff to determine
+rank and find a minimum-norm least-squares solution. The driver accepts a negative cutoff to select
 machine epsilon. [Netlib LAPACK SVD routines](https://netlib.org/lapack/explore-html/d1/d7f/group__gesvd.html)
 
 ## General and generalized eigenproblems
@@ -154,6 +166,10 @@ column, with `2 * lower + upper + 1` slots and the diagonal in slot
 
 Symmetric and Hermitian indefinite solves use Bunch–Kaufman pivots with
 one- and two-row blocks. The chosen triangle stores the factors.
+For 1, 4, 8 or 16 right-hand sides, each pivot row stays in local
+storage throughout an update. Other widths use the general row loop.
+Both paths support either triangle and padded right-hand sides.
+
 `gecon` estimates a reciprocal condition number from dense LU factors
 and the original matrix norm. `gerfs` uses the original matrix and
 those factors to refine a solution and estimate forward and backward
