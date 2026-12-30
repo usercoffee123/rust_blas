@@ -132,3 +132,36 @@ pub(super) fn inventory(all_sizes: bool) -> Vec<Case> {
     });
     cases
 }
+
+pub(super) fn write_catalog(cases: &[Case]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "case\tlevel\troutine\tprecision\tm\tn\tk\tpad\tinc\ttransposes\tprotocol\tpeak_bytes"
+    )?;
+    for case in cases {
+        let (m, n, k) = (case.m as u64, case.n as u64, case.k as u64);
+        let fp32 = case.routine == Routine::Sgemm;
+        let (precision, scalar_bytes) = if fp32 { ("f32", 4) } else { ("f64", 8) };
+        let (pad, peak) = if case.routine.is_gemm() {
+            // Inputs, validation outputs, and an allowance for packing or GPU staging.
+            (0, scalar_bytes * (2 * m * k + 2 * k * n + 3 * m * n))
+        } else {
+            let ld = case.leading_dimension as u64;
+            // Both source layouts, the mutable factors, and factorization scratch.
+            (ld - n, scalar_bytes * (3 * n * ld + n * n + 1024 * n))
+        };
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{precision}\t{m}\t{n}\t{k}\t{pad}\t1\t{}\t{}\t{}",
+            case.id,
+            case.level(),
+            &case.routine.name()[1..],
+            if case.routine.is_gemm() { "nn" } else { "" },
+            case.timing(),
+            peak + (32 << 20)
+        )?;
+    }
+    Ok(())
+}

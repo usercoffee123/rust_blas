@@ -12,11 +12,15 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[macro_use]
+#[path = "../support/compare_library.rs"]
+mod compare_library;
 mod cases;
 mod ffi;
 mod fixture_data;
 mod kernels;
 mod lapack_cases;
+mod lapack_fixture;
 mod lapacke;
 mod profile;
 
@@ -68,6 +72,7 @@ enum Route {
 impl Route {
     fn name(bits: u8) -> &'static str {
         match bits {
+            1 if compare_library::is_blis() => "blis",
             1 => "openblas",
             2 => "portable",
             4 => "sme",
@@ -109,6 +114,7 @@ struct Options {
     threaded: bool,
     workers: NonZeroUsize,
     list: bool,
+    catalog: bool,
     validate_only: bool,
 }
 
@@ -128,6 +134,7 @@ impl Options {
             threaded: false,
             workers: NonZeroUsize::MIN,
             list: false,
+            catalog: false,
             validate_only: false,
         };
         let mut args = env::args().skip(1);
@@ -183,10 +190,11 @@ impl Options {
                     options.workers = value().parse().expect("positive CPU worker count")
                 }
                 "--list" => options.list = true,
+                "--catalog" => options.catalog = true,
                 "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_compare [--list | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling for CPU GEMM | --threaded for all cases] [--threads N]");
+                    println!("blas_compare [--list | --catalog | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling for CPU GEMM | --threaded for all cases] [--threads N]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -498,6 +506,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     };
     let cases = options.select();
+    if options.catalog {
+        cases::write_catalog(&cases).expect("write case catalog");
+        return std::process::ExitCode::SUCCESS;
+    }
     if options.list {
         for case in &cases {
             println!("{}", case.id);
@@ -568,14 +580,32 @@ fn main() -> std::process::ExitCode {
             "Metal unavailable; select CPU backends"
         );
     }
-    let (vendor, core, threads) = unsafe {
-        let workers = i32::try_from(options.workers.get()).expect("OpenBLAS worker count fits i32");
-        ffi::openblas_set_num_threads(workers);
-        (
-            CStr::from_ptr(ffi::openblas_get_config()).to_string_lossy(),
-            CStr::from_ptr(ffi::openblas_get_corename()).to_string_lossy(),
-            ffi::openblas_get_num_threads(),
-        )
+    let (vendor, core, threads) = if compare_library::is_blis() {
+        assert!(
+            cases.iter().all(|case| case.routine.is_gemm()),
+            "BLIS supplies CBLAS only"
+        );
+        assert_eq!(
+            options.backends,
+            [Backend::OpenBlas],
+            "select a single BLIS arm"
+        );
+        compare_library::blis_configuration(options.workers.get())
+    } else {
+        unsafe {
+            let workers =
+                i32::try_from(options.workers.get()).expect("OpenBLAS worker count fits i32");
+            ffi::openblas_set_num_threads(workers);
+            (
+                CStr::from_ptr(ffi::openblas_get_config())
+                    .to_string_lossy()
+                    .into_owned(),
+                CStr::from_ptr(ffi::openblas_get_corename())
+                    .to_string_lossy()
+                    .into_owned(),
+                ffi::openblas_get_num_threads(),
+            )
+        }
     };
     assert_eq!(
         threads as usize,

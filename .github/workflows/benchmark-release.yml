@@ -1,0 +1,83 @@
+name: Benchmark comparisons
+
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Fixture tier
+        type: choice
+        options: [smoke, standard, extended, exhaustive]
+        default: smoke
+      repeats:
+        description: Independent process blocks
+        type: number
+        default: 6
+      case_file:
+        description: Optional repository-relative manifest of exact case IDs
+        type: string
+        default: ""
+      include_intel:
+        description: Include the local Intel chart fixtures
+        type: boolean
+        default: false
+      include_mlx:
+        description: Include MLX on the M4 runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: m4
+            labels: [self-hosted, macOS, ARM64, blas-benchmark-m4]
+          - platform: x86-64
+            labels: [self-hosted, linux, X64, blas-benchmark-x86]
+    runs-on: ${{ matrix.labels }}
+    concurrency:
+      group: blas-benchmark-${{ matrix.platform }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Measure the frozen comparison
+        env:
+          BENCHMARK_PLATFORM: ${{ matrix.platform }}
+          BENCHMARK_TIER: ${{ inputs.tier }}
+          BENCHMARK_REPEATS: ${{ inputs.repeats }}
+          BENCHMARK_CASE_FILE: ${{ inputs.case_file }}
+          BENCHMARK_INCLUDE_INTEL: ${{ inputs.include_intel }}
+          BENCHMARK_INCLUDE_MLX: ${{ inputs.include_mlx }}
+          BENCHMARK_MLX_PYTHON: ${{ vars.BENCHMARK_MLX_PYTHON }}
+          BENCHMARK_RESULTS: target/performance-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -- --suite core --suite workflow --tier "$BENCHMARK_TIER" \
+            --repeats "$BENCHMARK_REPEATS" --out "$BENCHMARK_RESULTS" \
+            --provider openblas --provider portable --provider blis --provider faer
+          if test "$BENCHMARK_PLATFORM" = m4; then
+            set -- "$@" --suite dispatch --provider native --provider metal
+            if test "$BENCHMARK_INCLUDE_MLX" = true; then
+              set -- "$@" --provider mlx
+              if test -n "$BENCHMARK_MLX_PYTHON"; then
+                set -- "$@" --mlx-python "$BENCHMARK_MLX_PYTHON"
+              fi
+            fi
+          fi
+          if test "$BENCHMARK_INCLUDE_INTEL" = true; then
+            set -- "$@" --suite intel
+          fi
+          if test -n "$BENCHMARK_CASE_FILE"; then
+            set -- "$@" --case-file "$BENCHMARK_CASE_FILE"
+          fi
+          scripts/benchmark "$@"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: blas-benchmark-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: target/performance-${{ github.run_id }}-${{ github.run_attempt }}

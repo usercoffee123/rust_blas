@@ -2,4 +2,18 @@
 set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+previous=
+advanced=
+for argument do
+    case "$previous:$argument" in
+        --suite:core|--suite:intel|--suite:dispatch|--suite:workflow) advanced=yes ;;
+        *:--suite=core|*:--suite=intel|*:--suite=dispatch|*:--suite=workflow) advanced=yes ;;
+        *:--provider|*:--provider=*|*:--baseline|*:--baseline=*) advanced=yes ;;
+        *:--tier|*:--tier=*|*:--catalog|*:--max-memory-mib|*:--max-memory-mib=*) advanced=yes ;;
+    esac
+    previous=$argument
+done
+if test -n "$advanced"; then
+    exec python3 "$repo/experiments/performance/run-benchmark-suite.py" "$@"
+fi
 exec python3 "$repo/experiments/performance/run-blas-comparison.py" --quick --mode auto "$@"

@@ -3,8 +3,7 @@ use std::ffi::c_char;
 pub(super) const ROW_MAJOR: i32 = 101;
 pub(super) const NO_TRANS: i32 = 111;
 
-#[link(name = "openblas")]
-extern "C" {
+cblas_symbols! {
     pub(super) fn openblas_set_num_threads(threads: i32);
     pub(super) fn openblas_get_config() -> *const c_char;
     pub(super) fn openblas_get_corename() -> *const c_char;

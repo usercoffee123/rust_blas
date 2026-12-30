@@ -324,6 +324,10 @@ sweep through 8,000, or `--thread-sweep` for worker caps of 1, 2, 4, and 8.
 The first run can build the pinned OpenBLAS when GNU Fortran and the build
 tools are installed. [Benchmark options](experiments/performance/blas-comparison.md)
 
+Use `./scripts/benchmark --suite core --tier smoke` for a broader comparison
+and `--suite workflow` for end-to-end applications. The suite can compare
+OpenBLAS, BLIS, faer, and the supported Rust and Metal paths. [Benchmark suite](experiments/performance/benchmark-suite.md)
+
 ### Find the implementation
 
 | Area | Start here | Tests |

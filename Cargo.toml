@@ -28,6 +28,7 @@ ndarray = { version = "0.17", optional = true }
 rayon = { version = "1.12", optional = true }
 blas-rust-sme = { version = "0.1.0", path = "backends/sme", optional = true }
 blas-rust-metal = { version = "0.1.0", path = "backends/metal", optional = true }
+faer = { version = "=0.24.4", default-features = false, features = ["std", "rayon", "linalg"], optional = true }
 
 [features]
 ndarray = ["dep:ndarray"]
@@ -37,6 +38,7 @@ sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]
 metal = ["dep:blas-rust-metal"]
 openblas-bench = []
+bench-faer = ["dep:faer"]
 reference-blas = []
 reference-lapack = ["reference-blas"]
 
@@ -45,3 +47,15 @@ name = "blas_compare"
 path = "benches/blas_compare/main.rs"
 harness = false
 required-features = ["openblas-bench"]
+
+[[bench]]
+name = "blas_suite"
+path = "benches/blas_suite/main.rs"
+harness = false
+required-features = ["openblas-bench"]
+
+[[bench]]
+name = "blas_providers"
+path = "benches/blas_providers/main.rs"
+harness = false
+required-features = ["bench-faer"]

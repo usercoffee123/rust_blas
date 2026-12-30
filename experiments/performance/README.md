@@ -1,5 +1,9 @@
 # Performance measurements
 
+Use the [benchmark suite](benchmark-suite.md) for BLAS Levels 1–3, LAPACK,
+application workflows, and machine-specific dispatch studies across
+open-source providers.
+
 The [Intel oneMKL workload guide](blas-comparison.md) documents the
 `blas_compare` benchmark, OpenBLAS build, repeatable run plans, and timing
 reports for BLAS and LAPACK.

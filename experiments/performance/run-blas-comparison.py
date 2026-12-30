@@ -166,6 +166,8 @@ def environment(directory):
     if not shared.is_file():
         raise ValueError(f"missing OpenBLAS linker name {shared}")
     env = os.environ.copy()
+    env["BLAS_COMPARE_CBLAS_LIBRARY"] = str(shared.resolve(strict=True))
+    env["BLAS_COMPARE_CBLAS_PROVIDER"] = "openblas"
     loader = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[loader] = os.pathsep.join([str(directory), *filter(None, [env.get(loader)])])
     # Cargo's encoded flags preserve paths containing spaces as single arguments.
