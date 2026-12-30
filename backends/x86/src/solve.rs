@@ -63,16 +63,36 @@ pub fn unit_lower_panel(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; 32]])
     }
 }
 
-/// Solve L U X = B after pivoting. Both triangles share the LU storage.
-pub fn lu_panel(cpu: Cpu, lu: &[f64], stride: usize, b: &mut [[f64; 32]]) {
-    unit_lower_panel(cpu, lu, stride, b);
-    // SAFETY: unit_lower_panel checked the matrix extent and Cpu guarantees
-    // the selected feature set.
+/// Solve L U X = B after pivoting, with 8, 16 or 32 right-hand sides.
+/// Both triangles share the LU storage. The caller checks the U diagonal.
+pub fn lu_panel<const N: usize>(cpu: Cpu, lu: &[f64], stride: usize, b: &mut [[f64; N]]) {
+    assert!(matches!(N, 8 | 16 | 32));
+    let n = b.len();
+    if n == 0 {
+        return;
+    }
+    assert!(stride >= n && lu.len() >= n && (n - 1) <= (lu.len() - n) / stride);
+    // SAFETY: Cpu guarantees the selected feature set. Each vector
+    // group divides N and the extent check covers both triangles.
     unsafe {
         if cpu.wide {
-            upper_wide::<4>(lu, stride, b);
+            match N {
+                8 => {
+                    wide::<N, 1, false, true>(lu, stride, b);
+                    upper_wide::<N, 1>(lu, stride, b);
+                }
+                16 => {
+                    wide::<N, 2, false, true>(lu, stride, b);
+                    upper_wide::<N, 2>(lu, stride, b);
+                }
+                _ => {
+                    wide::<N, 4, false, true>(lu, stride, b);
+                    upper_wide::<N, 4>(lu, stride, b);
+                }
+            }
         } else {
-            upper_narrow::<2>(lu, stride, b);
+            narrow::<N, 2, false, true>(lu, stride, b);
+            upper_narrow::<N, 2>(lu, stride, b);
         }
     }
 }
@@ -182,9 +202,14 @@ macro_rules! solve {
         }
 
         #[target_feature(enable = $feature)]
-        unsafe fn $upper<const V: usize>(lu: &[f64], stride: usize, b: &mut [[f64; 32]]) {
+        unsafe fn $upper<const N: usize, const V: usize>(
+            lu: &[f64],
+            stride: usize,
+            b: &mut [[f64; N]],
+        ) {
+            debug_assert_eq!(N % (V * $lanes), 0);
             let n = b.len();
-            for offset in (0..32).step_by(V * $lanes) {
+            for offset in (0..N).step_by(V * $lanes) {
                 for start in (0..n).step_by(4).rev() {
                     let count = (n - start).min(4);
                     let (pending, solved) = b[start..].split_at_mut(count);
@@ -193,7 +218,7 @@ macro_rules! solve {
                         &lu[base + start..base + n]
                     });
                     let mut sums = [[$splat(0.); V]; 4];
-                    // SAFETY: V * lanes divides 32 and each load/store accesses
+                    // SAFETY: V * lanes divides N and each load/store accesses
                     // one whole vector within the current right-hand-side row.
                     unsafe {
                         for i in 0..count {

@@ -560,8 +560,8 @@ pub(crate) fn getrs_with_workspace<T: LapackScalar>(
             swap_rows(&mut b, index, pivot);
         }
         #[cfg(all(feature = "x86", target_arch = "x86_64"))]
-        if n >= 256
-            && matches!(b.cols(), 1 | 32)
+        if n >= 128
+            && matches!(b.cols(), 1 | 8 | 16 | 32)
             && gemm.as_deref().is_none_or(GemmWorkspace::uses_x86)
             && T::try_lu_solve(lu, &mut b)
         {
@@ -632,6 +632,18 @@ pub(super) fn try_solve(lu: MatrixRef<'_, f64>, b: &mut MatrixMut<'_, f64>) -> b
     };
     match cols {
         1 => solve_vector(cpu, lu, data),
+        8 => blas_rust_x86::solve::lu_panel(
+            cpu,
+            lu.backing_slice(),
+            lu.row_stride(),
+            data.as_chunks_mut::<8>().0,
+        ),
+        16 => blas_rust_x86::solve::lu_panel(
+            cpu,
+            lu.backing_slice(),
+            lu.row_stride(),
+            data.as_chunks_mut::<16>().0,
+        ),
         32 => blas_rust_x86::solve::lu_panel(
             cpu,
             lu.backing_slice(),

@@ -5,8 +5,10 @@ use blas_rust_x86::Cpu;
 
 #[test]
 fn pivoted_lu_solves_with_padded_factor_and_partial_tiles() {
-    for n in 256..260 {
+    for n in (128..132).chain(256..260) {
         check::<1>(n);
+        check::<8>(n);
+        check::<16>(n);
         check::<32>(n);
     }
 }
@@ -46,15 +48,10 @@ fn check<const N: usize>(n: usize) {
             assert!((actual - expected).abs() < 1e-12);
         }
     };
-    if N == 32 {
+    if N != 1 {
         for cpu in [Cpu::avx2(), Cpu::avx512()].into_iter().flatten() {
             let mut rhs = b.clone();
-            blas_rust_x86::solve::lu_panel(
-                cpu,
-                &lu,
-                stride,
-                rhs.as_flattened_mut().as_chunks_mut::<32>().0,
-            );
+            blas_rust_x86::solve::lu_panel(cpu, &lu, stride, &mut rhs);
             check(&rhs);
         }
     }
