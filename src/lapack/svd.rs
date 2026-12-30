@@ -19,6 +19,7 @@ impl<T> Default for SvdWork<T> {
     fn default() -> Self {
         Self {
             jacobi: JacobiWork {
+                gram: Vec::new(),
                 basis: Vec::new(),
                 columns: Vec::new(),
                 rotations: Vec::new(),
@@ -38,6 +39,7 @@ impl<T> Default for SvdWork<T> {
 }
 
 struct JacobiWork<T> {
+    gram: Vec<f64>,
     basis: Vec<T>,
     columns: Vec<T>,
     rotations: Vec<T>,
@@ -264,10 +266,9 @@ fn svd_with_magnitudes<T: SvdScalar>(
         && u.is_none()
         && vh.is_none()
         && magnitudes.is_empty()
-        && (16..=GRAM_LIMIT).contains(&n)
-        && m >= n
-        && m <= 4 * n
-        && try_gram_values(a, singular, &mut scratch.columns)?
+        && (16..=GRAM_LIMIT).contains(&k)
+        && m.max(n) <= 8 * k
+        && try_gram_values(a, singular, &mut scratch.columns, &mut scratch.gram)?
     {
         return Ok(());
     }
@@ -296,6 +297,7 @@ fn svd_with_magnitudes<T: SvdScalar>(
     let need_rotations = if wide { u.is_some() } else { vh.is_some() };
     let need_left = if wide { vh.is_some() } else { u.is_some() };
     let JacobiWork {
+        gram: _,
         basis,
         columns,
         rotations,
@@ -552,7 +554,7 @@ fn complex_gram<T: SvdScalar>(
     true
 }
 
-const GRAM_LIMIT: usize = 32;
+const GRAM_LIMIT: usize = 512;
 
 // The squared-spectrum route uses a tight condition bound before returning
 // any singular value. Jacobi handles problems with smaller directions.
@@ -560,19 +562,25 @@ fn try_gram_values<T: SvdScalar>(
     a: MatrixRef<'_, T>,
     singular: &mut [T::Real],
     columns: &mut Vec<T>,
+    storage: &mut Vec<f64>,
 ) -> Result<bool, LapackError> {
-    let (m, n) = a.shape();
+    // Use the smaller of AᵀA and AAᵀ. The caller bounds n by GRAM_LIMIT.
+    let (m, n) = (a.rows().max(a.cols()), a.rows().min(a.cols()));
     resize_matrix(columns, m, n)?;
-    read_columns(a, columns, m, false)?;
+    read_columns(a, columns, m, a.rows() < a.cols())?;
+    resize_workspace(storage, n * n + 3 * n, 0.)?;
+    let (gram, scratch) = storage.split_at_mut(n * n);
+    let (diagonal, scratch) = scratch.split_at_mut(n);
+    let (off, work) = scratch.split_at_mut(n);
+    off.fill(0.);
 
-    let mut gram = [[0.; GRAM_LIMIT]; GRAM_LIMIT];
     let mut scale: f64 = 0.;
     for (i, x) in columns.chunks_exact(m).enumerate() {
-        let diagonal = matrix_dot_adjoint(x, x).real().into();
+        let diagonal = T::svd_inner(x, x).real().into();
         if !f64::is_finite(diagonal) || diagonal == 0. {
             return Ok(false);
         }
-        gram[i][i] = diagonal;
+        gram[i * n + i] = diagonal;
         scale = scale.max(diagonal);
     }
     if !(f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt()).contains(&scale) {
@@ -580,25 +588,24 @@ fn try_gram_values<T: SvdScalar>(
     }
     let inverse = scale.recip();
     for (i, x) in columns.chunks_exact(m).enumerate() {
-        gram[i][i] *= inverse;
+        gram[i * n + i] *= inverse;
         for (j, y) in columns.chunks_exact(m).enumerate().skip(i + 1) {
-            let dot: f64 = matrix_dot_adjoint(x, y).real().into();
-            gram[i][j] = dot * inverse;
+            let dot: f64 = T::svd_inner(x, y).real().into();
+            gram[i * n + j] = dot * inverse;
         }
     }
 
-    let mut diagonal = [0.; GRAM_LIMIT];
-    let mut off = [0.; GRAM_LIMIT];
-    let diagonal = &mut diagonal[..n];
-    let off = &mut off[..n];
-    gram_tridiagonal(&mut gram[..n], diagonal, off);
+    gram_tridiagonal(gram, diagonal, off, work);
     if !tridiagonal_ql(diagonal, off, |_, _, _| {}) {
         return Ok(false);
     }
     diagonal.sort_unstable_by(|x, y| y.total_cmp(x));
     // Squaring the spectrum amplifies relative error at the bottom.
     // Accept only condition numbers strictly below eight.
-    if diagonal[0] <= 0. || diagonal[n - 1] <= diagonal[0] / 64. {
+    if !diagonal.iter().all(|v| v.is_finite())
+        || diagonal[0] <= 0.
+        || diagonal[n - 1] <= diagonal[0] / 64.
+    {
         return Ok(false);
     }
     let root = scale.sqrt();
@@ -610,15 +617,15 @@ fn try_gram_values<T: SvdScalar>(
 
 // Reduce the upper triangle by Householder similarities. The vector and
 // workspace are restricted to the trailing block at each step.
-fn gram_tridiagonal(gram: &mut [[f64; GRAM_LIMIT]], diagonal: &mut [f64], off: &mut [f64]) {
-    let n = gram.len();
+fn gram_tridiagonal(gram: &mut [f64], diagonal: &mut [f64], off: &mut [f64], work: &mut [f64]) {
+    let n = diagonal.len();
     for (k, diagonal) in diagonal.iter_mut().enumerate() {
-        let (leading, trailing) = gram.split_at_mut(k + 1);
-        *diagonal = leading[k][k];
+        let (leading, trailing) = gram.split_at_mut((k + 1) * n);
+        *diagonal = leading[k * n + k];
         if k + 1 == n {
             break;
         }
-        let v = &mut leading[k][k + 1..n];
+        let v = &mut leading[k * n + k + 1..];
         let (head, tail) = v.split_first_mut().expect("nonempty reflector");
         let tail_squared = crate::simd::dot_f64(tail, tail);
         if tail_squared == 0. {
@@ -634,9 +641,9 @@ fn gram_tridiagonal(gram: &mut [[f64; GRAM_LIMIT]], diagonal: &mut [f64], off: &
         *head = 1.;
         off[k] = beta;
 
-        let mut work = [0.; GRAM_LIMIT];
         let work = &mut work[..v.len()];
-        for (i, row) in trailing.iter().enumerate() {
+        work.fill(0.);
+        for (i, row) in trailing.chunks_exact(n).enumerate() {
             let active = &row[k + 1 + i..n];
             work[i] += crate::simd::dot_f64(active, &v[i..]);
             for (entry, &value) in work[i + 1..].iter_mut().zip(&active[1..]) {
@@ -647,7 +654,7 @@ fn gram_tridiagonal(gram: &mut [[f64; GRAM_LIMIT]], diagonal: &mut [f64], off: &
         for (entry, &value) in work.iter_mut().zip(v.iter()) {
             *entry = tau * (*entry + correction * value);
         }
-        for (i, row) in trailing.iter_mut().enumerate() {
+        for (i, row) in trailing.chunks_exact_mut(n).enumerate() {
             for ((entry, &x), &y) in row[k + 1 + i..n].iter_mut().zip(&v[i..]).zip(&work[i..]) {
                 *entry -= v[i] * y + work[i] * x;
             }
@@ -1327,7 +1334,7 @@ mod gram_tests {
             let a = MatrixRef::with_stride(&a, ROWS, N, STRIDE).unwrap();
             let mut values = [-1.; N];
             assert_eq!(
-                try_gram_values(a, &mut values, &mut Vec::new()).unwrap(),
+                try_gram_values(a, &mut values, &mut Vec::new(), &mut Vec::new()).unwrap(),
                 accepted,
                 "smallest={smallest:e}, scale={scale:e}",
             );
@@ -1346,6 +1353,41 @@ mod gram_tests {
     }
 
     #[test]
+    fn guarded_wide_values_reuse_storage_and_reject_small_directions() {
+        let mut columns = Vec::new();
+        let mut gram = Vec::new();
+        for n in [super::GRAM_LIMIT, 49] {
+            let stride = 2 * n + 3;
+            let mut data = vec![f64::NAN; n * stride];
+            let mut values = vec![-1.; n];
+            // Rotate pairs of orthogonal rows. The singular values stay
+            // known while the Gram matrix has nonzero off-diagonals.
+            let sigma = |i: usize| 2. - i as f64 / n as f64;
+            for (i, row) in data.chunks_exact_mut(stride).enumerate() {
+                row[..2 * n].fill(0.);
+                let j = i ^ 1;
+                if j < n {
+                    row[i] = 0.8 * sigma(i);
+                    row[j] = if i < j { 0.6 } else { -0.6 } * sigma(j);
+                } else {
+                    row[i] = sigma(i);
+                }
+            }
+            let a = MatrixRef::with_stride(&data, n, 2 * n, stride).unwrap();
+            assert!(try_gram_values(a, &mut values, &mut columns, &mut gram).unwrap());
+            for (i, &v) in values.iter().enumerate() {
+                assert!((v - sigma(i)).abs() < 2e-13);
+            }
+            data[..2 * n].fill(0.);
+            data[n] = 1e-14;
+            let a = MatrixRef::with_stride(&data, n, 2 * n, stride).unwrap();
+            assert!(!try_gram_values(a, &mut values, &mut columns, &mut gram).unwrap());
+            gesvd(a, &mut values, None, None).unwrap();
+            assert!((values[n - 1] / 1e-14 - 1.).abs() < 2e-13);
+        }
+    }
+
+    #[test]
     fn values_only_preserves_a_tiny_nonzero_direction_after_gram_fallback() {
         const N: usize = 16;
         let mut a = [0.; 2 * N * N];
@@ -1356,7 +1398,7 @@ mod gram_tests {
         a[N + 1] = 1e-12;
         let a = MatrixRef::new(&a, 2 * N, N).unwrap();
         let mut values = [-1.; N];
-        assert!(!try_gram_values(a, &mut values, &mut Vec::new()).unwrap());
+        assert!(!try_gram_values(a, &mut values, &mut Vec::new(), &mut Vec::new()).unwrap());
         assert_eq!(values, [-1.; N]);
         gesvd(a, &mut values, None, None).unwrap();
         assert!((values[N - 1] / (1e-12 / 2_f64.sqrt()) - 1.).abs() < 2e-13);
