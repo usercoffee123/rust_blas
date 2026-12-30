@@ -192,7 +192,13 @@ where
         for (u, panel) in left.chunks_exact_mut(panel_len).enumerate() {
             let row = u * MR;
             let rows = MR.min(m - row);
-            if opts.op_a == Transpose::None {
+            if opts.op_a == Transpose::None && T::PARTS == 1 && rows == MR {
+                // Pack a complete micro-panel in one pass over its destination.
+                let src: [_; MR] = std::array::from_fn(|i| &call.a.row(row + i)[p..p + depth]);
+                for (q, dst) in panel.iter_mut().enumerate() {
+                    *dst = std::array::from_fn(|i| src[i][q].parts()[0]);
+                }
+            } else if opts.op_a == Transpose::None {
                 for i in 0..rows {
                     let src = &call.a.row(row + i)[p..p + depth];
                     for (dst, &a) in panel.chunks_exact_mut(T::PARTS).zip(src) {
