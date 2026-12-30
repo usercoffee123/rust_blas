@@ -456,7 +456,11 @@ pub(super) fn apply_one<T: LapackComplex>(
     #[cfg(all(feature = "x86", target_arch = "x86_64"))]
     let mut c = c;
     #[cfg(all(feature = "x86", target_arch = "x86_64"))]
-    if c.cols() >= 64 && c.rows() >= 16 && T::try_apply_reflector(side, v, tau, &mut c, work) {
+    if match side {
+        Side::Right => c.cols() >= 16,
+        Side::Left => c.cols() >= 64 && c.rows() >= 16,
+    } && T::try_apply_reflector(side, v, tau, &mut c, work)
+    {
         return;
     }
     match side {
@@ -491,6 +495,56 @@ fn apply<T: LapackComplex>(
     scratch: &mut Scratch<T>,
 ) {
     let (m, n) = c.shape();
+    let Scratch { vector, work } = scratch;
+    // Amortize packing over multiple reflectors and at least 512 bytes
+    // per column. Short FP32 columns are faster in row-major storage.
+    if side == Side::Left && size_of_val(&vector[..m]) >= 512 && n < 32 && tau.len() >= 8 {
+        // Apply the adjoint product from the right so projections and
+        // updates traverse contiguous columns. For plain transpose use
+        // (Qᵀ C)ᵀ = Cᵀ Q instead.
+        let len = m.checked_mul(n).and_then(|len| len.checked_add(n));
+        if len.is_some_and(|len| resize_workspace(work, len, T::zero()).is_ok()) {
+            let (temp, data) = work.split_at_mut(n);
+            let mut rows = MatrixMut::new(data, n, m).expect("packed right-hand sides");
+            let adjoint = |x: T| {
+                if op == Transpose::Transpose {
+                    x
+                } else {
+                    x.conj()
+                }
+            };
+            for i in 0..m {
+                for (j, &x) in c.row(i).iter().enumerate() {
+                    rows[(j, i)] = adjoint(x);
+                }
+            }
+            let right_op = if op == Transpose::None {
+                Transpose::ConjugateTranspose
+            } else {
+                Transpose::None
+            };
+            apply_reflectors(Side::Right, right_op, a, tau, &mut rows, vector, temp);
+            for i in 0..m {
+                for (j, x) in c.row_mut(i).iter_mut().enumerate() {
+                    *x = adjoint(rows[(j, i)]);
+                }
+            }
+            return;
+        }
+    }
+    apply_reflectors(side, op, a, tau, c, vector, work);
+}
+
+fn apply_reflectors<T: LapackComplex>(
+    side: Side,
+    op: Transpose,
+    a: MatrixRef<'_, T>,
+    tau: &[T],
+    c: &mut MatrixMut<'_, T>,
+    vector: &mut [T],
+    work: &mut [T],
+) {
+    let (m, n) = c.shape();
     let forward = (side == Side::Left) == (op != Transpose::None);
     for index in 0..tau.len() {
         let k = if forward {
@@ -502,7 +556,7 @@ fn apply<T: LapackComplex>(
         if scalar == T::zero() {
             continue;
         }
-        let v = &mut scratch.vector[..a.rows() - k];
+        let v = &mut vector[..a.rows() - k];
         read_reflector(a, k, v);
         if op == Transpose::Transpose {
             for entry in v.iter_mut() {
@@ -518,7 +572,7 @@ fn apply<T: LapackComplex>(
             Side::Left => subview(c, k, 0, m - k, n),
             Side::Right => subview(c, 0, k, m, n - k),
         };
-        apply_one(side, v, scalar, output, &mut scratch.work);
+        apply_one(side, v, scalar, output, work);
     }
 }
 
