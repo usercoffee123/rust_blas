@@ -48,7 +48,7 @@ impl<'a> BlockGemm<'a> {
             .filter(|w| w.uses_x86() && w.supports_row_jobs())
     }
 
-    pub(super) fn x86(&self) -> bool {
+    pub(crate) fn x86(&self) -> bool {
         self.workspace
             .as_deref()
             .is_some_and(GemmWorkspace::uses_x86)

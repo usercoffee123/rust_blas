@@ -182,7 +182,16 @@ fn factor_packed_lu_panel<T: LapackScalar>(
         && T::TILED_TRIANGULAR_LEFT
         && !crate::backend::portable::NEON
     {
-        factor_lu_leaf(panel.as_chunks_mut::<NATIVE_INNER_BLOCK>().0, pivots)
+        let leaf = panel.as_chunks_mut::<NATIVE_INNER_BLOCK>().0;
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        let native = if blocks.x86() && rows >= 128 {
+            T::try_lu_leaf(leaf, pivots)
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "x86", target_arch = "x86_64")))]
+        let native = None;
+        native.unwrap_or_else(|| factor_lu_leaf(leaf, pivots))
     } else {
         let mut view = MatrixMut::new(panel, rows, width).expect("packed LU panel");
         factor_lu_panel(&mut view, pivots, 0, width)
@@ -722,4 +731,46 @@ fn fused_leaf_preserves_ties_and_resumes_pivot_search_after_a_zero() {
     assert_eq!(pivots[3], N + 2);
     assert_eq!(pivots, expected);
     assert_eq!(panel, reference);
+}
+
+#[cfg(all(test, feature = "x86", target_arch = "x86_64"))]
+#[test]
+fn vector_leaf_matches_scalar_pivots_and_factor_bits() {
+    use blas_rust_x86::{lu::factor_leaf, Cpu};
+    let Some(cpu) = Cpu::avx512() else { return };
+    let compare = |mut panel: Vec<[f64; 32]>| {
+        let mut reference = panel.clone();
+        let mut pivots = [0; 32];
+        let mut expected = [0; 32];
+        let result = factor_lu_leaf(&mut reference, &mut expected);
+        let got = factor_leaf(cpu, &mut panel, &mut pivots).unwrap();
+        assert_eq!(got.map_err(|index| LapackError::Singular { index }), result);
+        assert_eq!(pivots, expected);
+        for (&a, &b) in panel.as_flattened().iter().zip(reference.as_flattened()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    };
+    let mut seed = 17u64;
+    for n in 128..136 {
+        let panel = (0..n)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    seed as i64 as f64 / (1u64 << 63) as f64
+                })
+            })
+            .collect();
+        compare(panel);
+    }
+    let mut panel = vec![[0.; 32]; 128];
+    for (j, row) in panel.iter_mut().take(32).enumerate() {
+        row[j] = 1.;
+    }
+    // A cross-lane tie, a zero pivot and a subnormal pivot.
+    panel[39][0] = -3.;
+    panel[40][0] = 3.;
+    panel[1][1] = 0.;
+    panel[2][2] = f64::from_bits(3);
+    panel[113][2] = f64::from_bits(2);
+    compare(panel);
 }

@@ -96,6 +96,14 @@ pub trait LapackScalar: MatrixScalar {
     }
     #[cfg(all(feature = "x86", target_arch = "x86_64"))]
     #[doc(hidden)]
+    fn try_lu_leaf(
+        _panel: &mut [[Self; 32]],
+        _pivots: &mut [usize],
+    ) -> Option<Result<(), LapackError>> {
+        None
+    }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    #[doc(hidden)]
     fn try_lu_solve(_factor: MatrixRef<'_, Self>, _b: &mut MatrixMut<'_, Self>) -> bool {
         false
     }
@@ -128,6 +136,13 @@ macro_rules! lapack_scalar {
                     below: MatrixMut<'_, Self>,
                 ) -> bool {
                     cholesky::try_parallel_panel(gemm, diagonal, below)
+                }
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                fn try_lu_leaf(panel: &mut [[Self; 32]], pivots: &mut [usize]) -> Option<Result<(), LapackError>> {
+                    let cpu = crate::backend::x86::detect()?;
+                    let result = blas_rust_x86::lu::factor_leaf(cpu, panel, pivots)?;
+                    report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+                    Some(result.map_err(|index| LapackError::Singular { index }))
                 }
                 #[cfg(all(feature = "x86", target_arch = "x86_64"))]
                 fn try_lu_solve(factor: MatrixRef<'_, Self>, b: &mut MatrixMut<'_, Self>) -> bool {

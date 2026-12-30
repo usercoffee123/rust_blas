@@ -4,6 +4,7 @@
 
 pub mod complex_rows;
 pub mod eigen;
+pub mod lu;
 #[cfg(all(feature = "threading", target_os = "linux"))]
 pub mod numa;
 pub mod solve;
