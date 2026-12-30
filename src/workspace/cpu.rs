@@ -100,6 +100,21 @@ impl GemmWorkspace {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_d_upper_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+    ) -> bool {
+        // Registered backends still own the rectangular update dispatch.
+        self.backend.is_none()
+            && self
+                .sme
+                .as_mut()
+                .is_some_and(|sme| sme.try_upper_solve(a, diagonal, b))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_d_lower_solve(
         &mut self,
         a: MatrixRef<'_, f64>,

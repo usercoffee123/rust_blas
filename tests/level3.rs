@@ -1179,6 +1179,9 @@ fn workspace_triangular_solve_handles_odd_order_and_padding() {
         (16, 19, 1., N),
         (16, 16, 2., N),
         (16, 19, 1., T),
+        (73, 76, 1., N),
+        (73, 76, 1., T),
+        (73, 76, 2., N),
     ] {
         check_workspace_triangular_solve(rhs, stride, alpha, op);
     }

@@ -117,10 +117,11 @@ impl SmeGemm {
         Self::supports_f32_layout(a, b, out).then(|| {
             // A blocked job can fill one SME engine. Splitting among workers
             // that fit on the same performance cluster duplicates RHS packing.
-            let limit = if self
-                .sme
-                .blocked_f32_scratch_lengths(size.m, size.n, size.k)
-                .is_some()
+            let limit = if size.m.max(size.n) <= 3072
+                && self
+                    .sme
+                    .blocked_f32_scratch_lengths(size.m, size.n, size.k)
+                    .is_some()
                 && (2..=self.sme.single_performance_cluster_cores()).contains(&limit)
             {
                 1
@@ -531,6 +532,37 @@ impl SmeGemm {
                 upper,
             )
             .unwrap_or(false)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_upper_solve(
+        &mut self,
+        a: MatrixRef<'_, f64>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f64>,
+    ) -> bool {
+        let (m, n) = b.shape();
+        let Some((left, right)) = self.sme.upper_trsm_scratch_lengths(m, n) else {
+            return false;
+        };
+        let ldb = b.row_stride();
+        a.shape() == (m, m)
+            && grow(&mut self.a_f64, left)
+            && grow(&mut self.b_f64, right)
+            && self
+                .sme
+                .try_dtrsm_upper(
+                    m,
+                    n,
+                    a.backing_slice(),
+                    a.row_stride(),
+                    b.backing_slice_mut(),
+                    ldb,
+                    &mut self.a_f64[..left],
+                    &mut self.b_f64[..right],
+                    diagonal == crate::Diagonal::Unit,
+                )
+                .unwrap_or(false)
     }
 
     #[cfg(feature = "sme2-gemm")]

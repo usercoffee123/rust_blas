@@ -91,6 +91,37 @@ fn installed_backend_receives_checked_views_and_preserves_fallbacks() {
     assert_eq!(result, [9.]);
 }
 
+#[cfg(feature = "sme2-gemm")]
+#[test]
+fn upper_triangular_solve_preserves_installed_backend_priority() {
+    use blas_rust::{Diagonal, Side, Triangle};
+
+    if !blas_rust_sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm()) {
+        return;
+    }
+    let (m, rhs_cols) = (129, 65);
+    let mut a = vec![0.; m * m];
+    for (i, row) in a.chunks_exact_mut(m).enumerate() {
+        row[i] = 2.;
+    }
+    let mut rhs = vec![2.; m * rhs_cols];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut workspace = GemmWorkspace::new().with_backend(HostKernel(calls.clone()));
+    assert!(workspace
+        .trsm(
+            1.,
+            MatrixRef::new(&a, m, m).unwrap(),
+            Transpose::None,
+            Side::Left,
+            Triangle::Upper,
+            Diagonal::NonUnit,
+            MatrixMut::new(&mut rhs, m, rhs_cols).unwrap(),
+        )
+        .unwrap());
+    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert!(rhs.iter().all(|&entry| entry == 1.));
+}
+
 struct LocalKernel(Rc<Cell<usize>>);
 
 impl KernelBackend for LocalKernel {

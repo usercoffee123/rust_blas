@@ -549,6 +549,20 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
         blocks.used_sme = true;
         return Ok(());
     }
+    #[cfg(feature = "sme2-gemm")]
+    if SOLVE
+        && tiled
+        && side == Side::Left
+        && upper
+        && alpha == T::one()
+        && b.cols() >= 64
+        && blocks.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_upper_solve(workspace, a, diagonal, &mut b)
+        })
+    {
+        blocks.used_sme = true;
+        return Ok(());
+    }
     let block_cols = if blocks
         .workspace
         .as_deref()

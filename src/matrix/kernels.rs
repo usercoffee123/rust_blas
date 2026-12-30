@@ -82,6 +82,15 @@ pub trait Scalar: Sized {
         false
     }
     #[cfg(feature = "sme2-gemm")]
+    fn workspace_upper_solve(
+        _workspace: &mut GemmWorkspace,
+        _a: MatrixRef<'_, Self>,
+        _diagonal: crate::Diagonal,
+        _b: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
+    #[cfg(feature = "sme2-gemm")]
     fn workspace_lower_solve(
         _workspace: &mut GemmWorkspace,
         _a: MatrixRef<'_, Self>,
@@ -287,6 +296,16 @@ impl Scalar for f64 {
         upper: bool,
     ) -> bool {
         workspace.try_d_narrow_solve(a, diagonal, b, upper)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_upper_solve(
+        workspace: &mut GemmWorkspace,
+        a: MatrixRef<'_, Self>,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        workspace.try_d_upper_solve(a, diagonal, b)
     }
 
     #[cfg(feature = "sme2-gemm")]

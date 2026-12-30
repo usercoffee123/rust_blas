@@ -498,6 +498,71 @@ int blas_rust_sme_sgemm_packed_rhs(size_t m, size_t n, size_t k, const float *a,
     return 1;
 }
 
+// Adapted from OpenBLAS kernel/arm64/sme2_gemm_tile.h.
+/***************************************************************************
+Copyright (c) 2026, The OpenBLAS Project
+All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in
+the documentation and/or other materials provided with the
+distribution.
+3. Neither the name of the OpenBLAS project nor the names of
+its contributors may be used to endorse or promote products
+derived from this software without specific prior written permission.
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE OPENBLAS PROJECT OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
+THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*****************************************************************************/
+__attribute__((always_inline, target("sme2")))
+static inline void sgemm_load_four_rows(const float *c, size_t ldc, unsigned slice)
+    __arm_streaming __arm_inout("za") {
+    __asm__ volatile(
+        "ptrue pn8.s\n"
+        "ld1w {z16.s, z20.s, z24.s, z28.s}, pn8/z, [%[p0]]\n"
+        "ld1w {z17.s, z21.s, z25.s, z29.s}, pn8/z, [%[p1]]\n"
+        "ld1w {z18.s, z22.s, z26.s, z30.s}, pn8/z, [%[p2]]\n"
+        "ld1w {z19.s, z23.s, z27.s, z31.s}, pn8/z, [%[p3]]\n"
+        "mova za0h.s[%w[slice], 0:3], {z16.s-z19.s}\n"
+        "mova za1h.s[%w[slice], 0:3], {z20.s-z23.s}\n"
+        "mova za2h.s[%w[slice], 0:3], {z24.s-z27.s}\n"
+        "mova za3h.s[%w[slice], 0:3], {z28.s-z31.s}\n"
+        :
+        : [p0] "r"(c), [p1] "r"(c + ldc), [p2] "r"(c + 2 * ldc),
+          [p3] "r"(c + 3 * ldc), [slice] "Ucj"(slice)
+        : "p8", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31", "memory");
+}
+
+__attribute__((always_inline, target("sme2")))
+static inline void sgemm_store_four_rows(float *c, size_t ldc, unsigned slice)
+    __arm_streaming __arm_inout("za") {
+    __asm__ volatile(
+        "ptrue pn8.s\n"
+        "mova {z16.s-z19.s}, za0h.s[%w[slice], 0:3]\n"
+        "mova {z20.s-z23.s}, za1h.s[%w[slice], 0:3]\n"
+        "mova {z24.s-z27.s}, za2h.s[%w[slice], 0:3]\n"
+        "mova {z28.s-z31.s}, za3h.s[%w[slice], 0:3]\n"
+        "st1w {z16.s, z20.s, z24.s, z28.s}, pn8, [%[p0]]\n"
+        "st1w {z17.s, z21.s, z25.s, z29.s}, pn8, [%[p1]]\n"
+        "st1w {z18.s, z22.s, z26.s, z30.s}, pn8, [%[p2]]\n"
+        "st1w {z19.s, z23.s, z27.s, z31.s}, pn8, [%[p3]]\n"
+        :
+        : [p0] "r"(c), [p1] "r"(c + ldc), [p2] "r"(c + 2 * ldc),
+          [p3] "r"(c + 3 * ldc), [slice] "Ucj"(slice)
+        : "p8", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31", "memory");
+}
+
 // 16-by-64 tiles reuse one A vector across four adjacent output tiles.
 __attribute__((target("sme2")))
 static void sgemm_16x64_tiles(size_t rows, size_t cols, size_t depth, const float *a,
@@ -510,7 +575,20 @@ static void sgemm_16x64_tiles(size_t rows, size_t cols, size_t depth, const floa
             const float *bp = b + j * depth;
             const size_t live = cols - j < 64 ? cols - j : 64;
             float *dst = c + i * ldc + j;
-            if (accumulate) {
+            const int next_column = cols - j > 64;
+            if (next_column || rows - i > 16) {
+                const float *next = next_column ? dst + 64 : c + (i + 16) * ldc;
+                const size_t next_width = next_column ? cols - j - 64 : cols;
+                for (size_t r = 0; r < 16; ++r) {
+                    __builtin_prefetch(next + r * ldc, 0, 2);
+                    if (next_width > 32)
+                        __builtin_prefetch(next + r * ldc + 32, 0, 2);
+                }
+            }
+            if (accumulate && live == 64) {
+                for (unsigned r = 0; r < 16; r += 4)
+                    sgemm_load_four_rows(dst + r * ldc, ldc, r);
+            } else if (accumulate) {
                 for (size_t r = 0; r < 16; ++r) {
                     float *out = dst + r * ldc;
                     svld1_hor_za32(0, r, all, out);
@@ -541,6 +619,11 @@ static void sgemm_16x64_tiles(size_t rows, size_t cols, size_t depth, const floa
                 STEP(av, bp + p * 64);
             }
 #undef STEP
+            if (live == 64) {
+                for (unsigned r = 0; r < 16; r += 4)
+                    sgemm_store_four_rows(dst + r * ldc, ldc, r);
+                continue;
+            }
             for (size_t r = 0; r < 16; ++r) {
                 float *out = dst + r * ldc;
                 svst1_hor_za32(0, r, all, out);

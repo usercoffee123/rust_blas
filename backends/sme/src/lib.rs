@@ -179,6 +179,17 @@ extern "C" {
         transposed: std::ffi::c_int,
         retain_right: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    fn blas_sme2_dtrsm_upper(
+        m: usize,
+        n: usize,
+        a: *const f64,
+        lda: usize,
+        b: *mut f64,
+        ldb: usize,
+        left: *mut f64,
+        right: *mut f64,
+        unit: std::ffi::c_int,
+    ) -> std::ffi::c_int;
     fn blas_sme2_lu_subtract_packed(
         m: usize,
         n: usize,
@@ -349,13 +360,13 @@ fn blocked_f32_config(k: usize) -> (usize, usize, usize) {
         // the full-depth packed RHS within the cluster's shared L2 cache.
         (F32_BLOCK_ROWS, 768, 2048)
     } else {
-        (F32_BLOCK_ROWS, F32_BLOCK_COLS, F32_BLOCK_DEPTH)
+        let blocks = k.div_ceil(1536);
+        let depth = k.div_ceil(blocks).div_ceil(16) * 16;
+        (256, 768, depth)
     }
 }
 
 const F32_BLOCK_ROWS: usize = 128;
-const F32_BLOCK_COLS: usize = 2048;
-const F32_BLOCK_DEPTH: usize = 1024;
 
 #[cfg(feature = "sme2-gemm")]
 const F64_BLOCK_ROWS: usize = 384;
@@ -892,6 +903,64 @@ impl Sme {
         self.dtrsm_lower(m, n, a, lda, b, ldb, left, right, unit, transposed, false)
     }
 
+    /// Returns the FP64 scratch lengths for a direct upper triangular solve.
+    #[cfg(feature = "sme2-gemm")]
+    pub fn upper_trsm_scratch_lengths(&self, m: usize, n: usize) -> Option<(usize, usize)> {
+        if !(128..=1536).contains(&m) || n < 64 || !self.dgemm {
+            return None;
+        }
+        let padded = m.div_ceil(8) * 8;
+        Some((padded * (padded + 8) / 2, m * 64))
+    }
+
+    /// Solves an upper triangular FP64 system in place.
+    #[cfg(feature = "sme2-gemm")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_dtrsm_upper(
+        &self,
+        m: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        b: &mut [f64],
+        ldb: usize,
+        left: &mut [f64],
+        right: &mut [f64],
+        unit: bool,
+    ) -> Result<bool, ShapeMismatch> {
+        let Some((left_len, right_len)) = self.upper_trsm_scratch_lengths(m, n) else {
+            return Ok(false);
+        };
+        if !matrix_fits(m, m, lda, a.len())
+            || !matrix_fits(m, n, ldb, b.len())
+            || left.len() < left_len
+            || right.len() < right_len
+        {
+            return Err(ShapeMismatch);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // SAFETY: The checked lengths cover the strided views and packed
+        // panels. All writable slices are disjoint.
+        return Ok(unsafe {
+            blas_sme2_dtrsm_upper(
+                m,
+                n,
+                a.as_ptr(),
+                lda,
+                b.as_mut_ptr(),
+                ldb,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                unit.into(),
+            )
+        } != 0);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = unit;
+            Ok(false)
+        }
+    }
+
     /// Length in FP64 elements of the solved upper panel's packed strips.
     #[cfg(feature = "sme2-gemm")]
     pub fn packed_lu_rhs_len(cols: usize, depth: usize) -> Option<usize> {
@@ -1394,8 +1463,8 @@ impl Sme {
         k: usize,
     ) -> Option<(usize, usize)> {
         if !self.f32_sme2
-            || !(1536..=3072).contains(&m)
-            || !(1536..=3072).contains(&n)
+            || m < 1536
+            || n < 1536
             || m % 16 != 0
             || n % 16 != 0
             || k < 1536
