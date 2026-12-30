@@ -18,9 +18,14 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features sme2-gemv
       - run: cargo test --locked --features metal
-      - run: cargo test --locked --features x86,threading --test x86 --test threaded_gemm
+      - run: >-
+          cargo test --locked --features x86,threading
+          --lib --test x86 --test threaded_gemm --test x86_gemv
+          --test x86_complex_gemv --test x86_cholesky --test x86_factorization
       - name: Check CUDA fallback without a GPU
         run: CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda --test cuda
+      - name: Check Rust CUDA fallback without a GPU
+        run: CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda-rust --test cuda
 
   ndarray-downstream:
     name: Rust ndarray integration (${{ matrix.os }})
@@ -50,6 +55,7 @@ jobs:
           persist-credentials: false
       - run: python3 experiments/performance/test-blas-comparison-report.py
       - run: python3 experiments/performance/test-benchmark-suite-report.py
+      - run: python3 experiments/performance/test-benchmark-losses.py
       - run: python3 experiments/performance/test-benchmark-suite.py
       - run: |
           cargo bench --locked --features openblas-bench --bench blas_compare -- --list > /tmp/local-cases.txt
