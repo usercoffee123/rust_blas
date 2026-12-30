@@ -123,10 +123,12 @@ the driver's module API. The `cudarc/nvrtc` feature exposes the PTX container
 used by that API. The code never invokes NVRTC. Building with only `cuda-rust`
 leaves `cudarc/cublas` disabled.
 
-A block has 32 × 8 threads and covers 32 × 128 output elements. Each thread
-computes a 4 × 4 register tile with FP32 fused multiply-adds. The inner loop
-uses logical strides to handle transposed operands without materializing an
-extra transpose. Threads at partial tiles clamp unused input coordinates and
+For ordinary B, a 32 × 4 thread block covers 32 × 128 output elements.
+Each thread computes an 8 × 4 register tile using FP32 fused multiply-adds.
+For transposed B, a 16 × 8 block computes 32 × 64 elements of Cᵀ in 4 × 4
+tiles, swapping the operands so each thread reads B contiguously along K.
+Both kernels write C directly in row-major order without a temporary
+transpose. Threads at partial tiles clamp unused input coordinates and
 skip invalid stores. Zero beta skips the original C. The Rust and cuBLAS
 paths share host staging, synchronization, prepared weights and CPU fallback.
 When both features are enabled, `CudaWorkspace::new()` keeps using cuBLAS.

@@ -185,3 +185,35 @@ fn rust_kernel_checks_partial_tiles_against_f64() {
         }
     }
 }
+
+#[cfg(feature = "cuda-rust")]
+#[test]
+fn rust_kernel_single_row_transposed_rhs_keeps_two_term_tail() {
+    // All but one column in each tile of Cᵀ are inactive. Only the two
+    // terms beyond the last four-way unrolled iteration contribute.
+    let (n, k) = (4097, 258);
+    let mut x = vec![0.; k];
+    x[k - 2..].copy_from_slice(&[2., -1.]);
+    let mut y = vec![0.; n * k];
+    for (j, row) in y.chunks_exact_mut(k).enumerate() {
+        row[k - 2] = j as f32;
+        row[k - 1] = 3.;
+    }
+    let mut ws = CudaWorkspace::rust();
+    let a = MatrixRef::new(&x, 1, k).unwrap();
+    let rhs = ws.prepare_rhs(MatrixRef::new(&y, n, k).unwrap());
+    let mut c = vec![f32::NAN; n];
+    let opts = GemmOptions {
+        op_b: Transpose::Transpose,
+        ..Default::default()
+    };
+    let route = ws
+        .mul_mat_into_with_prepared_rhs(a, &rhs, &mut c, opts)
+        .unwrap();
+    if ws.is_available() || std::env::var_os("BLAS_REQUIRE_CUDA").is_some() {
+        assert_eq!(route, CudaGemmBackend::Cuda);
+    }
+    for (j, value) in c.into_iter().enumerate() {
+        assert_eq!(value, 2. * j as f32 - 3.);
+    }
+}

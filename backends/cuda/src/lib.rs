@@ -145,7 +145,10 @@ enum Engine {
     #[cfg(feature = "cublas")]
     CuBlas(sys::cublasHandle_t),
     #[cfg(feature = "rust-kernel")]
-    Rust(CudaFunction),
+    Rust {
+        normal: CudaFunction,
+        transposed: CudaFunction,
+    },
 }
 
 /// One stream and its GEMM engine. No CUDA libraries are linked at build time.
@@ -169,7 +172,7 @@ impl Drop for Cuda {
                     let _ = unsafe { result::destroy_handle(*handle) };
                 }
                 #[cfg(feature = "rust-kernel")]
-                Engine::Rust(_) => {} // CudaFunction retains and drops its module.
+                Engine::Rust { .. } => {} // CudaFunction retains and drops its module.
             }
         }
     }
@@ -217,8 +220,9 @@ impl Cuda {
         let stream = Self::stream()?;
         let ptx = Ptx::from_src(include_str!("../kernels/sgemm.ptx"));
         let module = stream.context().load_module(ptx).ok()?;
-        let function = module.load_function("sgemm").ok()?;
-        Some(Self::new(stream, Engine::Rust(function)))
+        let normal = module.load_function("sgemm").ok()?;
+        let transposed = module.load_function("sgemm_transpose_b").ok()?;
+        Some(Self::new(stream, Engine::Rust { normal, transposed }))
     }
 
     /// A failed stream synchronization retires this workspace. The caller
@@ -349,14 +353,20 @@ impl Cuda {
                     drop((_x, _y, _z));
                 }
                 #[cfg(feature = "rust-kernel")]
-                Engine::Rust(function) => {
+                Engine::Rust { normal, transposed } => {
                     let (m, n, k) = (p.m as u32, p.n as u32, p.k as u32);
                     let (ta, tb) = (u32::from(p.transpose_a), u32::from(p.transpose_b));
-                    // A warp traverses 32 columns. Each thread owns 4 × 4
-                    // outputs, so a block spans 32 rows and 128 columns.
+                    // For Bᵀ compute the product in swapped coordinates. Keep the
+                    // normal path if swapping would exceed CUDA's grid Y limit.
+                    let (function, grid_dim, block_dim) =
+                        if p.transpose_b && n.div_ceil(32) <= u32::from(u16::MAX) {
+                            (transposed, (m.div_ceil(64), n.div_ceil(32), 1), (16, 8, 1))
+                        } else {
+                            (normal, (n.div_ceil(128), m.div_ceil(32), 1), (32, 4, 1))
+                        };
                     let config = LaunchConfig {
-                        grid_dim: (n.div_ceil(128), m.div_ceil(32), 1),
-                        block_dim: (32, 8, 1),
+                        grid_dim,
+                        block_dim,
                         shared_mem_bytes: 0,
                     };
                     let mut launch = stream.launch_builder(function);
