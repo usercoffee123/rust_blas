@@ -26,6 +26,144 @@ when idle validators released the CPU sooner. Round five took 10.45 and
 10.38 ms respectively. The [updated runner](experiments/performance/benchmark-suite.md)
 records this setting and leaves timed OpenBLAS processes unchanged.
 
+### Rust CUDA on Blackwell
+
+The optional `cuda-rust` feature uses a Rust device kernel and the NVIDIA
+driver. It supports FP32 GEMM, transposed operands, padded host rows,
+alpha and beta, and reused device weights. Building the host uses stable
+Rust and embedded PTX. Nightly regeneration reproduced the PTX byte for
+byte. The [standalone example](examples/cuda_rust.rs) loaded neither cuBLAS
+nor NVRTC in the loader trace. With both features enabled, select
+`CudaWorkspace::rust()` explicitly. The existing `cuda` feature and
+`CudaWorkspace::new()` still allow the cuBLAS engine.
+
+The first version used a 4×4 register tile. The updated kernel uses 8×4
+for ordinary B and computes the transposed product in swapped coordinates
+when B is transposed. The following [paired GPU measurements](experiments/performance/results/epyc-blackwell-2026-12-30/cuda.csv)
+used a Blackwell RTX PRO 6000 Server Edition MIG 1g.24gb. Values are
+medians over six blocks of nine calls after three warm-ups. Each call
+includes staging, transfers and synchronization. Reuse excludes the first
+upload of B. Inputs are small integers so every output can be compared
+exactly. All comparisons passed and neither engine fell back to the CPU.
+
+| FP32 product | B reused | First Rust | Updated Rust | cuBLAS in updated run |
+|---|---|---:|---:|---:|
+| 256² | No | 129.6 µs | 115.9 µs | 70.3 µs |
+| 513² | No | 300.7 µs | 291.5 µs | 231.5 µs |
+| 1024² | No | 1.252 ms | 1.183 ms | 0.915 ms |
+| 1024² | Yes | 0.971 ms | 0.897 ms | 0.656 ms |
+| 2048² | Yes | 4.987 ms | 4.693 ms | 3.155 ms |
+| 1024², both transposed | Yes | 3.474 ms | 0.949 ms | 0.624 ms |
+| 2048², both transposed | Yes | 30.657 ms | 5.719 ms | 3.194 ms |
+
+The largest improvement in this table is 5.36× over the first Rust
+kernel. cuBLAS still won every matched median. Five integration tests
+passed with the GPU required, five with it hidden and five with both
+engines enabled. Compute Sanitizer reported zero memory errors.
+
+### CPU follow-up after the first sweep
+
+The [targeted data](experiments/performance/results/epyc-blackwell-2026-12-30/targeted.csv)
+use three two-round blocks per case. The baseline was `56f270c`. Each
+candidate was tested separately except that the GEMM tail kernel also
+uses the packing change.
+
+| Workload | Before | Candidate |
+|---|---:|---:|
+| SGEMM 4096×63×4096 | 31.30 ms | 24.78 ms |
+| SGEMM 4096×64×4096 | 31.20 ms | 23.87 ms |
+| SGEMM 4096×65×4096 | 40.35 ms | 28.80 ms |
+| SGEMM 2048×16×2048 | 3.88 ms | 1.87 ms |
+| CHER 512, padded | 254.40 µs | 51.05 µs |
+| DSPR 512 | 215.78 µs | 25.78 µs |
+| DGESVD 256×128, values | 14.70 ms | 0.91 ms |
+| DGESVD 192×96, values | 6.07 ms | 0.46 ms |
+
+All 48 symmetric and Hermitian update medians improved. Rust went from
+zero to 25 wins in that subset. The FP64 values-only SVD candidate won
+15 of 16 comparisons, up from four. Three small SVD medians regressed
+by 4–8%. The new path uses the smaller Gram matrix, limits its order to
+512, and retains the condition-number cutoff below eight. Ill-conditioned
+cases still use the existing fallback.
+
+In separate six-worker diagnostics, the lower Cholesky solver reduced
+the 4000² median from 226.63 to 95.95 ms. LU fell from 370.45 to 225.23 ms
+at 4000² and from 856.61 to 687.47 ms at 6000². These compared interleaved
+runs on synthetic matrices with known-solution checks. The full harness
+uses different fixtures.
+
+A 12-row GEMM kernel did worse overall than six rows. I excluded one
+duplicate build and recompiled that trial before comparing it. The
+eight-accumulator GEMV candidate reduced hot padded time from 126.64 to
+117.43 µs across ten blocks but slowed rotating and odd-width inputs.
+I kept the existing streaming implementation.
+
+### Initial CPU improvements over c859233
+
+The first targeted tests compared the CPU changes leading up to
+`56f270c` with `c859233`. Both versions used the
+same cached OpenBLAS 0.3.26 with system LAPACKE. The table shows median
+latencies from three blocks, with five longer blocks for the 1024² GEMV
+cases. Each version ran separately. Small differences can reflect noise.
+
+| Workload | Workers | Before | After |
+|---|---:|---:|---:|
+| Cholesky 2000² | 6 | 54.15 ms | 36.50 ms |
+| Cholesky 4000² | 6 | 238.14 ms | 210.10 ms |
+| LU 4000² | 6 | 377.96 ms | 376.19 ms |
+| DGEMM 4000² | 6 | 452.29 ms | 424.44 ms |
+| DGEMM 6000² | 6 | 1451.67 ms | 1413.11 ms |
+| SGEMM 6000² | 6 | 695.04 ms | 687.49 ms |
+| Complex eigenvectors 512² | 1 | 804.14 ms | 601.69 ms |
+| Complex eigenvalues 512² | 1 | 377.16 ms | 329.19 ms |
+| FP32 complex GEMV 257×253, stride 2 | 1 | 12.00 µs | 7.86 µs |
+| FP64 complex GEMV 257×253, stride 2 | 1 | 17.67 µs | 14.00 µs |
+| DGEMV 1024², padded, four buffers | 1 | 207.98 µs | 164.59 µs |
+| DGEMV 1024², eight buffers | 1 | 283.52 µs | 189.27 µs |
+| DGEMV 1024², padded, one buffer | 1 | 110.95 µs | 126.23 µs |
+
+The FP64 streaming path recovered the two rotating-buffer losses. The
+single-buffer padded case regressed by 14%. LU changed little and the
+512² complex eigenvector case still trails OpenBLAS. The larger 2048²
+and 4096² GEMV cases retain the four-row path.
+
+### Diagnostic profiles
+
+A separate instrumented build ran four times on synthetic inputs. These are
+the medians of the last three runs. On six workers, the 2048² LU panel phase
+took 22.65 ms and trailing updates took 59.73 ms. Cholesky spent 24.11 ms
+on panel work and 31.13 ms on updates. These measurements exclude RHS solves.
+In the single-thread 512² complex Schur calculation, reduction took 184 ms,
+basis rotations took 112 ms and other iteration work took 250 ms. Fine-grained
+timers add overhead.
+
+For single-thread FP32 products with M = K = 4096, packing A took 11.8–12.4 ms
+at widths 63, 64 and 65. The remaining computation after packing rose from
+19.1 ms at 64 to 28.6 ms at 65, consistent with an additional partial tile.
+
+### GEMM scaling on 5bf42fe
+
+Speedups use the median native time with one worker divided by the
+median time at each worker count. Each run used three blocks of two
+rounds. The machine limits the eight-worker run to 6.8 CPUs. The
+[scaling data](experiments/performance/results/epyc-blackwell-2026-12-30/scale2.csv)
+include absolute times. More workers did not always help at width 65.
+
+| Matrix product | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| L3-dgemm-1024x1024x1024-nn | 1.00× | 1.86× | 2.75× | 4.04× |
+| L3-sgemm-1024x1024x1024-nn | 1.00× | 1.66× | 2.18× | 3.67× |
+| L3-sgemm-4096x64x4096-nn-dispatch | 1.00× | 1.93× | 2.21× | 3.99× |
+| L3-sgemm-4096x63x4096-nn-dispatch | 1.00× | 1.94× | 2.42× | 5.24× |
+| L3-sgemm-4096x65x4096-nn-dispatch | 1.00× | 1.99× | 1.89× | 4.97× |
+
+### Verification on 5bf42fe
+
+Default, combined-feature and all-feature workspace release runs passed
+201, 299 and 355 tests respectively. Counts overlap. All 38 Python tests,
+workspace formatting, strict x86 Clippy, strict CUDA backend Clippy and
+the packaged ndarray consumer passed. Apple Silicon was unavailable.
+
 ### Work log
 
 - 2026-12-30 19:20 UTC — Started the Rust GPU backend, threaded GEMM and LU/Cholesky assignments. Building comparison workers from a frozen copy of c859233.
@@ -38,6 +176,8 @@ records this setting and leaves timed OpenBLAS processes unchanged.
 - 2026-12-30 19:55 UTC — The first four-provider sweep finished on 56f270c. Rust won 602 of 1,401 valid single-worker pairs, including 461 by more than 5%. OpenBLAS alone failed DSDOT-32, CROTG and ZROTG. An isolated experiment showed that idle OpenBLAS validation workers doubled some first-round Rust timings. We are testing a runner fix and retaining the original results.
 - 2026-12-30 20:00 UTC — Pushed the code and first report to optimize/rust-cuda-cpu. Packing full A panels in one pass reduced 4096×64×4096 SGEMM from 31.20 to 23.96 ms. Two GPU variants together beat the original Rust CUDA kernel on all 71 measured shape and transfer combinations. Integration tests are next. A duplicated experimental binary was excluded and queued for a clean rebuild.
 - 2026-12-30 20:05 UTC — Pushed the row updates, Cholesky solver, CUDA tuning and GEMM tail kernel. All 48 rank-update medians improved and 25 now beat OpenBLAS. The 4000² Cholesky diagnostic dropped from 226.63 to 95.95 ms. The integrated CUDA kernel passed five tests with device execution required, five under CPU fallback and five with both engines. Compute Sanitizer found zero errors. Reviewing LU and singular-value candidates.
+- 2026-12-30 20:10 UTC — The second five-block GEMV run did not reproduce the hot-input gain consistently. Across ten blocks the candidate slowed both rotating cases and the odd padded matrix. Kept the original streaming path and froze 5bf42fe for release verification and both full sweeps.
+- 2026-12-30 20:15 UTC — All release checks passed on 5bf42fe. Default ran 201 tests, combined features ran 299 and the all-feature workspace ran 355. All 38 Python tests, strict x86 Clippy, formatting and the packaged ndarray consumer passed. Fresh workers finished building. The scaling and four-provider sweeps are running sequentially. The updated six-worker sweep has recorded 21 of 84 measurements, including 0 that did not validate.
 <!-- parallel-run -->
 
 ## Linux x86-64 tuning on AMD EPYC 9554
