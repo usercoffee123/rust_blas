@@ -940,7 +940,11 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
                 match op {
                     Op::Symv => cblas_dsymv(
                         ROW,
-                        UPPER,
+                        if case.triangle == Triangle::Upper {
+                            UPPER
+                        } else {
+                            ffi::LOWER
+                        },
                         m,
                         1.,
                         a.as_ptr(),
@@ -1065,7 +1069,9 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
             let output =
                 |out| MatrixMut::with_stride(out, m as usize, out_cols, ldc as usize).unwrap();
             match op {
-                Op::Symv => return mirror_route(mode, || level2::symv(tri, 1., av, &x, 0., out)),
+                Op::Symv => {
+                    return mirror_route(mode, || level2::symv(case.triangle, 1., av, &x, 0., out))
+                }
                 Op::Trsv => level2::trsv(tri, case.ta, diag, av, out),
                 Op::Trmv => level2::trmv(tri, case.ta, diag, av, out),
                 Op::Tbsv => level2::tbsv(tri, case.ta, diag, av, k as usize, out),

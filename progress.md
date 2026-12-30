@@ -15,6 +15,7 @@
 - 21:42 UTC — The [25-case recheck](experiments/performance/results/epyc-blackwell-2026-12-30/qr-gap-recheck.csv) compared 5bf42fe with 843b2e1. The 1,024 × 512 DGELS slowdown did not repeat. Medians were 29.64 and 29.63 ms. Three pivoted QR cases improved by 7.6–15.6% in speed. No case lost more than 5%.
 - 21:44 UTC — The integrated trial passed 362 all-feature workspace tests, 306 combined-feature tests, 205 default tests and 38 Python benchmark tests. Formatting, strict x86 and CUDA backend Clippy checks, and portable Apple target compilation passed. The added indefinite solve test checks row padding for both triangles.
 - 21:46 UTC — The [selected matrix-vector kernels](experiments/performance/results/epyc-blackwell-2026-12-30/mirrored-mv.csv) improved 35 of 35 medians against 843b2e1, with 34 gains above 5%. Rust beat OpenBLAS on 30 cases, 29 by over 5%. Specializing upper and lower storage separately recovered both small FP32 regressions. The 2,048² complex FP64 Hermitian product fell from 4.58 to 1.31 ms. Dense real symmetric products still trail OpenBLAS.
+- 22:28 UTC — Added three padded FP32 SYMV cases and three lower-triangle FP64 cases. All 17 dense and packed cases validated for native Rust, AVX2 and OpenBLAS across three two-round blocks. FP32 order 65 stayed portable and order 68 reached AVX-512. Native Rust beat OpenBLAS by 29% and 27% in throughput at FP32 orders 512 and 1,024. The new padded 833² Cholesky test passed with eight workers.
 
 ## December 30 follow-up from e7666f4
 

@@ -634,7 +634,20 @@ pub fn inventory(tier: usize) -> Vec<Case> {
     }
     presentation_cases(tier, &mut push);
     structured_precision_cases(&mut push);
-    dispatch_cases(tier, push);
+    dispatch_cases(tier, &mut push);
+    // At order 68 the first four FP32 rows share a 256-byte strip.
+    for n in [68, 512, 1024] {
+        push(Case {
+            pad: 3,
+            ..Case::new(Symv, S, n, n, 0)
+        });
+    }
+    for n in [128, 512, 1024] {
+        push(Case {
+            triangle: Triangle::Lower,
+            ..Case::new(Symv, D, n, n, 0)
+        });
+    }
     list
 }
 
