@@ -17,12 +17,30 @@ pub fn lower_cholesky<const N: usize>(cpu: Cpu, l: &[f64], stride: usize, b: &mu
     unsafe {
         if cpu.wide {
             match N {
-                32 | 64 | 128 => wide::<N, 4>(l, stride, b),
-                16 => wide::<N, 2>(l, stride, b),
-                _ => wide::<N, 1>(l, stride, b),
+                32 | 64 | 128 => wide::<N, 4, true>(l, stride, b),
+                16 => wide::<N, 2, true>(l, stride, b),
+                _ => wide::<N, 1, true>(l, stride, b),
             }
         } else {
-            narrow::<N, 2>(l, stride, b);
+            narrow::<N, 2, true>(l, stride, b);
+        }
+    }
+}
+
+/// Solve L X = B for one packed group of 32 right-hand sides.
+/// The caller has already checked the diagonal during factorization.
+pub fn lower_panel(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; 32]]) {
+    let n = b.len();
+    if n == 0 {
+        return;
+    }
+    assert!(stride >= n && l.len() >= n && (n - 1) <= (l.len() - n) / stride);
+    // SAFETY: the CPU token guarantees the selected instruction set.
+    unsafe {
+        if cpu.wide {
+            wide::<32, 4, false>(l, stride, b);
+        } else {
+            narrow::<32, 2, false>(l, stride, b);
         }
     }
 }
@@ -41,7 +59,7 @@ macro_rules! solve {
     ($name:ident, $feature:literal, $lanes:literal, $load:ident, $store:ident,
      $splat:ident, $submul:ident, $div:ident) => {
         #[target_feature(enable = $feature)]
-        unsafe fn $name<const N: usize, const V: usize>(
+        unsafe fn $name<const N: usize, const V: usize, const BACKWARD: bool>(
             l: &[f64],
             stride: usize,
             b: &mut [[f64; N]],
@@ -87,6 +105,9 @@ macro_rules! solve {
                             }
                         }
                     }
+                }
+                if !BACKWARD {
+                    continue;
                 }
                 for start in (0..n).step_by(4).rev() {
                     let count = (n - start).min(4);

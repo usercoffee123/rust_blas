@@ -76,6 +76,15 @@ pub trait LapackScalar: MatrixScalar {
     fn positive_diagonal(self) -> bool;
     #[doc(hidden)]
     fn root_diagonal(self) -> Self;
+    #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+    #[doc(hidden)]
+    fn try_cholesky_panel(
+        _gemm: &mut GemmWorkspace,
+        _diagonal: MatrixRef<'_, Self>,
+        _below: MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
     #[cfg(all(feature = "x86", target_arch = "x86_64"))]
     #[doc(hidden)]
     fn try_lower_cholesky_solve(
@@ -90,6 +99,14 @@ macro_rules! lapack_scalar {
     ($ty:ty, $magnitude:expr, $euclidean:expr $(, $solve:path)?) => {
         impl LapackScalar for $ty {
             $(
+                #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+                fn try_cholesky_panel(
+                    gemm: &mut GemmWorkspace,
+                    diagonal: MatrixRef<'_, Self>,
+                    below: MatrixMut<'_, Self>,
+                ) -> bool {
+                    cholesky::try_parallel_panel(gemm, diagonal, below)
+                }
                 #[cfg(all(feature = "x86", target_arch = "x86_64"))]
                 fn try_lower_cholesky_solve(factor: MatrixRef<'_, Self>, b: &mut MatrixMut<'_, Self>) -> bool {
                     $solve(factor, b)

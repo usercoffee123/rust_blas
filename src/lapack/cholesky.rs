@@ -378,7 +378,6 @@ fn factor<T: LapackScalar>(
 
         let trailing = n - end;
         let panel = &mut panel[..trailing * width];
-        let mut blocks = BlockGemm::new(Some(gemm));
         let solved = if block > BLOCK {
             let (before, mut after) = a.split_rows(end);
             let diagonal = before.as_ref().submatrix(first..end, first..end);
@@ -389,10 +388,19 @@ fn factor<T: LapackScalar>(
                 stride,
             )
             .expect("factor panel fits matrix");
-            blocks.try_solve_lower(diagonal, Diagonal::NonUnit, &mut below, true)
+            #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+            let parallel = T::try_cholesky_panel(gemm, diagonal, below.reborrow());
+            #[cfg(not(all(feature = "threading", feature = "x86", target_arch = "x86_64")))]
+            let parallel = false;
+            let mut solver = BlockGemm::new(Some(gemm));
+            let done =
+                parallel || solver.try_solve_lower(diagonal, Diagonal::NonUnit, &mut below, true);
+            report_block_backend(&solver);
+            done
         } else {
             false
         };
+        let mut blocks = BlockGemm::new(Some(gemm));
         if solved {
             for (i, row) in panel.chunks_exact_mut(width).enumerate() {
                 row.copy_from_slice(&a.row(end + i)[first..end]);
@@ -502,6 +510,64 @@ fn factor<T: LapackScalar>(
         report_block_backend(&blocks);
     }
     Ok(())
+}
+
+// A lower panel consists of independent row solves. Transpose 32 rows at
+// a time into private scratch so each worker can use the forward half of
+// the vectorized Cholesky solve without a second, matrix-sized transpose.
+#[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+pub(super) fn try_parallel_panel(
+    gemm: &mut GemmWorkspace,
+    diagonal: MatrixRef<'_, f64>,
+    mut below: MatrixMut<'_, f64>,
+) -> bool {
+    let workers = gemm.num_threads().get();
+    if !gemm.uses_x86()
+        || !gemm.supports_row_jobs()
+        || diagonal.rows() > MEDIUM_BLOCK
+        || below.rows() / workers < 64
+        || diagonal.shape() != (below.cols(), below.cols())
+    {
+        return false;
+    }
+    let Some(cpu) = crate::backend::x86::detect().filter(|cpu| cpu.bytes() == 64) else {
+        return false;
+    };
+    let groups = below.rows().div_ceil(32);
+    let mut jobs = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let n = (32 * (groups / workers + usize::from(i < groups % workers))).min(below.rows());
+        let (job, rest) = below.into_split_rows(n);
+        jobs.push(job);
+        below = rest;
+    }
+    gemm.run_row_jobs(jobs, |_, _, mut job| {
+        let mut scratch = [[0.; 32]; MEDIUM_BLOCK];
+        let packed = &mut scratch[..diagonal.rows()];
+        while job.rows() != 0 {
+            let count = job.rows().min(32);
+            let (mut band, rest) = job.into_split_rows(count);
+            for i in 0..count {
+                for (column, &entry) in packed.iter_mut().zip(band.row(i)) {
+                    column[i] = entry;
+                }
+            }
+            blas_rust_x86::solve::lower_panel(
+                cpu,
+                diagonal.backing_slice(),
+                diagonal.row_stride(),
+                packed,
+            );
+            for i in 0..count {
+                for (entry, column) in band.row_mut(i).iter_mut().zip(packed.iter()) {
+                    *entry = column[i];
+                }
+            }
+            job = rest;
+        }
+    });
+    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+    true
 }
 
 // Give each worker a contiguous band of the lower triangle. The cumulative
