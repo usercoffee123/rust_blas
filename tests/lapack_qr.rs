@@ -150,7 +150,11 @@ fn ormqr_applies_q_on_both_sides_and_in_both_orders() {
     }
     orgqr(MatrixMut::new(&mut q, order, order).unwrap(), &tau).unwrap();
     let a = MatrixRef::new(&a, order, k).unwrap();
-    for (side, m, n) in [(Side::Left, order, 67), (Side::Right, 69, order)] {
+    for (side, m, n) in [
+        (Side::Left, order, 67),
+        (Side::Left, order, 7),
+        (Side::Right, 69, order),
+    ] {
         for op in [
             Transpose::None,
             Transpose::Transpose,
@@ -340,4 +344,53 @@ fn least_squares_with_no_rhs_preserves_storage_and_initializes_pivots() {
         complex_qr::gelsy,
         Complex64::new(3.0, 1.0)
     );
+}
+
+#[test]
+fn narrow_ormqr_ignores_padding_and_inactive_reflectors() {
+    // The strictly lower triangle and the nonzero tau entries define Q.
+    // Upper-triangle data and the tails of identity reflectors are unused.
+    let (m, depth, lda) = (263, 67, 72);
+    let mut factors = vec![f64::NAN; m * lda];
+    let mut tau = vec![0.; depth];
+    for k in 0..depth {
+        if k % 9 == 0 {
+            continue;
+        }
+        let mut norm = 1.;
+        for i in k + 1..m {
+            let value = fixture(i, k);
+            factors[i * lda + k] = value;
+            norm += value * value;
+        }
+        tau[k] = 2. / norm;
+    }
+    let a = MatrixRef::with_stride(&factors, m, depth, lda).unwrap();
+    for n in [1, 3, 8, 16, 31] {
+        let stride = n + 3;
+        let mut data = vec![91.; m * stride];
+        for i in 0..m {
+            for j in 0..n {
+                data[i * stride + j] = fixture(i, j);
+            }
+        }
+        for op in [Transpose::None, Transpose::Transpose] {
+            ormqr(
+                Side::Left,
+                op,
+                a,
+                &tau,
+                MatrixMut::with_stride(&mut data, m, n, stride).unwrap(),
+            )
+            .unwrap();
+            for row in data.chunks_exact(stride) {
+                assert_eq!(&row[n..], &[91.; 3]);
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                close(data[i * stride + j], fixture(i, j));
+            }
+        }
+    }
 }

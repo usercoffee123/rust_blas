@@ -116,10 +116,13 @@ macro_rules! tests {
             fn applies_q_on_both_sides_in_all_orientations() {
                 check_orientations(5, 3);
                 check_orientations(67, 65);
+                check_orientations(67, 1);
+                check_orientations(131, 7);
+                check_orientations(131, 16);
             }
 
             fn check_orientations(m: usize, width: usize) {
-                let k = 3;
+                let k = if m >= 64 && width < 32 { 17 } else { 3 };
                 let mut a: Vec<_> = (0..m * k).map(|i| entry(i / k, i % k)).collect();
                 let mut tau = vec![$c::default(); k];
                 geqrf(MatrixMut::new(&mut a, m, k).unwrap(), &mut tau).unwrap();
