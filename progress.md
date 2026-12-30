@@ -1,5 +1,12 @@
 # BLAS and LAPACK benchmark progress
 
+## December 30 extended run
+
+### Run log
+- 21:15 UTC — Pushed the seven completed commits through 843b2e1 and verified the remote branch. Started clean builds for the six-worker and single-worker comparisons. Next up are FP32 values-only SVD and symmetric and Hermitian indefinite solves.
+- 21:19 UTC — The first 49 of 84 six-worker measurements passed validation. Queued isolated tests for FP32 values-only SVD, multi-RHS indefinite solves and mirrored matrix-vector products. Builds and timing runs share a hardware lock.
+- 21:24 UTC — All 84 measurements in the [six-worker sweep](experiments/performance/results/epyc-blackwell-2026-12-30/843b2e1-6t.csv) validated. Native Rust won 5 of 21 pairs, four by over 5%, with a median paired speedup of 0.921×. AVX2 won four and portable Rust won none. The 25 focused SVD and solve tests passed.
+
 ## December 30 follow-up from e7666f4
 
 ### CPU follow-up
