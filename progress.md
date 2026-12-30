@@ -22,6 +22,7 @@
 - 22:41 UTC — Split the [cuBLAS handle](backends/cuda/src/cublas.rs) and [Rust PTX launcher](backends/cuda/src/rust_kernel.rs) into feature-gated modules with a common device job. All three feature combinations passed strict Clippy and backend unit tests. The 15 GPU-required integration cases and their 15 hidden-device fallback runs passed.
 - 22:44 UTC — Extended QR checks for narrow right-hand sides, including poisoned unused entries, partial reflector groups, row padding and complex transpose modes. The focused suites passed 24 x86 plus threading and 23 default tests on the original kernels.
 - 22:47 UTC — Moved host layout checks and reusable buffers into [staging](backends/cuda/src/staging.rs). Both upload and download use the same checked row copier. The three feature combinations passed 9 unit test runs, 15 GPU executions, 15 fallback executions and strict Clippy.
+- 22:49 UTC — The [21 real QR and least-squares comparisons](experiments/performance/results/epyc-blackwell-2026-12-30/real-apply-q.csv) validated in three two-round blocks against 4f87644. Packing four adjacent reflector columns together reduced 1,024 × 256 DORMQR from 416 to 204 µs with one right-hand side and from 964 to 645 µs with eight. Eleven cases gained over 5% and none lost over 2%. The narrow path reuses the x86 projection kernel when available. All 24 x86 plus threading and 23 default focused tests passed.
 
 ## December 30 follow-up from e7666f4
 

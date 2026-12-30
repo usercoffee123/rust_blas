@@ -881,6 +881,81 @@ fn factor_column<T: LapackReal>(columns: &mut MatrixMut<'_, T>, k: usize, scratc
     scalar
 }
 
+// Keep each right-hand side contiguous across successive reflectors.
+// Complete all fallible allocations before modifying the caller's matrix.
+fn apply_narrow<T: LapackReal>(
+    op: Transpose,
+    factors: MatrixRef<'_, T>,
+    tau: &[T],
+    c: &mut MatrixMut<'_, T>,
+    _scratch: &mut [T],
+    panels: &mut [Vec<T>; 3],
+) -> bool {
+    let (m, n) = c.shape();
+    let [packed, reflectors, _] = panels;
+    let Some(mut columns) = pack_columns(c, packed) else {
+        return false;
+    };
+    const WIDTH: usize = 4;
+    let Some(size) = m.checked_mul(WIDTH) else {
+        return false;
+    };
+    if resize_workspace(reflectors, size, T::zero()).is_err() {
+        return false;
+    }
+    let forward = op != Transpose::None;
+    let count = tau.len().div_ceil(WIDTH);
+    for block in 0..count {
+        let start = WIDTH * if forward { block } else { count - 1 - block };
+        let width = WIDTH.min(tau.len() - start);
+        // Read adjacent reflector tails together, especially when the
+        // factor stride would otherwise revisit the same cache sets.
+        if width == WIDTH {
+            let (a, rest) = reflectors.split_at_mut(m);
+            let (b, rest) = rest.split_at_mut(m);
+            let (third, fourth) = rest.split_at_mut(m);
+            for i in start + 1..m {
+                let row = &factors.row(i)[start..start + WIDTH];
+                a[i] = row[0];
+                b[i] = row[1];
+                third[i] = row[2];
+                fourth[i] = row[3];
+            }
+        } else {
+            for j in 0..width {
+                let k = start + j;
+                read_reflector(factors, k, &mut reflectors[j * m + k..(j + 1) * m]);
+            }
+        }
+        for index in 0..width {
+            let j = if forward { index } else { width - 1 - index };
+            let k = start + j;
+            if tau[k] == T::zero() {
+                continue;
+            }
+            let active = &mut reflectors[j * m + k..(j + 1) * m];
+            active[0] = T::one();
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            {
+                let scaled = &mut _scratch[..m - k];
+                for (dst, &x) in scaled.iter_mut().zip(active.iter()) {
+                    *dst = tau[k] * x;
+                }
+                if T::try_update_qr_columns(active, scaled, subview(&mut columns, 0, k, n, m - k)) {
+                    continue;
+                }
+            }
+            for j in 0..n {
+                let column = &mut columns.row_mut(j)[k..];
+                let scale = -tau[k] * matrix_dot(active, column);
+                T::add_scaled_row(scale, active, column);
+            }
+        }
+    }
+    unpack_columns(c, columns.as_ref());
+    true
+}
+
 fn apply_left_optimized<T: LapackReal>(
     op: Transpose,
     factors: MatrixRef<'_, T>,
@@ -892,33 +967,14 @@ fn apply_left_optimized<T: LapackReal>(
     gemm: Option<&mut GemmWorkspace>,
 ) -> bool {
     let (m, n) = c.shape();
-    if m < 256 || n < 4 || tau.len() < 64 {
-        return false;
-    }
     if n < 32 {
-        let Some(mut columns) = pack_columns(c, &mut panels[0]) else {
-            return false;
-        };
-        let forward = op != Transpose::None;
-        for index in 0..tau.len() {
-            let k = if forward {
-                index
-            } else {
-                tau.len() - 1 - index
-            };
-            if tau[k] == T::zero() {
-                continue;
-            }
-            let active = &mut v[..m - k];
-            read_reflector(factors, k, active);
-            for j in 0..n {
-                let column = &mut columns.row_mut(j)[k..];
-                let scale = -tau[k] * matrix_dot(active, column);
-                T::add_scaled_row(scale, active, column);
-            }
-        }
-        unpack_columns(c, columns.as_ref());
-        return true;
+        return n > 0
+            && m >= 128
+            && tau.len() >= 32
+            && apply_narrow(op, factors, tau, c, v, panels);
+    }
+    if m < 256 || tau.len() < 64 {
+        return false;
     }
     let block = 32;
     if work.len() < block {
