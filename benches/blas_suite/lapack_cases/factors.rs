@@ -86,7 +86,7 @@ fn lu_and_cholesky_typed<T: Value + lapack::LapackScalar>(
         }
     };
     let mut a = dense::<T>(case, data);
-    if cholesky && case.precision != Precision::D {
+    if cholesky && case.precision != Precision::D && case.fixture.condition().is_none() {
         // The Hermitian entries have a positive strictly dominant diagonal.
         for i in 0..n {
             let mut row_sum = 0.;

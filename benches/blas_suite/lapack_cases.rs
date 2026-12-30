@@ -818,6 +818,23 @@ fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
     for n in [64, 256, 512][..=tier].iter().copied() {
         push(Hesv, "zhesv", n, n, 8, '-', Standard, no_band);
     }
+    if tier == 2 {
+        // Cover single-precision Cholesky panel and tail boundaries,
+        // along with narrow and wide solves on prepared factors.
+        for n in [
+            127, 129, 191, 255, 256, 257, 384, 511, 512, 513, 768, 1024, 1536,
+        ] {
+            push(Potrf, "spotrf", n, n, 0, '-', Cond2, no_band);
+        }
+        for n in [128, 512] {
+            for rhs in [1, 3, 4, 8, 16, 32, 64, 128] {
+                push(Potrs, "spotrs", n, n, rhs, '-', Cond2, no_band);
+            }
+        }
+        for (n, rhs) in [(128, 4), (256, 8), (512, 32), (1024, 8)] {
+            push(Posv, "sposv", n, n, rhs, '-', Cond2, no_band);
+        }
+    }
 }
 
 impl Data {
