@@ -1707,19 +1707,21 @@ fn workspace_complex_rank_k_handles_padded_operands_and_triangle_tails() {
                 };
                 let mut c = vec![seed; n * stride];
                 let out = MatrixMut::with_stride(&mut c, n, n, stride).unwrap();
-                let used_sme = if hermitian {
+                let accelerated = if hermitian {
                     workspace.herk(alpha.re, a, op, triangle, beta.re, out)
                 } else {
                     workspace.syrk(alpha, a, op, triangle, beta, out)
                 }
                 .unwrap();
                 #[cfg(feature = "sme2-gemm")]
-                assert_eq!(
-                    used_sme,
-                    blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm())
-                );
+                let sme = blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
                 #[cfg(not(feature = "sme2-gemm"))]
-                assert!(!used_sme);
+                let sme = false;
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                let x86 = hermitian && blas_rust::backend::x86::Cpu::detect().is_some();
+                #[cfg(not(all(feature = "x86", target_arch = "x86_64")))]
+                let x86 = false;
+                assert_eq!(accelerated, sme || x86);
                 for (i, row) in c.chunks_exact(stride).enumerate() {
                     for (j, &actual) in row[..n].iter().enumerate() {
                         let selected = match triangle {

@@ -243,14 +243,21 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     } else {
         64
     };
-    let tiled = contiguous && n >= 2 * tile && k >= 64 && alpha != T::zero();
+    // A small complex HERK fits in one diagonal tile. Packing a full
+    // product on x86 is cheaper than computing a triangle of row dots.
+    let small_herk = hermitian
+        && b.is_none()
+        && size_of::<T>() != size_of::<T::Real>()
+        && (64..128).contains(&n)
+        && blocks.x86();
+    let tiled = contiguous && (n >= 2 * tile || small_herk) && k >= 64 && alpha != T::zero();
     let mut diagonal = Vec::new();
     // Combine a short trailing tile with its neighbor so it can still use
     // the native kernel. Only the diagonal scratch needs the larger size.
     let max_tile = tile + n % tile;
     let tile_diagonal = tiled
         && native
-        && (k >= 128 || (b.is_none() && k == 64 && n >= 256))
+        && (small_herk || k >= 128 || (b.is_none() && k == 64 && n >= 256))
         && diagonal.try_reserve_exact(max_tile * max_tile).is_ok();
     if tiled {
         let right = if hermitian {
