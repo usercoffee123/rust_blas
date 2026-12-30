@@ -185,8 +185,16 @@ fn run<V: Value>(
             match case.op {
                 Ger => level2::ger(alpha, &fixture.x, &fixture.y, c(out)),
                 Gerc => level2::gerc(alpha, &fixture.x, &fixture.y, c(out)),
-                Symv => level2::symv(triangle, alpha, a(), &fixture.x, zero, out),
-                Hemv => level2::hemv(triangle, alpha, a(), &fixture.x, zero, out),
+                Symv => {
+                    return super::mirror_route(mode, || {
+                        level2::symv(triangle, alpha, a(), &fixture.x, zero, out)
+                    })
+                }
+                Hemv => {
+                    return super::mirror_route(mode, || {
+                        level2::hemv(triangle, alpha, a(), &fixture.x, zero, out)
+                    })
+                }
                 Symm => {
                     return block_route(
                         workspace

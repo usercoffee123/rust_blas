@@ -843,6 +843,17 @@ fn block_workspace(ctx: &mut Context, mode: Backend) -> &mut blas_rust::GemmWork
     }
 }
 
+fn mirror_route(mode: Backend, call: impl FnOnce() -> Result<(), blas_rust::MatrixError>) -> Route {
+    let (result, native) =
+        blas_rust::lapack::benchmark::with_cpu_backend(mode == Backend::Portable, call);
+    result.unwrap();
+    if native {
+        Route::X86
+    } else {
+        Route::Portable
+    }
+}
+
 fn block_route(sme: bool) -> Route {
     if sme {
         Route::LapackSme
@@ -1054,7 +1065,7 @@ fn structured(runner: &mut Runner, case: &Case, data: &mut Data) {
             let output =
                 |out| MatrixMut::with_stride(out, m as usize, out_cols, ldc as usize).unwrap();
             match op {
-                Op::Symv => level2::symv(tri, 1., av, &x, 0., out),
+                Op::Symv => return mirror_route(mode, || level2::symv(tri, 1., av, &x, 0., out)),
                 Op::Trsv => level2::trsv(tri, case.ta, diag, av, out),
                 Op::Trmv => level2::trmv(tri, case.ta, diag, av, out),
                 Op::Tbsv => level2::tbsv(tri, case.ta, diag, av, k as usize, out),
@@ -1218,7 +1229,9 @@ fn structured_complex(runner: &mut Runner, case: &Case, data: &mut Data) {
                 let tri = Triangle::Upper;
                 let output = |out| MatrixMut::new(out, m, c_cols).unwrap();
                 match case.op {
-                    Hemv => level2::hemv(tri, one, av, &x, zero, out),
+                    Hemv => {
+                        return mirror_route(mode, || level2::hemv(tri, one, av, &x, zero, out))
+                    }
                     Gerc => level2::gerc(alpha, &x, &y, output(out)),
                     Hemm => {
                         return block_route(

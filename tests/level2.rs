@@ -835,3 +835,97 @@ fn rank_updates_stream_only_the_stored_triangle() {
         }
     }
 }
+
+#[test]
+fn hermitian_products_ignore_padding_and_the_imaginary_diagonal() {
+    let poison = c(f64::NAN, f64::NAN);
+    let alpha = c(0.75, -0.5);
+    let beta = c(-0.25, 0.125);
+    for n in [1_usize, 7, 63, 64, 65, 67, 129] {
+        let x: Vec<_> = (0..n)
+            .map(|i| c((i % 5) as f64, (i % 7) as f64 - 2.))
+            .collect();
+        let entry = |i: usize, j: usize| {
+            let (lo, hi) = (i.min(j), i.max(j));
+            let re = ((lo + 3 * hi) % 17) as f64 / 8. - 1.;
+            let im = ((lo + 5 * hi) % 13) as f64 / 16.;
+            c(
+                re,
+                if i == j {
+                    0.
+                } else if i < j {
+                    im
+                } else {
+                    -im
+                },
+            )
+        };
+        let check = |y: &[Complex64], k: usize| {
+            for i in 0..n {
+                let mut sum = c(0., 0.);
+                for (j, &xj) in x.iter().enumerate() {
+                    if i.abs_diff(j) <= k {
+                        sum = sum + entry(i, j) * xj;
+                    }
+                }
+                let want = alpha * sum + beta * x[i];
+                let error = y[i] - want;
+                assert!(error.re.hypot(error.im) < 1e-11, "n={n} i={i} k={k}");
+            }
+        };
+        for tri in [U, L] {
+            let stride = n + 3;
+            let mut dense = vec![poison; n * stride];
+            let mut packed = Vec::new();
+            for i in 0..n {
+                for j in 0..n {
+                    if (tri == U && i <= j) || (tri == L && i >= j) {
+                        let mut v = entry(i, j);
+                        if i == j {
+                            v.im = f64::NAN;
+                        }
+                        packed.push(v);
+                        dense[i * stride + j] = v;
+                    }
+                }
+            }
+            let mut y = x.clone();
+            hemv(
+                tri,
+                alpha,
+                MatrixRef::with_stride(&dense, n, n, stride).unwrap(),
+                &x,
+                beta,
+                &mut y,
+            )
+            .unwrap();
+            check(&y, n);
+            y.copy_from_slice(&x);
+            hpmv(tri, alpha, &packed, n, &x, beta, &mut y).unwrap();
+            check(&y, n);
+            for k in [0, 1, 8, n + 1] {
+                let mut band = vec![poison; n * (k + 3)];
+                for i in 0..n {
+                    for j in 0..n {
+                        if i.abs_diff(j) <= k && ((tri == U && i <= j) || (tri == L && i >= j)) {
+                            let idx = if tri == U { j - i } else { k + j - i };
+                            band[i * (k + 3) + idx] = dense[i * stride + j];
+                        }
+                    }
+                }
+                y.copy_from_slice(&x);
+                hbmv(
+                    tri,
+                    alpha,
+                    MatrixRef::with_stride(&band, n, k + 1, k + 3).unwrap(),
+                    k,
+                    &x,
+                    beta,
+                    &mut y,
+                )
+                .unwrap();
+                check(&y, k);
+            }
+        }
+    }
+}

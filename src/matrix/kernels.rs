@@ -142,6 +142,14 @@ pub trait Scalar: Sized + Send + Sync {
     fn four_row_dot(_rows: [&[Self]; 4], _x: &[Self]) -> Option<[Self; 4]> {
         None
     }
+    fn hermitian_off_diagonal(
+        _rows: [&[Self]; 4],
+        _weights: [Self; 4],
+        _x: &[Self],
+        _y: &mut [Self],
+    ) -> Option<[Self; 4]> {
+        None
+    }
     const FUSED_SYMV: bool = false;
     fn symv_off_diagonal(
         _rows: [&[Self]; 4],
@@ -249,6 +257,15 @@ impl Scalar for f32 {
         x: &[Self],
         y: &mut [Self],
     ) -> [Self; 4] {
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        // Short strips do not amortize horizontal reductions and dispatch.
+        if size_of_val(x) >= 256 {
+            if let Some(cpu) = crate::backend::x86::mirrored_cpu() {
+                return <Self as blas_rust_x86::SymmetricRows>::symmetric_rows(
+                    cpu, rows, weights, x, y,
+                );
+            }
+        }
         simd::symv_off_diagonal_f32(rows, weights, x, y)
     }
     #[inline]
@@ -373,6 +390,15 @@ impl Scalar for f64 {
         x: &[Self],
         y: &mut [Self],
     ) -> [Self; 4] {
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        // Short strips do not amortize horizontal reductions and dispatch.
+        if size_of_val(x) >= 256 {
+            if let Some(cpu) = crate::backend::x86::mirrored_cpu() {
+                return <Self as blas_rust_x86::SymmetricRows>::symmetric_rows(
+                    cpu, rows, weights, x, y,
+                );
+            }
+        }
         simd::symv_off_diagonal_f64(rows, weights, x, y)
     }
     const TILED_TRIANGULAR_LEFT: bool = true;
@@ -431,6 +457,16 @@ impl Scalar for f64 {
 
 impl Scalar for Complex32 {
     backend_dispatch!(gemm_c32, gemv_c32);
+
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn hermitian_off_diagonal(
+        rows: [&[Self]; 4],
+        weights: [Self; 4],
+        x: &[Self],
+        y: &mut [Self],
+    ) -> Option<[Self; 4]> {
+        crate::backend::x86::hermitian_rows(rows, weights, x, y)
+    }
 
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::complex_axpy_f32(alpha, x, y);
@@ -491,6 +527,16 @@ impl Scalar for Complex32 {
 
 impl Scalar for Complex64 {
     backend_dispatch!(gemm_c64, gemv_c64);
+
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn hermitian_off_diagonal(
+        rows: [&[Self]; 4],
+        weights: [Self; 4],
+        x: &[Self],
+        y: &mut [Self],
+    ) -> Option<[Self; 4]> {
+        crate::backend::x86::hermitian_rows(rows, weights, x, y)
+    }
 
     fn add_scaled_row(alpha: Self, x: &[Self], y: &mut [Self]) {
         simd::complex_axpy_f64(alpha, x, y);

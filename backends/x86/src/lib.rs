@@ -180,6 +180,55 @@ macro_rules! kernels {
                 }
             }
 
+            // A strip outside a symmetric diagonal tile contributes
+            // to four row sums and to the mirrored output at the same time.
+            #[target_feature(enable = $feature)]
+            pub(super) unsafe fn symmetric_rows(
+                rows: [&[$t]; 4], weights: [$t; 4], x: &[$t], y: &mut [$t],
+            ) -> [$t; 4] {
+                let mut sums = [$splat(0.); 4];
+                let scales = weights.map(|w| $splat(w));
+                let mut j = 0;
+                // SAFETY: the dispatcher checked all six slices have equal
+                // length. Full vectors fit, and each tail mask covers only
+                // the remaining lanes of the same slices.
+                unsafe {
+                    while j + $w <= x.len() {
+                        let input = $load(x.as_ptr().add(j));
+                        let mut out = $load(y.as_ptr().add(j));
+                        for i in 0..4 {
+                            let a = $load(rows[i].as_ptr().add(j));
+                            sums[i] = $fma(a, input, sums[i]);
+                            out = $fma(a, scales[i], out);
+                        }
+                        $store(y.as_mut_ptr().add(j), out);
+                        j += $w;
+                    }
+                    $(
+                        if j < x.len() {
+                            let mask = ((1u32 << (x.len() - j)) - 1) as _;
+                            let input = $maskload(mask, x.as_ptr().add(j));
+                            let mut out = $maskload(mask, y.as_ptr().add(j));
+                            for i in 0..4 {
+                                let a = $maskload(mask, rows[i].as_ptr().add(j));
+                                sums[i] = $fma(a, input, sums[i]);
+                                out = $fma(a, scales[i], out);
+                            }
+                            $maskstore(y.as_mut_ptr().add(j), mask, out);
+                            j = x.len();
+                        }
+                    )?
+                }
+                let mut result = sums.map(|v| reduce_dot!(v, $store, $w $(, $reduce)?));
+                for k in j..x.len() {
+                    for i in 0..4 {
+                        result[i] += rows[i][k] * x[k];
+                        y[k] += rows[i][k] * weights[i];
+                    }
+                }
+                result
+            }
+
             // Keep the input vector hot across four rows. Two independent
             // accumulators per row hide FMA latency without spilling on AVX2.
             #[target_feature(enable = $feature)]
@@ -564,8 +613,43 @@ pub trait Real: Copy {
     fn complex_update(cpu: Cpu, alpha: [Self; 2], x: &[Self], y: &mut [Self], conj: bool);
 }
 
+/// Fused updates for rectangular strips of real symmetric matrices.
+pub trait SymmetricRows: Real {
+    /// Return the four row dots and add the weighted rows to the output.
+    /// Each row and both vectors must have equal lengths.
+    fn symmetric_rows(
+        cpu: Cpu,
+        rows: [&[Self]; 4],
+        weights: [Self; 4],
+        x: &[Self],
+        y: &mut [Self],
+    ) -> [Self; 4];
+}
+
 macro_rules! dispatch {
     ($t:ty, $small:ident, $large:ident) => {
+        impl SymmetricRows for $t {
+            fn symmetric_rows(
+                cpu: Cpu,
+                rows: [&[Self]; 4],
+                weights: [Self; 4],
+                x: &[Self],
+                y: &mut [Self],
+            ) -> [Self; 4] {
+                assert_eq!(x.len(), y.len());
+                assert!(rows.iter().all(|row| row.len() == x.len()));
+                // SAFETY: Cpu guarantees the target features. The slice
+                // lengths above bound every vector load and store.
+                unsafe {
+                    if cpu.wide {
+                        $large::symmetric_rows(rows, weights, x, y)
+                    } else {
+                        $small::symmetric_rows(rows, weights, x, y)
+                    }
+                }
+            }
+        }
+
         impl Real for $t {
             fn gemv(
                 cpu: Cpu,

@@ -64,3 +64,44 @@ macro_rules! gemv_cases {
 
 gemv_cases!(gemv_row_and_column_tails_f32, f32);
 gemv_cases!(gemv_row_and_column_tails_f64, f64);
+
+#[test]
+fn symmetric_strips_cover_all_unaligned_tails_on_both_cpu_paths() {
+    use blas_rust_x86::SymmetricRows;
+    for cpu in [Cpu::avx2(), Cpu::avx512()].into_iter().flatten() {
+        for n in 0..=65 {
+            let input: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 2.).collect();
+            let weights = [0.25, -0.5, 1., -2.];
+            let matrix: Vec<_> = (0..4 * n + 1).map(|i| (i % 17) as f64 - 5.).collect();
+            let rows = std::array::from_fn(|i| &matrix[1 + i * n..1 + (i + 1) * n]);
+            let mut expected = vec![3.; n + 2];
+            let mut sums = [0.; 4];
+            for i in 0..4 {
+                for j in 0..n {
+                    sums[i] += rows[i][j] * input[j];
+                    expected[j + 1] += rows[i][j] * weights[i];
+                }
+            }
+            let mut output = vec![3.; n + 2];
+            let result = f64::symmetric_rows(cpu, rows, weights, &input, &mut output[1..1 + n]);
+            assert_eq!(sums, result);
+            assert_eq!(expected, output);
+            let matrix32: Vec<f32> = matrix.iter().map(|&v| v as f32).collect();
+            let rows32 = std::array::from_fn(|i| &matrix32[1 + i * n..1 + (i + 1) * n]);
+            let input32: Vec<f32> = input.iter().map(|&v| v as f32).collect();
+            let mut output32 = vec![3.; n + 2];
+            let result32 = f32::symmetric_rows(
+                cpu,
+                rows32,
+                weights.map(|w| w as f32),
+                &input32,
+                &mut output32[1..1 + n],
+            );
+            assert_eq!(sums, result32.map(f64::from));
+            assert!(expected
+                .iter()
+                .zip(output32)
+                .all(|(&want, got)| want == f64::from(got)));
+        }
+    }
+}

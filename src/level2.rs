@@ -495,14 +495,6 @@ impl<'a, T> Stored<'a, T> {
     }
 
     #[inline]
-    fn bandwidth(&self) -> usize {
-        match self {
-            Self::Banded { bandwidth, .. } => *bandwidth,
-            _ => self.n().saturating_sub(1),
-        }
-    }
-
-    #[inline]
     fn at(&self, i: usize, j: usize, triangle: Triangle) -> T
     where
         T: Copy,

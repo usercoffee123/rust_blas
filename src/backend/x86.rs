@@ -41,6 +41,42 @@ pub(crate) fn vector_cpu<T>(x: &[T]) -> Option<Cpu> {
     detect().filter(|cpu| size_of_val(x) >= cpu.bytes())
 }
 
+pub(crate) fn mirrored_cpu() -> Option<Cpu> {
+    #[cfg(feature = "openblas-bench")]
+    if crate::lapack::benchmark::force_portable() {
+        return None;
+    }
+    let cpu = detect()?;
+    #[cfg(feature = "openblas-bench")]
+    crate::lapack::benchmark::record(crate::GemmBackend::Custom(cpu.name()));
+    Some(cpu)
+}
+
+// Use each stored strip for A x and its conjugate transpose. The
+// caller handles the diagonal tile, including real-only diagonals.
+pub(crate) fn hermitian_rows<T: Pack + bytemuck::Pod>(
+    rows: [&[T]; 4],
+    weights: [T; 4],
+    x: &[T],
+    y: &mut [T],
+) -> Option<[T; 4]>
+where
+    T::Real: Real + bytemuck::Pod + blas_rust_x86::complex_rows::ComplexRows,
+{
+    use blas_rust_x86::complex_rows::ComplexRows;
+    let cpu = mirrored_cpu()?;
+    let rows = rows.map(bytemuck::cast_slice);
+    let dots = T::Real::dot_rows(cpu, rows, bytemuck::cast_slice(x));
+    T::Real::add_rows(
+        cpu,
+        rows,
+        weights.map(T::parts),
+        bytemuck::cast_slice_mut(y),
+        true,
+    );
+    Some(dots.map(|z| T::unpack(&z)))
+}
+
 impl X86 {
     #[cfg(feature = "threading")]
     pub(crate) fn worker(&self) -> Self {
@@ -59,7 +95,7 @@ impl X86 {
 
 // A complex product uses two real FMAs per output component. Pack B as
 // [br, bi] and [-bi, br] so the same microkernel handles all four types.
-trait Pack: MatrixScalar {
+pub(crate) trait Pack: MatrixScalar {
     const PARTS: usize;
     fn parts(self) -> [Self::Real; 2];
     fn unpack(row: &[Self::Real]) -> Self;

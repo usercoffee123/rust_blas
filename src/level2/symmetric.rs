@@ -1,40 +1,71 @@
 //! Matrix-vector products with symmetric and Hermitian storage.
 
-use super::{lengths, packed_len, packed_row, scale_y, upper, Result, Stored};
+use super::{lengths, packed_len, packed_row, scale_y, square, upper, Result};
 use crate::{MatrixError, MatrixRef, MatrixScalar, Triangle};
 
-fn mirrored_dense<T: MatrixScalar>(
+// Each row supplies a slice and the logical column of its first element.
+// Dense and packed storage share the same four-row tiles.
+#[inline]
+fn mirrored_rows<'a, T: MatrixScalar + 'a, const HERMITIAN: bool>(
     triangle: Triangle,
     alpha: T,
-    a: MatrixRef<'_, T>,
+    row: impl Fn(usize) -> (&'a [T], usize),
     x: &[T],
     y: &mut [T],
-    hermitian: bool,
+) {
+    if upper(triangle) {
+        mirrored_triangle::<T, HERMITIAN, true>(alpha, row, x, y);
+    } else {
+        mirrored_triangle::<T, HERMITIAN, false>(alpha, row, x, y);
+    }
+}
+
+fn mirrored_triangle<'a, T: MatrixScalar + 'a, const HERMITIAN: bool, const UPPER: bool>(
+    alpha: T,
+    row: impl Fn(usize) -> (&'a [T], usize),
+    x: &[T],
+    y: &mut [T],
 ) {
     let n = x.len();
     let mut first = 0;
-    if T::FUSED_SYMV && !hermitian && n >= 16 {
-        let is_upper = upper(triangle);
+    if (T::FUSED_SYMV && !HERMITIAN && n >= 16) || (HERMITIAN && n >= 64) {
         for tile in (0..n / 4 * 4).step_by(4) {
-            let rows: [_; 4] = std::array::from_fn(|r| a.row(tile + r));
-            // All four rows share this rectangular part of the stored
-            // triangle. Load its coefficients once for both contributions.
-            let shared = if is_upper { tile + 4..n } else { 0..tile };
+            let rows = [row(tile), row(tile + 1), row(tile + 2), row(tile + 3)];
+            // The common strip contributes to both sides of the diagonal.
+            let shared = if UPPER { tile + 4..n } else { 0..tile };
             let weights = std::array::from_fn(|r| alpha * x[tile + r]);
-            let sums = T::symv_off_diagonal(
-                rows.map(|row| &row[shared.clone()]),
-                weights,
-                &x[shared.clone()],
-                &mut y[shared],
-            );
+            let shared_row = |r: usize| {
+                let (data, start) = rows[r];
+                &data[shared.start - start..shared.end - start]
+            };
+            let slices = [shared_row(0), shared_row(1), shared_row(2), shared_row(3)];
+            let sums = if HERMITIAN {
+                let Some(sums) =
+                    T::hermitian_off_diagonal(slices, weights, &x[shared.clone()], &mut y[shared])
+                else {
+                    break;
+                };
+                sums
+            } else {
+                T::symv_off_diagonal(slices, weights, &x[shared.clone()], &mut y[shared])
+            };
             for r in 0..4 {
+                let (data, start) = rows[r];
                 let i = tile + r;
-                let mut sum = rows[r][i] * x[i];
-                let local = if is_upper { i + 1..tile + 4 } else { tile..i };
-                for j in local {
-                    let aij = rows[r][j];
+                let diagonal = data[i - start];
+                let diag = if HERMITIAN {
+                    T::from_real(diagonal.real())
+                } else {
+                    diagonal
+                };
+                let mut sum = diag * x[i];
+                let local = if UPPER { r + 1..4 } else { 0..r };
+                for column in local {
+                    let j = tile + column;
+                    let aij = data[j - start];
                     sum = sum + aij * x[j];
-                    y[j] = y[j] + weights[r] * aij;
+                    let aji = if HERMITIAN { aij.conj() } else { aij };
+                    y[j] = y[j] + weights[r] * aji;
                 }
                 y[i] = y[i] + alpha * (sum + sums[r]);
             }
@@ -42,70 +73,75 @@ fn mirrored_dense<T: MatrixScalar>(
         }
     }
     for (i, &xi) in x.iter().enumerate().skip(first) {
-        let row = a.row(i);
-        let diag = if hermitian {
-            T::from_real(row[i].real())
+        let (data, start) = row(i);
+        let diagonal = data[i - start];
+        let diag = if HERMITIAN {
+            T::from_real(diagonal.real())
         } else {
-            row[i]
+            diagonal
         };
-        let range = if upper(triangle) { i + 1..n } else { 0..i };
-        let stored = &row[range.clone()];
+        let range = if UPPER { i + 1..n } else { 0..i };
+        let stored = &data[range.start - start..range.end - start];
         let sum = diag * xi + crate::matrix::matrix_dot(stored, &x[range.clone()]);
         let ax = alpha * xi;
         for (yj, &aij) in y[range].iter_mut().zip(stored) {
-            let aji = if hermitian { aij.conj() } else { aij };
+            let aji = if HERMITIAN { aij.conj() } else { aij };
             *yj = *yj + ax * aji;
         }
         y[i] = y[i] + alpha * sum;
     }
 }
 
-fn mirrored_mv<T: MatrixScalar>(
+fn mirrored_band<T: MatrixScalar>(
     triangle: Triangle,
     alpha: T,
-    a: Stored<'_, T>,
+    data: MatrixRef<'_, T>,
+    k: usize,
     x: &[T],
     beta: T,
     y: &mut [T],
     hermitian: bool,
 ) -> Result<()> {
-    let n = a.n();
+    let n = data.rows();
+    let width = k.checked_add(1).ok_or(MatrixError::SizeOverflow)?;
+    if data.cols() < width {
+        return Err(MatrixError::InvalidLayout);
+    }
     lengths(x.len(), y.len(), n, n)?;
-    if alpha == T::zero() {
-        scale_y(y, beta);
-        return Ok(());
-    }
     scale_y(y, beta);
-    if let Stored::Dense(dense) = a {
-        mirrored_dense(triangle, alpha, dense, x, y, hermitian);
+    if alpha == T::zero() {
         return Ok(());
     }
-    let k = a.bandwidth();
-    for i in 0..n {
-        let stored = a.at(i, i, triangle);
+    let is_upper = upper(triangle);
+    let diagonal = if is_upper { 0 } else { k };
+    for (i, &xi) in x.iter().enumerate() {
+        let row = data.row(i);
         let diag = if hermitian {
-            T::from_real(stored.real())
+            T::from_real(row[diagonal].real())
         } else {
-            stored
+            row[diagonal]
         };
-        let mut sum = diag * x[i];
-        let bounds = if upper(triangle) {
-            i + 1..i.saturating_add(k).saturating_add(1).min(n)
+        // Slice the active band once, skipping the padding at both ends.
+        let (start, stored) = if is_upper {
+            let count = k.min(n - i - 1);
+            (i + 1, &row[1..1 + count])
         } else {
-            i.saturating_sub(k)..i
+            let count = k.min(i);
+            (i - count, &row[k - count..k])
         };
-        for j in bounds {
-            let aij = a.at(i, j, triangle);
+        let range = start..start + stored.len();
+        let mut sum = diag * xi;
+        for ((&aij, &xj), yj) in stored.iter().zip(&x[range.clone()]).zip(&mut y[range]) {
             let aji = if hermitian { aij.conj() } else { aij };
-            sum = sum + aij * x[j];
-            y[j] = y[j] + alpha * aji * x[i];
+            sum = sum + aij * xj;
+            *yj = *yj + alpha * aji * xi;
         }
         y[i] = y[i] + alpha * sum;
     }
     Ok(())
 }
 
-fn mirrored_packed<T: MatrixScalar>(
+fn mirrored_packed<T: MatrixScalar, const HERMITIAN: bool>(
     triangle: Triangle,
     alpha: T,
     packed: &[T],
@@ -113,7 +149,6 @@ fn mirrored_packed<T: MatrixScalar>(
     x: &[T],
     beta: T,
     y: &mut [T],
-    hermitian: bool,
 ) -> Result<()> {
     let total = packed_len(n)?;
     if packed.len() < total {
@@ -124,59 +159,13 @@ fn mirrored_packed<T: MatrixScalar>(
     if alpha == T::zero() {
         return Ok(());
     }
-    let row = |i| packed_row(packed, n, total, triangle, i);
-    let is_upper = upper(triangle);
-    let mut first = 0;
-    if T::FUSED_SYMV && !hermitian && n >= 16 {
-        for tile in (0..n / 4 * 4).step_by(4) {
-            let rows = [row(tile), row(tile + 1), row(tile + 2), row(tile + 3)];
-            // All four rows share this rectangular part of the stored
-            // triangle. Load its coefficients once for both contributions.
-            let shared = if is_upper { tile + 4..n } else { 0..tile };
-            let weights = std::array::from_fn(|r| alpha * x[tile + r]);
-            let shared_row = |r: usize| {
-                let (data, start) = rows[r];
-                &data[shared.start - start..shared.end - start]
-            };
-            let sums = T::symv_off_diagonal(
-                [shared_row(0), shared_row(1), shared_row(2), shared_row(3)],
-                weights,
-                &x[shared.clone()],
-                &mut y[shared],
-            );
-            for r in 0..4 {
-                let (data, start) = rows[r];
-                let i = tile + r;
-                let mut sum = data[i - start] * x[i];
-                let local = if is_upper { i + 1..tile + 4 } else { tile..i };
-                for j in local {
-                    let aij = data[j - start];
-                    sum = sum + aij * x[j];
-                    y[j] = y[j] + weights[r] * aij;
-                }
-                y[i] = y[i] + alpha * (sum + sums[r]);
-            }
-            first += 4;
-        }
-    }
-    for (i, &xi) in x.iter().enumerate().skip(first) {
-        let (data, start) = row(i);
-        let diagonal = data[i - start];
-        let diag = if hermitian {
-            T::from_real(diagonal.real())
-        } else {
-            diagonal
-        };
-        let range = if is_upper { i + 1..n } else { 0..i };
-        let stored = &data[range.start - start..range.end - start];
-        let sum = diag * xi + crate::matrix::matrix_dot(stored, &x[range.clone()]);
-        let ax = alpha * xi;
-        for (yj, &aij) in y[range].iter_mut().zip(stored) {
-            let aji = if hermitian { aij.conj() } else { aij };
-            *yj = *yj + ax * aji;
-        }
-        y[i] = y[i] + alpha * sum;
-    }
+    mirrored_rows::<T, HERMITIAN>(
+        triangle,
+        alpha,
+        |i| packed_row(packed, n, total, triangle, i),
+        x,
+        y,
+    );
     Ok(())
 }
 
@@ -193,7 +182,13 @@ macro_rules! mirror_mv {
             beta: T,
             y: &mut [T],
         ) -> Result<()> {
-            mirrored_mv(triangle, alpha, Stored::dense(a)?, x, beta, y, $hermitian)
+            let n = square(&a)?;
+            lengths(x.len(), y.len(), n, n)?;
+            scale_y(y, beta);
+            if alpha != T::zero() {
+                mirrored_rows::<T, $hermitian>(triangle, alpha, |i| (a.row(i), 0), x, y);
+            }
+            Ok(())
         }
 
         #[doc = concat!("Multiplies by a banded ", $kind, " matrix.")]
@@ -209,15 +204,7 @@ macro_rules! mirror_mv {
             beta: T,
             y: &mut [T],
         ) -> Result<()> {
-            mirrored_mv(
-                triangle,
-                alpha,
-                Stored::banded(a, bandwidth)?,
-                x,
-                beta,
-                y,
-                $hermitian,
-            )
+            mirrored_band(triangle, alpha, a, bandwidth, x, beta, y, $hermitian)
         }
 
         #[doc = concat!("Multiplies by a packed ", $kind, " matrix.")]
@@ -232,7 +219,7 @@ macro_rules! mirror_mv {
             beta: T,
             y: &mut [T],
         ) -> Result<()> {
-            mirrored_packed(triangle, alpha, packed, n, x, beta, y, $hermitian)
+            mirrored_packed::<T, $hermitian>(triangle, alpha, packed, n, x, beta, y)
         }
     };
 }

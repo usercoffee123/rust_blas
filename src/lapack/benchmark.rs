@@ -1,4 +1,4 @@
-//! Scoped LAPACK dispatch controls for the comparison benchmark.
+//! Scoped CPU dispatch controls for the comparison benchmark.
 
 use crate::GemmBackend;
 use std::cell::Cell;
@@ -21,8 +21,10 @@ impl Drop for Restore {
     }
 }
 
-/// Runs a public LAPACK call with optional portable kernels and reports native CPU kernel use.
-pub fn with_qr_backend<T>(portable: bool, run: impl FnOnce() -> T) -> (T, bool) {
+pub use with_cpu_backend as with_qr_backend;
+
+/// Run a scoped comparison and report native CPU kernel use.
+pub fn with_cpu_backend<T>(portable: bool, run: impl FnOnce() -> T) -> (T, bool) {
     let _restore = Restore(STATE.replace(State {
         portable,
         ..State::default()
@@ -31,11 +33,11 @@ pub fn with_qr_backend<T>(portable: bool, run: impl FnOnce() -> T) -> (T, bool) 
     (result, STATE.get().native_used)
 }
 
-pub(super) fn force_portable() -> bool {
+pub(crate) fn force_portable() -> bool {
     STATE.get().portable
 }
 
-pub(super) fn record(backend: GemmBackend) {
+pub(crate) fn record(backend: GemmBackend) {
     if matches!(
         backend,
         GemmBackend::Sme | GemmBackend::Custom("avx2" | "avx512")

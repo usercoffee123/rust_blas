@@ -76,8 +76,15 @@ conjugation. Partial tiles write only active output entries. Ordinary packed
 GEMM starts at four rows, eight columns and eight inner elements. Each
 worker reuses up to 256 columns of the left operand across output strips.
 Small contiguous real products can skip packing. Single rows and columns
-can use GEMV. Fused operations
-and reduction order can affect rounding.
+can use GEMV. Fused operations and reduction order can affect rounding.
+
+Symmetric and Hermitian matrix-vector products share a four-row
+kernel layout for dense and packed storage. Real AVX2 and AVX-512
+kernels use each loaded coefficient for both the row dot product
+and the reflected update. Short real strips below 256 bytes use
+portable SIMD. Complex Hermitian products at order 64 and above
+use the complex row kernels for the off-diagonal strips. The
+diagonal contribution always ignores its imaginary part.
 
 To select one instruction set, pass a detected token to `X86::new`.
 For a repeated right operand, borrow a `PackedRhs` instead. Reuse it with

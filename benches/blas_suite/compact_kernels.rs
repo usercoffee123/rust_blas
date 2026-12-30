@@ -145,7 +145,9 @@ macro_rules! mirrored {
                         if let Some(a) = band {
                             level2::$band(triangle, alpha, a, k, &x, beta, out).unwrap();
                         } else {
-                            level2::$packed(triangle, alpha, &a, n, &x, beta, out).unwrap();
+                            return super::mirror_route(mode, || {
+                                level2::$packed(triangle, alpha, &a, n, &x, beta, out)
+                            });
                         }
                         Route::Portable
                     }
