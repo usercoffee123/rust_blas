@@ -3,13 +3,16 @@
 //! Synchronous FP32 CUDA GEMM. All device and host staging belongs to the
 //! workspace, so CUDA never retains a pointer into caller memory.
 
-use cudarc::driver::{self, CudaContext, CudaSlice, CudaStream, PinnedHostSlice};
+use cudarc::driver::{self, CudaContext, CudaSlice, CudaStream};
 use std::{cell::Cell, sync::Arc};
 
 #[cfg(feature = "cublas")]
 mod cublas;
 #[cfg(feature = "rust-kernel")]
 mod rust_kernel;
+mod staging;
+
+use staging::{Buffer, Layout};
 
 /// Logical product dimensions and physical row strides in elements.
 #[derive(Clone, Copy, Debug)]
@@ -26,107 +29,6 @@ pub struct Gemm {
     pub beta: f32,
     /// Opt in to reduced-precision inputs on supported Tensor Cores.
     pub allow_tf32: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    rows: usize,
-    cols: usize,
-    stride: usize,
-}
-
-impl Layout {
-    fn new(rows: usize, cols: usize, transposed: bool, stride: usize) -> Self {
-        let (rows, cols) = if transposed {
-            (cols, rows)
-        } else {
-            (rows, cols)
-        };
-        Self { rows, cols, stride }
-    }
-
-    fn fits(self, len: usize) -> bool {
-        let Self { rows, cols, stride } = self;
-        rows > 0
-            && cols > 0
-            && stride >= cols
-            && rows <= i32::MAX as usize
-            && cols <= i32::MAX as usize
-            && (rows - 1)
-                .checked_mul(stride)
-                .and_then(|i| i.checked_add(cols))
-                .is_some_and(|span| span <= len)
-    }
-
-    fn len(self) -> usize {
-        self.rows * self.cols
-    }
-}
-
-// Each buffer grows on demand. Pinned memory is cacheable because C is read
-// back on the CPU. Padding is omitted in both staging and device allocations.
-struct Buffer {
-    host: PinnedHostSlice<f32>,
-    device: CudaSlice<f32>,
-}
-
-impl Buffer {
-    fn new(stream: &Arc<CudaStream>, len: usize) -> Option<Self> {
-        // SAFETY: len is bounded by an existing f32 slice. Initialize every
-        // host element before constructing a slice. Device reads follow an
-        // upload or a complete GEMM overwrite on this same stream.
-        unsafe {
-            let mut host = stream
-                .context()
-                .alloc_pinned_with_flags::<f32>(len, 0)
-                .ok()?;
-            host.as_mut_ptr().ok()?.write_bytes(0, len);
-            let device = stream.alloc(len).ok()?;
-            Some(Self { host, device })
-        }
-    }
-
-    fn reserve<'a>(
-        slot: &'a mut Option<Self>,
-        stream: &Arc<CudaStream>,
-        len: usize,
-    ) -> Option<&'a mut Self> {
-        if slot.as_ref().is_none_or(|buf| buf.device.len() < len) {
-            *slot = Some(Self::new(stream, len)?);
-        }
-        slot.as_mut()
-    }
-
-    fn upload(&mut self, layout: Layout, data: &[f32]) -> Option<()> {
-        let packed = &mut self.host.as_mut_slice().ok()?[..layout.len()];
-        if layout.stride == layout.cols {
-            packed.copy_from_slice(&data[..layout.len()]);
-        } else {
-            for (dst, src) in packed
-                .chunks_exact_mut(layout.cols)
-                .zip(data.chunks(layout.stride))
-            {
-                dst.copy_from_slice(&src[..layout.cols]);
-            }
-        }
-        let stream = self.device.stream().clone();
-        stream.memcpy_htod(packed, &mut self.device).ok()
-    }
-
-    fn commit(&self, layout: Layout, data: &mut [f32]) -> Option<()> {
-        let packed = &self.host.as_slice().ok()?[..layout.len()];
-        if layout.stride == layout.cols {
-            data[..layout.len()].copy_from_slice(packed);
-        } else {
-            for (dst, src) in data
-                .chunks_mut(layout.stride)
-                .zip(packed.chunks_exact(layout.cols))
-            {
-                dst[..layout.cols].copy_from_slice(src);
-            }
-        }
-        Some(())
-    }
 }
 
 /// Immutable compact B. The allocation retains the originating stream.
@@ -211,12 +113,14 @@ impl Cuda {
         self.usable.get()
     }
 
-    fn finish(&self) -> bool {
+    // Drain even after a partial submission. Both preparation and GEMM
+    // must finish their transfers before the host staging can be reused.
+    fn finish(&self, submitted: Option<()>) -> bool {
         if self.stream.synchronize().is_err() {
             self.usable.set(false);
             return false;
         }
-        true
+        submitted.is_some()
     }
 
     /// Take an immutable device snapshot of a checked row-major matrix.
@@ -227,16 +131,14 @@ impl Cuda {
         stride: usize,
         data: &[f32],
     ) -> Option<PreparedRhs> {
-        let layout = Layout { rows, cols, stride };
-        if !self.is_usable() || !layout.fits(data.len()) {
+        let layout = Layout::new(rows, cols, stride, data.len())?;
+        if !self.is_usable() {
             return None;
         }
-        let mut b = Buffer::new(&self.stream, layout.len())?;
-        let uploaded = b.upload(layout, data);
-        if !self.finish() {
+        let mut b = Buffer::new(&self.stream, layout)?;
+        if !self.finish(b.upload(layout, data)) {
             return None;
         }
-        uploaded?;
         Some(PreparedRhs {
             device: b.device,
             rows,
@@ -253,16 +155,10 @@ impl Cuda {
         c: &mut [f32],
         prepared: Option<&PreparedRhs>,
     ) -> bool {
-        let la = Layout::new(p.m, p.k, p.transpose_a, p.lda);
-        let lb = Layout::new(p.k, p.n, p.transpose_b, p.ldb);
-        let lc = Layout::new(p.m, p.n, false, p.ldc);
+        let Some([la, lb, lc]) = p.layouts(a, b, c) else {
+            return false;
+        };
         if !self.is_usable()
-            || !la.fits(a.len())
-            || !lb.fits(b.len())
-            || !lc.fits(c.len())
-            || p.alpha == 0.
-            || !p.alpha.is_finite()
-            || !p.beta.is_finite()
             || prepared.is_some_and(|rhs| {
                 (rhs.rows, rhs.cols) != (lb.rows, lb.cols)
                     || !Arc::ptr_eq(rhs.device.stream(), &self.stream)
@@ -273,12 +169,12 @@ impl Cuda {
 
         let submitted = (|| {
             let stream = &self.stream;
-            let left = Buffer::reserve(&mut self.a, stream, la.len())?;
-            let out = Buffer::reserve(&mut self.c, stream, lc.len())?;
+            let left = Buffer::reserve(&mut self.a, stream, la)?;
+            let out = Buffer::reserve(&mut self.c, stream, lc)?;
             let right = if let Some(rhs) = prepared {
                 &rhs.device
             } else {
-                let rhs = Buffer::reserve(&mut self.b, stream, lb.len())?;
+                let rhs = Buffer::reserve(&mut self.b, stream, lb)?;
                 rhs.upload(lb, b)?;
                 &rhs.device
             };
@@ -304,32 +200,13 @@ impl Cuda {
                 #[cfg(feature = "rust-kernel")]
                 Engine::Rust(kernels) => kernels.submit(job)?,
             }
-            let dst = &mut out.host.as_mut_slice().ok()?[..lc.len()];
-            stream.memcpy_dtoh(&out.device.slice(..lc.len()), dst).ok()
+            out.download(lc)
         })();
-        // Drain even after a partial submission. Never copy a partial GPU
-        // result over the original C needed for a CPU retry with beta != 0.
-        self.finish()
-            && submitted.is_some()
+        // Keep the original C for a CPU retry with beta != 0 on failure.
+        self.finish(submitted)
             && self
                 .c
                 .as_ref()
                 .is_some_and(|out| out.commit(lc, c).is_some())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checked_spans_allow_no_last_padding_and_reject_overflow() {
-        let padded = Layout::new(4, 3, true, 6);
-        assert!(padded.fits(16));
-        assert!(!padded.fits(15));
-        assert!(!Layout::new(2, 2, false, 1).fits(4));
-        assert!(!Layout::new(2, 2, false, usize::MAX).fits(4));
-        assert!(!Layout::new(0, 1, false, 1).fits(0));
-        assert!(!Layout::new(1, i32::MAX as usize + 1, false, usize::MAX).fits(usize::MAX));
     }
 }

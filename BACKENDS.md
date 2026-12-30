@@ -158,7 +158,7 @@ CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda-rust --tes
 
 ### cuBLAS kernel
 
-[The driver](backends/cuda/src/lib.rs) packs logical rows into reusable
+[The staging module](backends/cuda/src/staging.rs) packs logical rows into reusable
 pinned buffers. The [cuBLAS adapter](backends/cuda/src/cublas.rs) owns the
 handle and presents these buffers as column-major transposes.
 To compute the transpose of the requested product it takes B before A,
