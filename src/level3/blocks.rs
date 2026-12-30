@@ -41,6 +41,13 @@ impl<'a> BlockGemm<'a> {
         self.custom
     }
 
+    #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+    pub(crate) fn row_workspace(&mut self) -> Option<&mut GemmWorkspace> {
+        self.workspace
+            .as_deref_mut()
+            .filter(|w| w.uses_x86() && w.supports_row_jobs())
+    }
+
     pub(super) fn x86(&self) -> bool {
         self.workspace
             .as_deref()

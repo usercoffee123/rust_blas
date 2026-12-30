@@ -78,6 +78,15 @@ pub trait LapackScalar: MatrixScalar {
     fn root_diagonal(self) -> Self;
     #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
     #[doc(hidden)]
+    fn try_lu_panel(
+        _gemm: &mut GemmWorkspace,
+        _diagonal: MatrixRef<'_, Self>,
+        _upper: MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
+    #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+    #[doc(hidden)]
     fn try_cholesky_panel(
         _gemm: &mut GemmWorkspace,
         _diagonal: MatrixRef<'_, Self>,
@@ -99,6 +108,14 @@ macro_rules! lapack_scalar {
     ($ty:ty, $magnitude:expr, $euclidean:expr $(, $solve:path)?) => {
         impl LapackScalar for $ty {
             $(
+                #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+                fn try_lu_panel(
+                    gemm: &mut GemmWorkspace,
+                    diagonal: MatrixRef<'_, Self>,
+                    upper: MatrixMut<'_, Self>,
+                ) -> bool {
+                    lu::try_parallel_panel(gemm, diagonal, upper)
+                }
                 #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
                 fn try_cholesky_panel(
                     gemm: &mut GemmWorkspace,

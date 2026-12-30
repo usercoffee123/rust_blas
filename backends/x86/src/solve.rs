@@ -17,12 +17,12 @@ pub fn lower_cholesky<const N: usize>(cpu: Cpu, l: &[f64], stride: usize, b: &mu
     unsafe {
         if cpu.wide {
             match N {
-                32 | 64 | 128 => wide::<N, 4, true>(l, stride, b),
-                16 => wide::<N, 2, true>(l, stride, b),
-                _ => wide::<N, 1, true>(l, stride, b),
+                32 | 64 | 128 => wide::<N, 4, true, false>(l, stride, b),
+                16 => wide::<N, 2, true, false>(l, stride, b),
+                _ => wide::<N, 1, true, false>(l, stride, b),
             }
         } else {
-            narrow::<N, 2, true>(l, stride, b);
+            narrow::<N, 2, true, false>(l, stride, b);
         }
     }
 }
@@ -38,9 +38,27 @@ pub fn lower_panel(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; 32]]) {
     // SAFETY: the CPU token guarantees the selected instruction set.
     unsafe {
         if cpu.wide {
-            wide::<32, 4, false>(l, stride, b);
+            wide::<32, 4, false, false>(l, stride, b);
         } else {
-            narrow::<32, 2, false>(l, stride, b);
+            narrow::<32, 2, false, false>(l, stride, b);
+        }
+    }
+}
+
+/// Solve L X = B for a packed unit-diagonal LU panel. Only the strict
+/// lower part of L is read, as its diagonal and upper part hold U.
+pub fn unit_lower_panel(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; 32]]) {
+    let n = b.len();
+    if n == 0 {
+        return;
+    }
+    assert!(stride >= n && l.len() >= n && (n - 1) <= (l.len() - n) / stride);
+    // SAFETY: the CPU token guarantees the selected instruction set.
+    unsafe {
+        if cpu.wide {
+            wide::<32, 4, false, true>(l, stride, b);
+        } else {
+            narrow::<32, 2, false, true>(l, stride, b);
         }
     }
 }
@@ -59,7 +77,7 @@ macro_rules! solve {
     ($name:ident, $feature:literal, $lanes:literal, $load:ident, $store:ident,
      $splat:ident, $submul:ident, $div:ident) => {
         #[target_feature(enable = $feature)]
-        unsafe fn $name<const N: usize, const V: usize, const BACKWARD: bool>(
+        unsafe fn $name<const N: usize, const V: usize, const BACKWARD: bool, const UNIT: bool>(
             l: &[f64],
             stride: usize,
             b: &mut [[f64; N]],
@@ -100,7 +118,11 @@ macro_rules! solve {
                                 for j in 0..i {
                                     value = $submul($splat(rows[i][start + j]), sums[j][v], value);
                                 }
-                                sums[i][v] = $div(value, $splat(rows[i][start + i]));
+                                sums[i][v] = if UNIT {
+                                    value
+                                } else {
+                                    $div(value, $splat(rows[i][start + i]))
+                                };
                                 $store(pending[i][offset + v * $lanes..].as_mut_ptr(), sums[i][v]);
                             }
                         }
@@ -122,7 +144,11 @@ macro_rules! solve {
                                 for j in (i + 1..count).rev() {
                                     value = $submul($splat(rows[j][start + i]), sums[j][v], value);
                                 }
-                                sums[i][v] = $div(value, $splat(rows[i][start + i]));
+                                sums[i][v] = if UNIT {
+                                    value
+                                } else {
+                                    $div(value, $splat(rows[i][start + i]))
+                                };
                                 $store(current[i][offset + v * $lanes..].as_mut_ptr(), sums[i][v]);
                             }
                         }

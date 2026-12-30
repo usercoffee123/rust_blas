@@ -358,9 +358,18 @@ fn update_lu_trailing<T: LapackScalar>(
     if blocks.try_lu_packed(diagonal, left, &mut upper, &mut trailing) {
         return;
     }
-    blocks
-        .solve_lower(diagonal, Diagonal::Unit, upper.reborrow())
-        .expect("LU solves a unit-triangular system of matching shape");
+    #[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+    let solved = width >= 64
+        && blocks
+            .row_workspace()
+            .is_some_and(|gemm| T::try_lu_panel(gemm, diagonal, upper.reborrow()));
+    #[cfg(not(all(feature = "threading", feature = "x86", target_arch = "x86_64")))]
+    let solved = false;
+    if !solved {
+        blocks
+            .solve_lower(diagonal, Diagonal::Unit, upper.reborrow())
+            .expect("LU solves a unit-triangular system of matching shape");
+    }
     blocks.multiply(
         -T::one(),
         left,
@@ -369,6 +378,72 @@ fn update_lu_trailing<T: LapackScalar>(
         T::one(),
         trailing,
     );
+}
+
+// Pack columns of the upper panel into independent strips. Each worker
+// solves complete groups of 32 columns and writes only its own scratch.
+#[cfg(all(feature = "threading", feature = "x86", target_arch = "x86_64"))]
+pub(super) fn try_parallel_panel(
+    gemm: &mut GemmWorkspace,
+    diagonal: MatrixRef<'_, f64>,
+    mut upper: MatrixMut<'_, f64>,
+) -> bool {
+    let workers = gemm.num_threads().get();
+    let (n, cols) = upper.shape();
+    if !gemm.uses_x86()
+        || !gemm.supports_row_jobs()
+        || n == 0
+        || cols / workers < 64
+        || diagonal.shape() != (n, n)
+    {
+        return false;
+    }
+    let Some(cpu) = crate::backend::x86::detect().filter(|cpu| cpu.bytes() == 64) else {
+        return false;
+    };
+    let groups = cols.div_ceil(32);
+    let Some(length) = groups.checked_mul(n).and_then(|len| len.checked_mul(32)) else {
+        return false;
+    };
+    let mut scratch = Vec::new();
+    if resize_workspace(&mut scratch, length, 0.).is_err() {
+        return false;
+    }
+    let mut data = MatrixMut::new(&mut scratch, groups, 32 * n).expect("one row per packed strip");
+    let mut jobs = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let count = groups / workers + usize::from(i < groups % workers);
+        let (job, rest) = data.into_split_rows(count);
+        jobs.push(job);
+        data = rest;
+    }
+    let input = upper.as_ref();
+    gemm.run_row_jobs(jobs, |i, _, mut job| {
+        let start = (groups / workers) * i + i.min(groups % workers);
+        for j in 0..job.rows() {
+            let first = 32 * (start + j);
+            let count = 32.min(cols - first);
+            let strip = job.row_mut(j).as_chunks_mut::<32>().0;
+            for (p, row) in strip.iter_mut().enumerate() {
+                row[..count].copy_from_slice(&input.row(p)[first..first + count]);
+            }
+            blas_rust_x86::solve::unit_lower_panel(
+                cpu,
+                diagonal.backing_slice(),
+                diagonal.row_stride(),
+                strip,
+            );
+        }
+    });
+    for (j, strip) in scratch.chunks_exact(32 * n).enumerate() {
+        let first = 32 * j;
+        let count = 32.min(cols - first);
+        for (i, row) in strip.chunks_exact(32).enumerate() {
+            upper.row_mut(i)[first..first + count].copy_from_slice(&row[..count]);
+        }
+    }
+    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+    true
 }
 
 /// Solves `op(A) × X = B` using LU factors and pivots from [`getrf`].
