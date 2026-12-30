@@ -243,18 +243,15 @@ fn try_potrf<T: LapackScalar>(
     // Store the off-diagonal factor in row order for the trailing update.
     let len = (n - block).checked_mul(block)?;
     resize_workspace(panel, len, T::zero()).ok()?;
-    let mut blocks = BlockGemm::new(Some(gemm));
-    let result = factor(
+    Some(factor(
         triangle,
         a,
         panel,
-        &mut blocks,
+        gemm,
         block,
         split_panel_solve,
         &mut diagonal_work,
-    );
-    report_block_backend(&blocks);
-    Some(result)
+    ))
 }
 
 // Factor four columns at a time, then apply them together to contiguous
@@ -334,7 +331,7 @@ fn factor<T: LapackScalar>(
     triangle: Triangle,
     a: &mut MatrixMut<'_, T>,
     panel: &mut [T],
-    blocks: &mut BlockGemm<'_>,
+    gemm: &mut GemmWorkspace,
     block: usize,
     split_panel_solve: bool,
     diagonal_work: &mut [T],
@@ -359,7 +356,7 @@ fn factor<T: LapackScalar>(
                 triangle,
                 &mut diagonal,
                 diagonal_work,
-                blocks,
+                gemm,
                 MEDIUM_BLOCK,
                 split_panel_solve,
                 &mut [],
@@ -381,6 +378,7 @@ fn factor<T: LapackScalar>(
 
         let trailing = n - end;
         let panel = &mut panel[..trailing * width];
+        let mut blocks = BlockGemm::new(Some(gemm));
         let solved = if block > BLOCK {
             let (before, mut after) = a.split_rows(end);
             let diagonal = before.as_ref().submatrix(first..end, first..end);
@@ -421,7 +419,7 @@ fn factor<T: LapackScalar>(
                     .solve_lower(factor, Diagonal::NonUnit, rhs.reborrow())
                     .expect("the factored diagonal panel is nonsingular");
             } else if split_panel_solve && trailing >= 128 {
-                solve_lower_panel_blocked(factor, rhs.reborrow(), blocks);
+                solve_lower_panel_blocked(factor, rhs.reborrow(), &mut blocks);
             } else {
                 solve_real_panel(factor, rhs.reborrow(), triangle);
             }
@@ -476,6 +474,19 @@ fn factor<T: LapackScalar>(
             stride,
         )
         .expect("trailing matrix is in bounds");
+        report_block_backend(&blocks);
+        #[cfg(feature = "threading")]
+        if triangle == Triangle::Lower
+            && batched
+            && trailing >= 768
+            && gemm.uses_x86()
+            && gemm.supports_row_jobs()
+            && trailing / gemm.num_threads().get() >= 96
+        {
+            parallel_lower_update(gemm, panel, output);
+            continue;
+        }
+        let mut blocks = BlockGemm::new(Some(gemm));
         rank_update(
             -T::one(),
             panel,
@@ -485,11 +496,83 @@ fn factor<T: LapackScalar>(
             T::one(),
             output,
             true,
-            blocks,
+            &mut blocks,
         )
         .expect("factor panel and trailing matrix have matching row counts");
+        report_block_backend(&blocks);
     }
     Ok(())
+}
+
+// Give each worker a contiguous band of the lower triangle. The cumulative
+// work up to row r grows as r², so square-root boundaries leave comparable
+// work per worker. One pool launch covers both the rectangular and diagonal
+// updates, including the small tiles that cannot fill the pool individually.
+#[cfg(feature = "threading")]
+fn parallel_lower_update<T: LapackScalar>(
+    gemm: &mut GemmWorkspace,
+    panel: MatrixRef<'_, T>,
+    mut output: MatrixMut<'_, T>,
+) {
+    let (n, k) = panel.shape();
+    let workers = gemm.num_threads().get();
+    let boundary = |i: usize| {
+        if i == workers {
+            n
+        } else {
+            (n as f64 * (i as f64 / workers as f64).sqrt()) as usize
+        }
+    };
+    let mut jobs = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let (band, rest) = output.into_split_rows(boundary(i + 1) - boundary(i));
+        jobs.push(band);
+        output = rest;
+    }
+    #[cfg(feature = "openblas-bench")]
+    let backend = std::sync::OnceLock::new();
+    gemm.run_row_jobs(jobs, |i, worker, mut band| {
+        let start = boundary(i);
+        let width = band.rows();
+        let stride = band.row_stride();
+        let rows = panel.submatrix(start..start + width, 0..k);
+        let mut blocks = BlockGemm::new(Some(worker));
+        if start != 0 {
+            let rectangle = MatrixMut::with_stride(band.backing_slice_mut(), width, start, stride)
+                .expect("columns before the diagonal");
+            blocks.multiply(
+                -T::one(),
+                rows,
+                panel.submatrix(0..start, 0..k),
+                Transpose::Transpose,
+                T::one(),
+                rectangle,
+            );
+        }
+        let diagonal =
+            MatrixMut::with_stride(&mut band.backing_slice_mut()[start..], width, width, stride)
+                .expect("square diagonal within the band");
+        rank_update(
+            -T::one(),
+            rows,
+            None,
+            Transpose::None,
+            Triangle::Lower,
+            T::one(),
+            diagonal,
+            true,
+            &mut blocks,
+        )
+        .expect("rank update within the band");
+        #[cfg(feature = "openblas-bench")]
+        if let Some(name) = blocks.custom_backend() {
+            let _ = backend.set(name);
+        }
+    });
+    #[cfg(feature = "openblas-bench")]
+    if let Some(name) = backend.into_inner() {
+        super::report_gemm_backend(crate::GemmBackend::Custom(name));
+    }
 }
 
 // Read each cache line in a padded panel before advancing across its rows.

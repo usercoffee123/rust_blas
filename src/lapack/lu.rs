@@ -112,7 +112,14 @@ fn factor_lu_blocks<T: LapackScalar>(
     for (group, swaps) in pivots.chunks_mut(block).enumerate() {
         let start = group * block;
         let end = start + swaps.len();
-        let result = if end == depth && inner.is_empty() {
+        // The last leaf of a tall panel can still span thousands of
+        // padded rows. Pack it like its preceding siblings to avoid a
+        // stride-sized jump for every candidate in every pivot search.
+        let pack_last = cfg!(all(feature = "x86", target_arch = "x86_64"))
+            && block == NATIVE_INNER_BLOCK
+            && end == a.cols()
+            && a.rows() - start >= 4 * NATIVE_INNER_BLOCK;
+        let result = if end == depth && inner.is_empty() && !pack_last {
             let cols = a.cols();
             factor_lu_panel(a, swaps, start, cols)
         } else {

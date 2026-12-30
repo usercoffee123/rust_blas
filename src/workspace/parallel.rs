@@ -36,11 +36,25 @@ impl ParallelGemm {
             row_multiple,
         } = plan;
         let blocks = out.rows().div_ceil(row_multiple);
-        let (blocks_per_job, extra) = (blocks / workers, blocks % workers);
+        let job_count = if self.workers[0].uses_x86() && out.cols() >= 512 {
+            // The x86 kernel scans a packed depth panel for every strip of B.
+            // Leave room for B and C in a 1 MiB L2. Use complete waves of
+            // jobs to keep the last wave balanced, and cap repeated B packing.
+            let depth = a.op_shape(options.op_a).1.clamp(1, 256);
+            let rows_per_panel = (768 * 1024 / size_of::<T>().max(1) / depth).max(96);
+            let waves = out.rows().div_ceil(workers).div_ceil(rows_per_panel);
+            workers
+                .saturating_mul(waves.min(4))
+                .min(blocks)
+                .max(workers)
+        } else {
+            workers
+        };
+        let (blocks_per_job, extra) = (blocks / job_count, blocks % job_count);
         let mut output = out;
-        let mut jobs = Vec::with_capacity(workers);
+        let mut jobs = Vec::with_capacity(job_count);
         let mut first = 0;
-        for i in 0..workers {
+        for i in 0..job_count {
             // Only the last shard can end inside the backend's row tile.
             let count = (blocks_per_job + usize::from(i < extra))
                 .saturating_mul(row_multiple)
@@ -51,7 +65,27 @@ impl ParallelGemm {
             jobs.push((operand_rows(a, options.op_a, first..end), tile));
             first = end;
         }
-        // Scratch belongs to each job, not to a global lock or shared buffer.
+        // Scratch stays private to each worker. For large panels the queue
+        // lock only protects taking the next disjoint output view.
+        if job_count > workers {
+            let queue = std::sync::Mutex::new(jobs.into_iter());
+            return self.pool.install(|| {
+                self.workers[..workers]
+                    .par_iter_mut()
+                    .map(|work| {
+                        let mut report = None;
+                        loop {
+                            let next = queue.lock().unwrap().next();
+                            let Some((ar, tile)) = next else { break };
+                            let backend = kernel(work, ar, b, tile, options);
+                            report = merge_reports(report, Some(backend));
+                        }
+                        report
+                    })
+                    .reduce(|| None, merge_reports)
+                    .unwrap_or(GemmBackend::Portable)
+            });
+        }
         let backend = self.pool.install(|| {
             jobs.into_par_iter()
                 .zip(self.workers[..workers].par_iter_mut())
@@ -87,6 +121,29 @@ pub(super) fn operand_rows<T>(
 
 #[cfg(feature = "threading")]
 impl GemmWorkspace {
+    pub(crate) fn supports_row_jobs(&self) -> bool {
+        self.backend.is_none() && self.num_threads().get() > 1
+    }
+
+    /// Run one disjoint output region per worker, with serial child
+    /// workspaces so that their GEMM calls cannot spawn nested pools.
+    pub(crate) fn run_row_jobs<T: Send>(
+        &mut self,
+        jobs: Vec<MatrixMut<'_, T>>,
+        kernel: impl Fn(usize, &mut GemmWorkspace, MatrixMut<'_, T>) + Sync,
+    ) {
+        use rayon::prelude::*;
+        assert!(self.supports_row_jobs());
+        let parallel = self.parallel.as_mut().unwrap();
+        assert_eq!(jobs.len(), parallel.workers.len());
+        parallel.pool.install(|| {
+            jobs.into_par_iter()
+                .zip(parallel.workers.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, (tile, work))| kernel(i, work, tile));
+        });
+    }
+
     /// Sets the maximum number of GEMM workers in this workspace.
     ///
     /// One thread disables parallel dispatch. Larger settings create a reusable
@@ -152,6 +209,50 @@ mod tests {
             };
             let plan = RowPlan::portable(size, limit);
             assert_eq!((plan.workers, plan.row_multiple), (expected, 1));
+        }
+    }
+
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn multiple_waves_cover_transposed_input_and_padded_output_once() {
+        use crate::{GemmOptions, GemmWorkspace, MatrixMut, MatrixRef, Transpose};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut ws = GemmWorkspace::new();
+        if !ws.uses_x86() {
+            return;
+        }
+        ws.set_num_threads(2_usize.try_into().unwrap()).unwrap();
+        let (m, n, k) = (779, 513, 256);
+        let a: Vec<_> = (0..k * m).map(|i| (i % m) as f64).collect();
+        let b = vec![0.; k * n];
+        let mut c = vec![0.; m * (n + 1) - 1];
+        let calls = AtomicUsize::new(0);
+        ws.parallel.as_mut().unwrap().run(
+            MatrixRef::new(&a, k, m).unwrap(),
+            MatrixRef::new(&b, k, n).unwrap(),
+            MatrixMut::with_stride(&mut c, m, n, n + 1).unwrap(),
+            GemmOptions {
+                op_a: Transpose::Transpose,
+                ..Default::default()
+            },
+            RowPlan {
+                workers: 2,
+                row_multiple: crate::backend::x86::MR,
+            },
+            |child, rows, _, mut out, _| {
+                assert_eq!(child.num_threads().get(), 1);
+                assert_eq!(rows.cols(), out.rows());
+                calls.fetch_add(1, Ordering::Relaxed);
+                for (i, &v) in rows.row(0).iter().enumerate() {
+                    out[(i, 0)] += v + 1.;
+                }
+                GemmBackend::Portable
+            },
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        for (i, row) in c.chunks(n + 1).enumerate() {
+            assert_eq!(row[0], (i + 1) as f64);
+            assert!(row[1..].iter().all(|&x| x == 0.));
         }
     }
 
