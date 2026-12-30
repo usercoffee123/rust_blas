@@ -128,3 +128,14 @@ Intel or M4 MLX panel in the workflow inputs. Set the repository variable
 BENCHMARK_MLX_PYTHON if MLX uses a separate Python environment on the M4
 runner. The regular CI workflow validates small numerical fixtures and
 report construction.
+
+## Rank losses against OpenBLAS
+
+Use an OpenBLAS baseline and include the native provider. After each run,
+rank the cases by extra time per call and by relative slowdown separately.
+
+    python3 experiments/performance/rank-benchmark-losses.py target/comparison --top 10
+
+The report counts only complete paired comparisons across all blocks. It
+lists invalid cases separately and counts native wins both at parity and
+above a 1.05× speedup. Keep single-thread and multithread results separate.
