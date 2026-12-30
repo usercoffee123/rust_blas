@@ -188,6 +188,15 @@ impl CudaWorkspace {
         self.gpu.get_or_init(self.open).as_ref()
     }
 
+    fn kernel<'a>(&'a mut self, prepared: Option<&'a PreparedRhs>) -> Option<CudaKernel<'a>> {
+        self.gpu.get_or_init(self.open);
+        Some(CudaKernel {
+            device: self.gpu.get_mut()?.as_mut()?,
+            prepared,
+            allow_tf32: self.allow_tf32,
+        })
+    }
+
     fn offload_candidate(
         &self,
         GemmSize { m, n, k }: GemmSize,
@@ -227,16 +236,12 @@ impl CudaWorkspace {
         prepared: Option<&PreparedRhs>,
     ) -> Result<CudaGemmBackend, OperationError> {
         let (size, mut out) = prepare_gemm(a, b, out, &options)?;
-        if self.offload_candidate(size, options, prepared.is_some()) {
-            let mut kernel = CudaKernel {
-                device: &mut self.gpu,
-                open: self.open,
-                prepared,
-                allow_tf32: self.allow_tf32,
-            };
-            if backend::try_gemm(&mut kernel, size, a, b, &mut out, options) {
-                return Ok(CudaGemmBackend::Cuda);
-            }
+        if self.offload_candidate(size, options, prepared.is_some())
+            && self.kernel(prepared).is_some_and(|mut kernel| {
+                backend::try_gemm(&mut kernel, size, a, b, &mut out, options)
+            })
+        {
+            return Ok(CudaGemmBackend::Cuda);
         }
 
         Ok(CudaGemmBackend::Cpu(
@@ -246,8 +251,7 @@ impl CudaWorkspace {
 }
 
 struct CudaKernel<'a> {
-    device: &'a mut OnceCell<Option<Cuda>>,
-    open: fn() -> Option<Cuda>,
+    device: &'a mut Cuda,
     prepared: Option<&'a PreparedRhs>,
     allow_tf32: bool,
 }
@@ -258,10 +262,6 @@ impl KernelBackend for CudaKernel<'_> {
     }
 
     fn gemm_f32(&mut self, call: GemmCall<'_, f32>) -> bool {
-        self.device.get_or_init(self.open);
-        let Some(gpu) = self.device.get_mut().and_then(Option::as_mut) else {
-            return false;
-        };
         let (m, n, k) = call.dimensions();
         let options = call.options();
         let (a, b, mut out) = call.into_views();
@@ -278,9 +278,13 @@ impl KernelBackend for CudaKernel<'_> {
             beta: options.beta,
             allow_tf32: self.allow_tf32,
         };
-        let a = a.backing_slice();
-        let c = out.backing_slice_mut();
-        gpu.try_gemm(params, a, b.backing_slice(), c, self.prepared)
+        self.device.try_gemm(
+            params,
+            a.backing_slice(),
+            b.backing_slice(),
+            out.backing_slice_mut(),
+            self.prepared,
+        )
     }
 }
 
@@ -328,5 +332,25 @@ mod tests {
                 false
             ));
         }
+    }
+
+    #[test]
+    fn unavailable_device_is_probed_once_and_keeps_cpu_accumulation() {
+        let mut ws = CudaWorkspace::with_engine(GemmWorkspace::portable(), || None);
+        let n = 256;
+        let data = vec![1.; n * n];
+        let a = MatrixRef::new(&data, n, n).unwrap();
+        let mut c = vec![0.; n * n];
+        let cpu = CudaGemmBackend::Cpu(GemmBackend::Portable);
+        // A 256³ product reaches the cold initialization threshold.
+        assert_eq!(ws.mul_mat_into(a, a, &mut c).unwrap(), cpu);
+        assert!(matches!(ws.gpu.get(), Some(None)));
+        ws.open = || panic!("retried a failed CUDA probe");
+        let options = GemmOptions {
+            beta: 2.,
+            ..Default::default()
+        };
+        assert_eq!(ws.mul_mat_into_with(a, a, &mut c, options).unwrap(), cpu);
+        assert!(c.iter().all(|&x| x == 3. * n as f32));
     }
 }
