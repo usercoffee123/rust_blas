@@ -190,9 +190,31 @@ macro_rules! kernels {
                 let scales = weights.map(|w| $splat(w));
                 let mut j = 0;
                 // SAFETY: the dispatcher checked all six slices have equal
-                // length. Full vectors fit, and each tail mask covers only
-                // the remaining lanes of the same slices.
+                // length. Full vectors fit, and prefix and tail masks cover only
+                // active lanes of the same slices.
                 unsafe {
+                    $(
+                        // With a whole-vector row stride, one masked prefix
+                        // aligns all four matrix streams. Leave short strips
+                        // and irregularly spaced packed rows alone.
+                        if x.len() >= 16 * $w
+                            && (rows[0].as_ptr().addr() ^ rows[1].as_ptr().addr()) % 64 == 0
+                        {
+                            let prefix = rows[0].as_ptr().align_offset(64);
+                            if prefix != 0 && prefix < $w {
+                                let mask = ((1u32 << prefix) - 1) as _;
+                                let input = $maskload(mask, x.as_ptr());
+                                let mut out = $maskload(mask, y.as_ptr());
+                                for i in 0..4 {
+                                    let a = $maskload(mask, rows[i].as_ptr());
+                                    sums[i] = $fma(a, input, sums[i]);
+                                    out = $fma(a, scales[i], out);
+                                }
+                                $maskstore(y.as_mut_ptr(), mask, out);
+                                j = prefix;
+                            }
+                        }
+                    )?
                     while j + $w <= x.len() {
                         let input = $load(x.as_ptr().add(j));
                         let mut out = $load(y.as_ptr().add(j));

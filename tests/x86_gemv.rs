@@ -69,11 +69,19 @@ gemv_cases!(gemv_row_and_column_tails_f64, f64);
 fn symmetric_strips_cover_all_unaligned_tails_on_both_cpu_paths() {
     use blas_rust_x86::SymmetricRows;
     for cpu in [Cpu::avx2(), Cpu::avx512()].into_iter().flatten() {
-        for n in 0..=65 {
+        // Vary the starting offset on long strips with a common,
+        // cache-line-aligned stride to exercise masked prefixes and tails.
+        for (n, stride, offset) in (0..=65)
+            .map(|n| (n, n, 1))
+            .chain((0..16).flat_map(|offset| (256..272).map(move |n| (n, 272, offset))))
+        {
             let input: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 2.).collect();
             let weights = [0.25, -0.5, 1., -2.];
-            let matrix: Vec<_> = (0..4 * n + 1).map(|i| (i % 17) as f64 - 5.).collect();
-            let rows = std::array::from_fn(|i| &matrix[1 + i * n..1 + (i + 1) * n]);
+            let matrix: Vec<_> = (0..4 * stride + offset)
+                .map(|i| (i % 17) as f64 - 5.)
+                .collect();
+            let rows =
+                std::array::from_fn(|i| &matrix[offset + i * stride..offset + i * stride + n]);
             let mut expected = vec![3.; n + 2];
             let mut sums = [0.; 4];
             for i in 0..4 {
@@ -87,7 +95,8 @@ fn symmetric_strips_cover_all_unaligned_tails_on_both_cpu_paths() {
             assert_eq!(sums, result);
             assert_eq!(expected, output);
             let matrix32: Vec<f32> = matrix.iter().map(|&v| v as f32).collect();
-            let rows32 = std::array::from_fn(|i| &matrix32[1 + i * n..1 + (i + 1) * n]);
+            let rows32 =
+                std::array::from_fn(|i| &matrix32[offset + i * stride..offset + i * stride + n]);
             let input32: Vec<f32> = input.iter().map(|&v| v as f32).collect();
             let mut output32 = vec![3.; n + 2];
             let result32 = f32::symmetric_rows(
