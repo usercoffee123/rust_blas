@@ -5,9 +5,19 @@ use std::num::NonZeroUsize;
 
 #[test]
 fn lower_factor_updates_disjoint_bands_and_preserves_padding() {
+    check_lower_factor(1031, 5);
+}
+
+#[test]
+fn lower_factor_handles_minimum_parallel_band_width_with_a_tail() {
+    // The first 64-column panel leaves 769 rows, just over the parallel
+    // cutoff and exactly 96 rows per worker after integer division.
+    check_lower_factor(833, 8);
+}
+
+fn check_lower_factor(n: usize, workers: usize) {
     // I + v vᵀ is dense with a known Cholesky factor. Odd dimensions force
     // partial panels, and each row ends in sentinel values.
-    let n = 1031;
     let stride = n + 5;
     let mut a = vec![f64::NAN; (n - 1) * stride + n];
     let v = |i: usize| ((i % 23) as f64 - 11.) / 128.;
@@ -21,7 +31,7 @@ fn lower_factor_updates_disjoint_bands_and_preserves_padding() {
     let mut workspace = LinearAlgebraWorkspace::new();
     workspace
         .gemm_workspace()
-        .set_num_threads(NonZeroUsize::new(5).unwrap())
+        .set_num_threads(NonZeroUsize::new(workers).unwrap())
         .unwrap();
     workspace
         .potrf(
