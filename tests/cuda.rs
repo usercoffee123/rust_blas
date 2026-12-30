@@ -217,3 +217,41 @@ fn rust_kernel_single_row_transposed_rhs_keeps_two_term_tail() {
         assert_eq!(value, 2. * j as f32 - 3.);
     }
 }
+
+#[cfg(feature = "cuda-rust")]
+#[test]
+fn rust_kernel_packs_transposed_rhs_with_partial_output_tiles() {
+    let mut ws = CudaWorkspace::rust();
+    let (m, n, k) = (257, 515, 512);
+    let mut x = vec![0.; m * k];
+    for (i, row) in x.chunks_exact_mut(k).enumerate() {
+        row[i] = 2.;
+        row[k - 1] = -1.;
+    }
+    let y: Vec<f32> = (0..n * k).map(|p| (p % 103) as f32).collect();
+    let a = MatrixRef::new(&x, m, k).unwrap();
+    let b = MatrixRef::new(&y, n, k).unwrap();
+    let rhs = ws.prepare_rhs(b);
+    let opts = GemmOptions {
+        op_b: Transpose::Transpose,
+        beta: 0.5,
+        ..Default::default()
+    };
+    for prepared in [false, true] {
+        let mut c = vec![4.; m * n];
+        let route = if prepared {
+            ws.mul_mat_into_with_prepared_rhs(a, &rhs, &mut c, opts)
+        } else {
+            ws.mul_mat_into_with(a, b, &mut c, opts)
+        }
+        .unwrap();
+        if ws.is_available() || std::env::var_os("BLAS_REQUIRE_CUDA").is_some() {
+            assert_eq!(route, CudaGemmBackend::Cuda);
+        }
+        for (i, row) in c.chunks_exact(n).enumerate() {
+            for (j, &value) in row.iter().enumerate() {
+                assert_eq!(value, 2. * y[j * k + i] - y[j * k + k - 1] + 2.);
+            }
+        }
+    }
+}

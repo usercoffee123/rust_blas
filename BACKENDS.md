@@ -125,10 +125,13 @@ leaves `cudarc/cublas` disabled.
 
 For ordinary B, a 32 × 4 thread block covers 32 × 128 output elements.
 Each thread computes an 8 × 4 register tile using FP32 fused multiply-adds.
-For transposed B, a 16 × 8 block computes 32 × 64 elements of Cᵀ in 4 × 4
+For large products A·Bᵀ, the Rust backend can first transpose B on the
+device and then run the ordinary kernel. The workspace reuses a device
+buffer large enough for B. It repacks the current values on each call,
+including calls with prepared weights. If allocation fails or packing
+is unsuitable, a 16 × 8 block computes 32 × 64 elements of Cᵀ in 4 × 4
 tiles, swapping the operands so each thread reads B contiguously along K.
-Both kernels write C directly in row-major order without a temporary
-transpose. Threads at partial tiles clamp unused input coordinates and
+Both products write C directly in row-major order. Threads at partial tiles clamp unused input coordinates and
 skip invalid stores. Zero beta skips the original C. The Rust and cuBLAS
 paths share host staging, synchronization, prepared weights and CPU fallback.
 When both features are enabled, `CudaWorkspace::new()` keeps using cuBLAS.

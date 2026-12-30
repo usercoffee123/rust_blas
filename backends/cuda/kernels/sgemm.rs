@@ -144,3 +144,20 @@ unsafe fn product<const ROWS: usize, const UNROLL: usize, const SWAP: bool>(
         }
     }
 }
+
+/// Pack a transposed right operand for contiguous reads in the GEMM loop.
+///
+/// # Safety
+/// Launch 32 × 8 threads per block over (k, n). Source and destination
+/// are disjoint device arrays with at least n*k elements each.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn pack_rhs(src: *const f32, dst: *mut f32, k: u32, n: u32) {
+    // SAFETY: this entry point runs only in an NVPTX kernel launch.
+    let p = unsafe { _block_idx_x() as usize * 32 + _thread_idx_x() as usize };
+    let j = unsafe { _block_idx_y() as usize * 8 + _thread_idx_y() as usize };
+    let (k, n) = (k as usize, n as usize);
+    if p < k && j < n {
+        // SAFETY: each thread writes a unique in-bounds (p, j) element.
+        unsafe { *dst.add(p * n + j) = *src.add(j * k + p) };
+    }
+}

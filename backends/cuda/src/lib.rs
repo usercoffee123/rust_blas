@@ -148,6 +148,7 @@ enum Engine {
     Rust {
         normal: CudaFunction,
         transposed: CudaFunction,
+        pack_rhs: CudaFunction,
     },
 }
 
@@ -159,6 +160,8 @@ pub struct Cuda {
     a: Option<Buffer>,
     b: Option<Buffer>,
     c: Option<Buffer>,
+    #[cfg(feature = "rust-kernel")]
+    packed_rhs: Option<CudaSlice<f32>>,
 }
 
 impl Drop for Cuda {
@@ -195,6 +198,8 @@ impl Cuda {
             a: None,
             b: None,
             c: None,
+            #[cfg(feature = "rust-kernel")]
+            packed_rhs: None,
         }
     }
 
@@ -222,7 +227,15 @@ impl Cuda {
         let module = stream.context().load_module(ptx).ok()?;
         let normal = module.load_function("sgemm").ok()?;
         let transposed = module.load_function("sgemm_transpose_b").ok()?;
-        Some(Self::new(stream, Engine::Rust { normal, transposed }))
+        let pack_rhs = module.load_function("pack_rhs").ok()?;
+        Some(Self::new(
+            stream,
+            Engine::Rust {
+                normal,
+                transposed,
+                pack_rhs,
+            },
+        ))
     }
 
     /// A failed stream synchronization retires this workspace. The caller
@@ -353,13 +366,49 @@ impl Cuda {
                     drop((_x, _y, _z));
                 }
                 #[cfg(feature = "rust-kernel")]
-                Engine::Rust { normal, transposed } => {
+                Engine::Rust {
+                    normal,
+                    transposed,
+                    pack_rhs,
+                } => {
                     let (m, n, k) = (p.m as u32, p.n as u32, p.k as u32);
-                    let (ta, tb) = (u32::from(p.transpose_a), u32::from(p.transpose_b));
+                    // With only B transposed, swapping leaves the inner loop
+                    // strided. Amortize one device transpose across many rows.
+                    let pack = !p.transpose_a
+                        && p.transpose_b
+                        && m >= 256
+                        && n >= 512
+                        && (k >= 1024 || (k >= 512 && k.is_multiple_of(32)))
+                        && n.div_ceil(8) <= u32::from(u16::MAX)
+                        && m.div_ceil(32) <= u32::from(u16::MAX);
+                    let len = lb.len();
+                    if pack && self.packed_rhs.as_ref().is_none_or(|buf| buf.len() < len) {
+                        // SAFETY: pack_rhs writes the full compact operand before GEMM reads it.
+                        // If memory is tight, retain the original one-kernel route.
+                        self.packed_rhs = unsafe { stream.alloc(len).ok() };
+                    }
+                    let mut tb = u32::from(p.transpose_b);
+                    let right = if let Some(dst) = self.packed_rhs.as_mut().filter(|_| pack) {
+                        let mut args = stream.launch_builder(pack_rhs);
+                        args.arg(right).arg(&mut *dst).arg(&k).arg(&n);
+                        let config = LaunchConfig {
+                            grid_dim: (k.div_ceil(32), n.div_ceil(8), 1),
+                            block_dim: (32, 8, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        // SAFETY: both allocations hold n*k floats and the
+                        // launch matches the pack_rhs ABI and block layout.
+                        unsafe { args.launch(config) }.ok()?;
+                        tb = 0;
+                        &*dst
+                    } else {
+                        right
+                    };
+                    let ta = u32::from(p.transpose_a);
                     // For Bᵀ compute the product in swapped coordinates. Keep the
                     // normal path if swapping would exceed CUDA's grid Y limit.
                     let (function, grid_dim, block_dim) =
-                        if p.transpose_b && n.div_ceil(32) <= u32::from(u16::MAX) {
+                        if tb != 0 && n.div_ceil(32) <= u32::from(u16::MAX) {
                             (transposed, (m.div_ceil(64), n.div_ceil(32), 1), (16, 8, 1))
                         } else {
                             (normal, (n.div_ceil(128), m.div_ceil(32), 1), (32, 4, 1))
