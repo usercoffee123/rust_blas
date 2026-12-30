@@ -211,6 +211,52 @@ fn strided_gemm_preserves_padding_and_overwrites_nan_with_zero_beta() {
 }
 
 #[test]
+fn packed_gemm_reads_scaled_output_and_preserves_padding_of_offset_views() {
+    let z = Complex64::new;
+    let a = arr2(&[[z(1., 2.), z(-1., 1.)], [z(3., -1.), z(2., 0.)]]);
+    let b = arr2(&[[z(2., 0.), z(3., 1.)], [z(1., -1.), z(-1., 2.)]]);
+    let sentinel = z(41., -6.);
+    let mut a_storage = Array2::from_elem((4, 5), sentinel);
+    let mut b_storage = Array2::from_elem((4, 6), sentinel);
+    a_storage.slice_mut(s![1..3, 1..3]).assign(&a);
+    b_storage.slice_mut(s![1..3, 1..5;2]).assign(&b);
+    let mut out = Array2::from_elem((4, 5), sentinel);
+    let mut expected = out.clone();
+    let options = GemmOptions {
+        alpha: z(2., -1.),
+        beta: z(-1., 1.),
+        op_a: Transpose::ConjugateTranspose,
+        op_b: Transpose::None,
+    };
+    let mut workspace = NdarrayWorkspace::portable();
+    assert_eq!(
+        workspace.mul_mat_into_with(a.view(), b.view(), out.slice_mut(s![1..3, 1..3]), options,),
+        Err(NdarrayError::CopyRequired { operand: "out" }),
+    );
+    assert_eq!(out, expected);
+
+    let mut workspace = workspace.with_copy_policy(CopyPolicy::Allow);
+    for _ in 0..2 {
+        workspace
+            .mul_mat_into_with(
+                a_storage.slice(s![1..3, 1..3]),
+                b_storage.slice(s![1..3, 1..5;2]),
+                out.slice_mut(s![1..3, 1..3]),
+                options,
+            )
+            .unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                let dot = a[(0, i)].conj() * b[(0, j)] + a[(1, i)].conj() * b[(1, j)];
+                let entry = &mut expected[(1 + i, 1 + j)];
+                *entry = options.alpha * dot + options.beta * *entry;
+            }
+        }
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
 fn packed_lu_can_be_reused_and_rejection_preserves_all_operands() {
     let mut factor = layout(&arr2(&[[2., 1.], [1., 3.]]), true);
     let mut b = arr2(&[[4., 123., 5., 124.], [7., 125., 10., 126.]]);

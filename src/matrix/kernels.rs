@@ -72,6 +72,16 @@ pub trait Scalar: Sized {
         false
     }
     #[cfg(feature = "sme2-gemm")]
+    fn workspace_triangular_multiply(
+        _workspace: &mut GemmWorkspace,
+        _a: MatrixRef<'_, Self>,
+        _upper: bool,
+        _diagonal: crate::Diagonal,
+        _b: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
+    #[cfg(feature = "sme2-gemm")]
     fn workspace_narrow_solve(
         _workspace: &mut GemmWorkspace,
         _a: MatrixRef<'_, Self>,
@@ -202,6 +212,17 @@ impl Scalar for f32 {
         options: RankKOptions<Self>,
     ) -> bool {
         workspace.try_s_rank_k(a, out, options)
+    }
+
+    #[cfg(feature = "sme2-gemm")]
+    fn workspace_triangular_multiply(
+        workspace: &mut GemmWorkspace,
+        a: MatrixRef<'_, Self>,
+        upper: bool,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        workspace.try_s_trmm(a, upper, diagonal, b)
     }
 
     #[inline]

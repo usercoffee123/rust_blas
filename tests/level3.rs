@@ -1104,6 +1104,124 @@ fn left_f64_triangular_tiles_preserve_rhs_padding_and_peer_order() {
     }
 }
 
+#[test]
+fn left_complex_trmm_handles_padded_rows_and_partial_tiles() {
+    let z = Complex64::new;
+    let (rows, cols) = (65, 67);
+    let (a_stride, b_stride) = (rows + 3, cols + 3);
+    let nan = z(f64::NAN, f64::NAN);
+    let marker = z(13., -17.);
+    let alpha = z(0.5, -0.25);
+    let mut original = vec![marker; rows * b_stride];
+    for (i, row) in original.chunks_exact_mut(b_stride).enumerate() {
+        for (j, value) in row[..cols].iter_mut().enumerate() {
+            *value = z((i % 7) as f64 / 4., (j % 5) as f64 / 8.);
+        }
+    }
+    for triangle in [Triangle::Upper, Triangle::Lower] {
+        for diagonal in [Diagonal::Unit, Diagonal::NonUnit] {
+            let mut a = vec![nan; rows * a_stride];
+            let peers = |i| {
+                if triangle == Triangle::Upper {
+                    i + 1..rows
+                } else {
+                    0..i
+                }
+            };
+            for (i, row) in a.chunks_exact_mut(a_stride).enumerate() {
+                if diagonal == Diagonal::NonUnit {
+                    row[i] = z(1.5, 0.25);
+                }
+                for p in peers(i) {
+                    row[p] = z((p % 5) as f64 / 64., (i % 3) as f64 / 32.);
+                }
+            }
+            let a = MatrixRef::with_stride(&a, rows, rows, a_stride).unwrap();
+            let mut expected = original.clone();
+            for (i, row) in expected.chunks_exact_mut(b_stride).enumerate() {
+                let diag = if diagonal == Diagonal::Unit {
+                    z(1., 0.)
+                } else {
+                    a[(i, i)]
+                };
+                for (j, value) in row[..cols].iter_mut().enumerate() {
+                    let sum = peers(i).fold(diag * original[i * b_stride + j], |sum, p| {
+                        sum + a[(i, p)] * original[p * b_stride + j]
+                    });
+                    *value = alpha * sum;
+                }
+            }
+            for mut workspace in [
+                blas_rust::GemmWorkspace::portable(),
+                blas_rust::GemmWorkspace::new(),
+            ] {
+                let mut b = original.clone();
+                workspace
+                    .trmm(
+                        alpha,
+                        a,
+                        N,
+                        Side::Left,
+                        triangle,
+                        diagonal,
+                        MatrixMut::with_stride(&mut b, rows, cols, b_stride).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(b, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_precision_trmm_preserves_padding_and_ignores_structural_zeros() {
+    let (rows, cols, stride) = (65, 67, 70);
+    let mut a = vec![f32::NAN; rows * rows];
+    for (i, row) in a.chunks_exact_mut(rows).enumerate() {
+        row[i + 1..].fill(0.125);
+    }
+    let a = matrix(&a, rows, rows);
+    let mut original = vec![-23.; rows * stride];
+    for (i, row) in original.chunks_exact_mut(stride).enumerate() {
+        for (j, value) in row[..cols].iter_mut().enumerate() {
+            *value = ((i + j) % 13) as f32 / 16.;
+        }
+    }
+    for first in [0.5, f32::INFINITY] {
+        original[0] = first;
+        let mut expected = original.clone();
+        let mut actual = original.clone();
+        trmm(
+            1.,
+            a,
+            N,
+            Side::Left,
+            Triangle::Upper,
+            Diagonal::Unit,
+            MatrixMut::with_stride(&mut expected, rows, cols, stride).unwrap(),
+        )
+        .unwrap();
+        let accelerated = blas_rust::GemmWorkspace::new()
+            .trmm(
+                1.,
+                a,
+                N,
+                Side::Left,
+                Triangle::Upper,
+                Diagonal::Unit,
+                MatrixMut::with_stride(&mut actual, rows, cols, stride).unwrap(),
+            )
+            .unwrap();
+        #[cfg(feature = "sme2-gemm")]
+        let expected_acceleration = first.is_finite()
+            && blas_rust::sme::Sme::detect().is_some_and(|sme| sme.supports_f32_packed_rhs());
+        #[cfg(not(feature = "sme2-gemm"))]
+        let expected_acceleration = false;
+        assert_eq!(accelerated, expected_acceleration);
+        assert_eq!(actual, expected);
+    }
+}
+
 fn check_left_f64_triangular_tiles(rows: usize, cols: usize, stride: usize) {
     let pad = 123.0;
     for triangle in [Triangle::Upper, Triangle::Lower] {

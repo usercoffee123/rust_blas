@@ -73,6 +73,10 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
             return;
         }
     }
+    if !SOLVE && op == Transpose::None {
+        multiply_triangular_rows(alpha, a, upper, diagonal, b);
+        return;
+    }
     let dim = a.rows();
     let unit = diagonal == Diagonal::Unit;
     for index in 0..dim {
@@ -107,6 +111,40 @@ fn triangular_left<T: MatrixScalar, const SOLVE: bool>(
             for dst in b.row_mut(i) {
                 *dst = alpha * *dst;
             }
+        }
+    }
+}
+
+fn multiply_triangular_rows<T: MatrixScalar>(
+    alpha: T,
+    a: &MatrixRef<'_, T>,
+    upper: bool,
+    diagonal: Diagonal,
+    b: &mut MatrixMut<'_, T>,
+) {
+    for index in 0..a.rows() {
+        // Peers on the other side of the destination must still hold the input.
+        let row = reverse_if(index, a.rows(), !upper);
+        let coefficients = a.row(row);
+        let diag = if diagonal == Diagonal::Unit {
+            T::one()
+        } else {
+            coefficients[row]
+        };
+        let (dst, peers) = b.row_with_peers(row, !upper);
+        for value in dst.iter_mut() {
+            *value = diag * *value;
+        }
+        let weights = if upper {
+            &coefficients[row + 1..]
+        } else {
+            &coefficients[..row]
+        };
+        for (peer, &weight) in weights.iter().enumerate() {
+            T::add_scaled_row(weight, peers.row(peer), dst);
+        }
+        for value in dst {
+            *value = alpha * *value;
         }
     }
 }
@@ -342,10 +380,9 @@ fn subtract_solved_panel<T: MatrixScalar, const START: usize>(
     }
 }
 
-// Use the register-tiled kernel for each diagonal block and GEMM for
-// rectangular updates. Only the non-transposed left f64 dispatch calls this.
+// Keep diagonal blocks triangular and use GEMM for the rectangular updates.
 #[inline(never)]
-fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
+fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool, const BLOCK: usize>(
     alpha: T,
     a: &MatrixRef<'_, T>,
     upper: bool,
@@ -353,7 +390,6 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
     b: &mut MatrixMut<'_, T>,
     blocks: &mut BlockGemm<'_>,
 ) {
-    const BLOCK: usize = 64;
     let dim = a.rows();
     let forward = if SOLVE { !upper } else { upper };
     if SOLVE && alpha != T::one() {
@@ -365,7 +401,12 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool>(
         let diag = a.submatrix(first..end, first..end);
         let (mut before, mut tail) = b.split_rows(first);
         let (mut block, mut after) = tail.split_rows(end - first);
-        triangular_left_tiled::<T, SOLVE, false>(T::one(), &diag, upper, diagonal, &mut block);
+        if crate::matrix::use_tiled_triangular_left::<T>() {
+            triangular_left_tiled::<T, SOLVE, false>(T::one(), &diag, upper, diagonal, &mut block);
+        } else {
+            debug_assert!(!SOLVE);
+            multiply_triangular_rows(T::one(), &diag, upper, diagonal, &mut block);
+        }
         let (peers, range) = if forward {
             (&mut after, end..dim)
         } else {
@@ -536,6 +577,18 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     let upper = logical_triangle(triangle, op) == Triangle::Upper;
     let tiled = crate::matrix::use_tiled_triangular_left::<T>() && op == Transpose::None;
     #[cfg(feature = "sme2-gemm")]
+    if !SOLVE
+        && side == Side::Left
+        && op == Transpose::None
+        && alpha == T::one()
+        && blocks.workspace.as_deref_mut().is_some_and(|workspace| {
+            T::workspace_triangular_multiply(workspace, a, upper, diagonal, &mut b)
+        })
+    {
+        blocks.used_sme = true;
+        return Ok(());
+    }
+    #[cfg(feature = "sme2-gemm")]
     if SOLVE
         && tiled
         && side == Side::Left
@@ -556,9 +609,10 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
         && upper
         && alpha == T::one()
         && b.cols() >= 64
-        && blocks.workspace.as_deref_mut().is_some_and(|workspace| {
-            T::workspace_upper_solve(workspace, a, diagonal, &mut b)
-        })
+        && blocks
+            .workspace
+            .as_deref_mut()
+            .is_some_and(|workspace| T::workspace_upper_solve(workspace, a, diagonal, &mut b))
     {
         blocks.used_sme = true;
         return Ok(());
@@ -574,7 +628,18 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
     };
     match side {
         Side::Left if tiled && dim >= 128 && b.cols() >= block_cols => {
-            triangular_left_blocked::<T, SOLVE>(alpha, &a, upper, diagonal, &mut b, blocks);
+            triangular_left_blocked::<T, SOLVE, 64>(alpha, &a, upper, diagonal, &mut b, blocks);
+        }
+        #[cfg(feature = "sme2-gemm")]
+        Side::Left
+            if !SOLVE
+                && op == Transpose::None
+                && std::mem::size_of::<T>() != std::mem::size_of::<T::Real>()
+                && dim >= 64
+                && b.cols() >= 32
+                && blocks.native() =>
+        {
+            triangular_left_blocked::<T, false, 32>(alpha, &a, upper, diagonal, &mut b, blocks);
         }
         Side::Left => triangular_left::<T, SOLVE>(alpha, &a, op, upper, diagonal, &mut b),
         Side::Right if tiled && (32..=256).contains(&dim) && b.rows() >= 16 => {

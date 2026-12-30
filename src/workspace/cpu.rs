@@ -87,6 +87,21 @@ impl GemmWorkspace {
     }
 
     #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_s_trmm(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        upper: bool,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f32>,
+    ) -> bool {
+        self.backend.is_none()
+            && self
+                .sme
+                .as_mut()
+                .is_some_and(|sme| sme.try_s_trmm(a, upper, diagonal, b))
+    }
+
+    #[cfg(feature = "sme2-gemm")]
     pub(crate) fn try_d_narrow_solve(
         &mut self,
         a: MatrixRef<'_, f64>,

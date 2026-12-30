@@ -282,6 +282,75 @@ impl SmeGemm {
                 .unwrap_or(false)
     }
 
+    #[cfg(feature = "sme2-gemm")]
+    pub(crate) fn try_s_trmm(
+        &mut self,
+        a: MatrixRef<'_, f32>,
+        upper: bool,
+        diagonal: crate::Diagonal,
+        b: &mut MatrixMut<'_, f32>,
+    ) -> bool {
+        let (m, n) = b.shape();
+        if !(64..=128).contains(&m)
+            || !(32..=128).contains(&n)
+            || !self.sme.supports_f32_packed_rhs()
+        {
+            return false;
+        }
+        // The dense kernel includes products with the structural zeros. Use
+        // bounded finite inputs so those entries cannot contaminate a sum.
+        let bound = (f32::MAX / (2. * m as f32)).sqrt();
+        let bounded = |row: &[f32]| row.iter().fold(true, |ok, &x| ok & (x.abs() <= bound));
+        if !grow(&mut self.input_a_f32, m * m) {
+            return false;
+        }
+        let unit = usize::from(diagonal == crate::Diagonal::Unit);
+        let left = &mut self.input_a_f32[..m * m];
+        for (i, row) in left.chunks_exact_mut(m).enumerate() {
+            let active = if upper { i + unit..m } else { 0..i + 1 - unit };
+            let source = &a.row(i)[active.clone()];
+            if !bounded(source) || !bounded(b.row(i)) {
+                return false;
+            }
+            row.fill(0.);
+            row[active].copy_from_slice(source);
+            if unit != 0 {
+                row[i] = 1.;
+            }
+        }
+        let Some(right) = stage_f32(b.as_ref(), Transpose::None, &mut self.input_b_f32) else {
+            return false;
+        };
+        let rhs_len = self.sme.recommended_b_scratch_len(m, n, m);
+        if !grow(&mut self.a_f32, m * m)
+            || !grow(&mut self.b_f32, rhs_len)
+            || !grow(&mut self.product_f32, m * n)
+        {
+            return false;
+        }
+        let product = &mut self.product_f32[..m * n];
+        if self
+            .sme
+            .mul_into_with_b_scratch(
+                m,
+                n,
+                m,
+                left,
+                right,
+                product,
+                &mut self.a_f32[..m * m],
+                &mut self.b_f32[..rhs_len],
+            )
+            .is_err()
+        {
+            return false;
+        }
+        for (i, row) in product.chunks_exact(n).enumerate() {
+            b.row_mut(i).copy_from_slice(row);
+        }
+        true
+    }
+
     pub(crate) fn try_f32_transposed(
         &mut self,
         size: GemmSize,

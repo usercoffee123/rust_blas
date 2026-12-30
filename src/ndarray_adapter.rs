@@ -173,9 +173,9 @@ fn row_input<'a, T: MatrixScalar>(
         return Ok(MatrixRef::new(values, rows, cols)?);
     }
     let values = packing_buffer(scratch, (rows, cols), policy, operand)?;
-    for (value, &source) in values.iter_mut().zip(input.iter()) {
-        *value = source;
-    }
+    ArrayViewMut2::from_shape(input.dim(), &mut *values)
+        .expect("packing buffer has the view's shape")
+        .assign(&input);
     Ok(MatrixRef::new(values, rows, cols)?)
 }
 
@@ -214,9 +214,9 @@ impl<'a, T: MatrixScalar> Output<'a, T> {
         }
         let data = packing_buffer(scratch, shape, policy, operand)?;
         if matches!(access, OutputAccess::ReadWrite) {
-            for (value, &source) in data.iter_mut().zip(view.iter()) {
-                *value = source;
-            }
+            ArrayViewMut2::from_shape(shape, &mut *data)
+                .expect("packing buffer has the view's shape")
+                .assign(&view);
         }
         Ok(Self::Packed { view, data })
     }
@@ -253,9 +253,9 @@ impl<'a, T: MatrixScalar> Output<'a, T> {
 
     fn copy_back(self) {
         if let Self::Packed { mut view, data } = self {
-            for (dest, &source) in view.iter_mut().zip(data.iter()) {
-                *dest = source;
-            }
+            let packed = ArrayView2::from_shape(view.dim(), &*data)
+                .expect("packing buffer has the view's shape");
+            view.assign(&packed);
         }
     }
 
@@ -351,8 +351,12 @@ fn gemm_input<'a, T: MatrixScalar>(
     } else {
         view
     };
-    for (dest, &source) in packed.iter_mut().zip(view.iter()) {
-        *dest = if conjugate { source.conj() } else { source };
+    let mut target = ArrayViewMut2::from_shape((rows, cols), &mut *packed)
+        .expect("packing buffer has the view's shape");
+    if conjugate {
+        target.zip_mut_with(&view, |dest, &source| *dest = source.conj());
+    } else {
+        target.assign(&view);
     }
     Ok((MatrixRef::new(packed, rows, cols)?, Transpose::None))
 }
