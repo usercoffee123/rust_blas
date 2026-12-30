@@ -9,12 +9,14 @@ the validation policy in `fa69637`. See [measurements and remaining gaps](progre
 
 ### Next experiments
 
+- [ ] Speed up single-RHS LU solves and the 2048² prepared workflow.
 - [ ] Profile LU pivot scans and trailing updates on 2000² and 8000² inputs.
 - [ ] Measure 512² complex Schur reduction and basis updates separately again.
 - [ ] Reduce the cost of rank-deficient regression and pivoted QR with
   both one and eight right-hand sides.
 - [ ] Recheck Level 1 regressions, especially strided complex norms, with
   repeated runs. Preserve logical reduction order for negative strides.
+- [ ] Recover hot padded FP64 GEMV speed without losing the rotating-buffer gains.
 - [ ] Improve FP32 values-only SVD and complex symmetric solves.
 - [ ] Reduce Rust CUDA transfer and kernel time. Keep FP32 validation,
   both transpose paths and the standalone build without cuBLAS.
@@ -62,7 +64,7 @@ the validation policy in `fa69637`. See [measurements and remaining gaps](progre
   lock. Review numerical results and verify performance independently.
 - [ ] Update [progress.md](progress.md) every five minutes during active
   work with completed checks, current measurements, blockers and next steps.
-- [ ] Repeat changed workloads and neighboring sizes in at least three
+- [x] Repeat changed workloads and neighboring sizes in at least three
   independent blocks. Count a win when the median paired OpenBLAS latency
   divided by Rust latency exceeds one. Also report wins above a 5% margin.
 - [x] Keep validation tolerances unchanged. Report invalid pairs separately.

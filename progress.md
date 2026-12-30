@@ -73,6 +73,32 @@ SGEMM at 2000² rose from 27.08 to 32.63 ms, and LU at 2000² rose from
 59.66 to 69.03 ms. Individual block times varied substantially. These
 runs give a more cautious estimate than the synthetic factorization tests.
 
+The [longer 2000² check](experiments/performance/results/epyc-blackwell-2026-12-30/near2k.csv)
+used five blocks of five rounds on each revision. The LU and SGEMM
+slowdowns did not reproduce. LU went from 57.47 to 56.24 ms, SGEMM
+from 26.05 to 25.76 ms, DGEMM from 51.81 to 52.47 ms and Cholesky
+from 35.65 to 21.60 ms. Compared with OpenBLAS, only SGEMM won (1.002×).
+That margin is too small to establish a reliable lead.
+
+### Repeated checks on the combined build
+
+All [91 selected single-worker pairs](experiments/performance/results/epyc-blackwell-2026-12-30/verifiedpanel.csv)
+validated in three blocks of two rounds. Rust won 50 cases, 45 by more
+than 5%. Median paired speedup was 1.048×. By group, Rust won 24/48
+rank updates, 14/16 FP64 values-only SVD cases, 7/17 GEMMs, 3/6 GEMVs
+and 2/4 complex eigen cases. At widths 63, 64 and 65, SGEMM took 24.18,
+24.70 and 28.53 ms. Only width 63 beat OpenBLAS. The 512² complex
+eigenvector calculation took 609.82 ms, still 133.98 ms behind OpenBLAS.
+
+Both rotating 1024² GEMV cases won by about 47% in speedup. With hot
+padded data Rust took 126.69 µs, a 0.883× speedup. The hot-input loss
+remains open.
+
+Rust also won **8 of 12** [solve checks](experiments/performance/results/epyc-blackwell-2026-12-30/solvecheck.csv)
+by over 5%. All six single-RHS and prepared Cholesky cases won, with
+speedups from 1.69× to 3.62×. LU won the two 512² prepared workflows
+and lost the 2048² prepared workflow and all three single-RHS cases.
+
 ### First full comparison on 56f270c
 
 On one worker, Rust won **602 of 1,401** valid comparisons (43.0%).

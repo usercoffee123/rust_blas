@@ -62,3 +62,17 @@ The last column is the previous Rust time divided by the new Rust time.
 The OpenBLAS comparison uses the new run's paired times. This isolates
 the runner policy from the code changes, though process order, frequency
 changes and shared host conditions can still affect timings.
+
+## Repeated single-worker checks
+
+[Changed workloads](verifiedpanel.csv) cover 91 cases in three blocks of
+two rounds each, with a 15 ms sample floor. [Solve checks](solvecheck.csv)
+use three blocks of one round at the same floor. Both runs compare the
+final CPU code on `5bf42fe` with OpenBLAS on CPU 80. The selected cases
+emphasize changed routines, so their win rates describe only those sets.
+
+[Order 2000 reruns](near2k.csv) increase the six-worker comparison to
+five blocks of five rounds per revision. Here, before and after refer to
+`56f270c` and `5bf42fe`. Each revision's OpenBLAS column uses the paired
+reference measurements from its own run. The same validation timeout
+was applied to Rust processes for both revisions.
