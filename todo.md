@@ -86,7 +86,7 @@ workflow comparison on Apple M4.
 ### Completed locally
 
 - [x] Added an OpenBLAS comparison mode to
-  [`ndarray_workflow`](benches/ndarray_workflow/compare.rs). It runs matched
+  [`ndarray_workflow`](https://github.com/usercoffee123/rust_blas/blob/54c1f47bfc9229bde864ada9580fdec429805328/benches/ndarray_workflow/compare.rs). It runs matched
   single-threaded `f64` GEMM, LU and Cholesky with four solves per factor,
   QR least squares, and thin SVD. It covers two sizes and row- and
   column-major storage for each workflow.
