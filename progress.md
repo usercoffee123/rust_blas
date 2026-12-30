@@ -1,5 +1,43 @@
 # BLAS and LAPACK benchmark progress
 
+## Rust CUDA and CPU follow-up from c859233
+
+The host has a 6.8 CPU quota and 31 GB memory limit. CUDA development uses GPU 0 and CPUs 72–73. CPU benchmarks run sequentially after compilation. Each run records the worker hashes, validation status and timing data under `target/round2`.
+
+### First full comparison on 56f270c
+
+On one worker, Rust won **602 of 1,401** valid comparisons (43.0%).
+461 wins exceeded 5%. Median paired speedup was 0.973×. OpenBLAS failed
+validation for DSDOT at length 32, CROTG and ZROTG. All three Rust
+providers passed those cases. The largest extra times were 163 ms for
+512² complex eigenvectors and 143 ms for 4096² DGEMM. CHER at 512 had
+the largest relative loss at 18.24× OpenBLAS time.
+
+At six workers Rust won **4 of 21** pairs, including one above 5%.
+All 84 provider measurements validated. Median speedup was 0.703×.
+At order 8000, QR took 2.05 s longer than OpenBLAS, LU 698 ms longer,
+and Cholesky 472 ms longer. The full sweeps use one block with a 5 ms
+minimum sample, so close calls can change between runs.
+
+The first threaded measurements include interference from OpenBLAS
+validation workers. With the same four-worker Rust binary, the median
+first-round 1024² DGEMM across five launches fell from 21.14 to 10.54 ms
+when idle validators released the CPU sooner. Round five took 10.45 and
+10.38 ms respectively. The [updated runner](experiments/performance/benchmark-suite.md)
+records this setting and leaves timed OpenBLAS processes unchanged.
+
+### Work log
+
+- 2026-12-30 19:20 UTC — Started the Rust GPU backend, threaded GEMM and LU/Cholesky assignments. Building comparison workers from a frozen copy of c859233.
+- 2026-12-30 19:25 UTC — The Rust-only CUDA release suite passed four tests on Blackwell and four with the GPU hidden. Completed the baseline CPU comparisons. Candidate timing and correctness checks are running one at a time.
+- 2026-12-30 19:30 UTC — Verified all 37 Python benchmark tests. Five repeats reduced the two rotating 1024-square GEMV medians to 165 and 189 µs. The hot padded case slowed from 111 to 126 µs. Running the final release suites, scaling checks and full benchmark inventories.
+- 2026-12-30 19:35 UTC — The 1, 2, 4 and 8 worker sweep finished. At eight workers the 1024-square FP32 and FP64 products were 3.75× and 3.28× faster than one worker. The full six-thread comparison is running before the single-thread catalog.
+- 2026-12-30 19:40 UTC — The full six-thread comparison has completed the first 15 cases without validation failures. Remaining large cases run on cores 88 through 93. The single-thread sweep waits for the hardware lock.
+- 2026-12-30 19:45 UTC — The six-worker sweep validated all 84 measurements. Native Rust won 4 of 21 comparisons. The full single-worker run is underway while we prepare isolated GPU, factorization and scheduling experiments.
+- 2026-12-30 19:50 UTC — The first results show several Level 2 rank updates taking 7–12 times as long as OpenBLAS. I prepared a row-based implementation and queued all 48 affected cases alongside 17 GEMM cases. The benchmark lock is still holding back the additional jobs. The first single-thread sweep has recorded 4,464 of 5,616 measurements, including 1 that did not validate.
+- 2026-12-30 19:55 UTC — The first four-provider sweep finished on 56f270c. Rust won 602 of 1,401 valid single-worker pairs, including 461 by more than 5%. OpenBLAS alone failed DSDOT-32, CROTG and ZROTG. An isolated experiment showed that idle OpenBLAS validation workers doubled some first-round Rust timings. We are testing a runner fix and retaining the original results.
+<!-- parallel-run -->
+
 ## Linux x86-64 tuning on AMD EPYC 9554
 
 The pre-tuning test runs passed 193 default debug tests, 260 combined debug tests, 332 all-feature release workspace tests and 33 Python benchmark tests. Counts overlap across configurations. The [local logs](target/verified/) include the baseline results.

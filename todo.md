@@ -1,5 +1,67 @@
 # BLAS and LAPACK follow-up
 
+## Next milestone — beat OpenBLAS across the full suite
+
+Start from `c859233` on Linux x86-64. On the AMD EPYC 9554, native Rust
+won 109 of 152 selected cases after tuning, up from 23. The median speedup
+over the original Rust build was 1.52×. On `56f270c`, Rust won 602 of 1,401 valid single-thread pairs and 4 of
+21 six-worker pairs. A second sweep will use the corrected validation
+thread policy in `fa69637`. See [measurements and remaining gaps](progress.md).
+
+### Proposed targets
+
+- [ ] Beat OpenBLAS in at least 80% of valid single-thread comparisons.
+- [ ] Beat OpenBLAS in at least 75% of valid six-thread comparisons
+  (16 wins if all 21 cases validate).
+- [ ] Keep numerical correctness regressions at zero.
+- [ ] Preserve portable Rust, Apple Silicon and CUDA compatibility.
+
+### Priorities in order
+
+1. [x] **Rerun the full benchmarks.** Run all 1,404 core, dispatch and
+   workflow cases on one thread and all 21 Intel cases on six threads.
+   Compare native Rust, AVX2, portable Rust and OpenBLAS. The original
+   native build won 530 of 1,401 valid single-thread pairs and 4 of 21
+   six-thread pairs. Rank losses by both absolute time and relative slowdown.
+2. [ ] **Optimize multithreaded GEMM.** Measure scaling at 1, 2, 4 and 8
+   threads. Profile packing, work distribution and partial tiles. Check
+   narrow SGEMM widths 63, 64 and 65 alongside large square products.
+3. [ ] **Improve LU and Cholesky factorization.** Time panel work and
+   trailing updates separately from solves. Check narrow LU solves and
+   preserve the gains on repeated Cholesky solves.
+4. [x] **Speed up complex eigenvectors.** Profile Schur rotations and
+   eigenvector accumulation. The 512×512 case took 816 ms against 471 ms
+   for OpenBLAS. Verify residuals and Schur reconstruction after each change.
+5. [x] **Fix rotating-buffer GEMV regressions.** Recheck both 1024² FP64
+   cases with five longer repeats. The padded four-buffer case rose from
+   163 to 195 µs and the eight-buffer case from 179 to 257 µs. Preserve
+   the gains at 2048² and 4096².
+6. [ ] **Tune remaining Level 2 routines.** Use the new loss rankings to
+   prioritize complex and strided matrix-vector operations. Test both
+   orientations, conjugation, negative strides, padding and vector tails.
+
+### Execution and verification
+
+- [x] Follow the [benchmark guide](experiments/performance/benchmark-suite.md).
+  Save the revision, provider versions, CPU affinity, thread counts, plans
+  and raw timings. Run comparisons separately from builds and other benchmarks.
+- [x] Assign one agent to Rust CUDA and six to the CPU priorities in
+  parallel waves. Coordinate builds and benchmarks under one hardware
+  lock. Review numerical results and verify performance independently.
+- [ ] Update [progress.md](progress.md) every five minutes during active
+  work with completed checks, current measurements, blockers and next steps.
+- [ ] Repeat changed workloads and neighboring sizes in at least three
+  independent blocks. Count a win when the median paired OpenBLAS latency
+  divided by Rust latency exceeds one. Also report wins above a 5% margin.
+- [x] Keep validation tolerances unchanged. Report invalid pairs separately.
+  Recheck the earlier OpenBLAS failures in 32-element DSDOT, CROTG and ZROTG.
+- [x] Run default, combined-feature and all-feature workspace tests, Python
+  benchmark tests, formatting and x86 Clippy. Record hardware-specific checks
+  that still need a compatible host.
+- [ ] Commit each verified improvement with its test and benchmark evidence.
+  Rerun both full suites on the final revision and publish the win counts,
+  remaining regressions and largest losses in the progress report.
+
 ## Rust workflow comparison
 
 Status as of December 13, 2026. The `ndarray` adapter, reusable workspace,
