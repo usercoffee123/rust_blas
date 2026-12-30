@@ -21,6 +21,8 @@ macro_rules! gemv_cases {
                     (7, 3 * lanes + 1),
                     (32, 127),
                     (37, 513),
+                    // Above 4 MiB for FP64, including a partial vector.
+                    (513, 1025),
                 ] {
                     let stride = n + 3;
                     // Unaligned start and no padding after the last row.

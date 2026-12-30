@@ -254,6 +254,22 @@ fn gemv<T: MatrixScalar + Real>(cpu: Cpu, call: GemvCall<'_, T>) -> bool {
         return false;
     }
     let (a, x, y) = call.into_views();
+    // On EPYC, long FP64 rows in an L3-sized matrix stream better in
+    // address order when the matrix is cold. For smaller working sets
+    // reuse x across four rows. For larger ones keep four memory streams
+    // in flight to hide DRAM latency.
+    const MIB: usize = 1024 * 1024;
+    if opts.op == Transpose::None
+        && cpu.bytes() == 64
+        && size_of::<T>() == size_of::<f64>()
+        && size_of_val(x) >= 4096
+        && (4 * MIB..=16 * MIB).contains(&size_of_val(x).saturating_mul(y.len()))
+    {
+        for (i, dst) in y.iter_mut().enumerate() {
+            combine(opts.alpha * T::dot(cpu, a.row(i), x), dst, opts.beta);
+        }
+        return true;
+    }
     T::gemv(
         cpu,
         a.backing_slice(),
@@ -313,7 +329,15 @@ where
         return true;
     }
     let input = bytemuck::cast_slice(x);
-    for (i, dst) in y.iter_mut().enumerate() {
+    let (groups, tail) = y.as_chunks_mut::<4>();
+    for (i, group) in groups.iter_mut().enumerate() {
+        let rows = std::array::from_fn(|j| bytemuck::cast_slice(a.row(4 * i + j)));
+        let dots = T::Real::dot_rows(cpu, rows, input);
+        for (dst, dot) in group.iter_mut().zip(dots) {
+            combine(opts.alpha * T::unpack(&dot), dst, opts.beta);
+        }
+    }
+    for (i, dst) in (4 * groups.len()..).zip(tail) {
         let row = bytemuck::cast_slice(a.row(i));
         let value = T::unpack(&T::Real::complex_dot(cpu, row, input, false));
         combine(opts.alpha * value, dst, opts.beta);

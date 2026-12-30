@@ -32,9 +32,20 @@ macro_rules! check_rows {
                         }
                     }
                     let a = MatrixRef::with_stride(&data[1..], m, n, stride).unwrap();
-                    let x: Vec<_> = (0..m).map(|i| value(i as $real - 2., 1.5)).collect();
-                    for op in [Transpose::Transpose, Transpose::ConjugateTranspose] {
-                        let mut y = vec![nan; n];
+                    for op in [
+                        Transpose::None,
+                        Transpose::Transpose,
+                        Transpose::ConjugateTranspose,
+                    ] {
+                        let (inputs, outputs) = if op == Transpose::None {
+                            (n, m)
+                        } else {
+                            (m, n)
+                        };
+                        let x: Vec<_> = (0..inputs)
+                            .map(|i| value((i % 11) as $real - 2., 1.5))
+                            .collect();
+                        let mut y = vec![nan; outputs];
                         let mut expected = y.clone();
                         for beta in [value(0., 0.), value(1., -0.5)] {
                             let options = GemvOptions {
@@ -56,8 +67,8 @@ macro_rules! check_rows {
     };
 }
 
-check_rows!(complex_transpose_rows_single, Complex32, f32);
-check_rows!(complex_transpose_rows_double, Complex64, f64);
+check_rows!(complex_rows_single, Complex32, f32);
+check_rows!(complex_rows_double, Complex64, f64);
 
 #[test]
 fn cancelling_terms_do_not_overflow_across_transposed_rows() {
