@@ -65,6 +65,10 @@ pub trait SvdScalar: LapackScalar<Real: LapackReal> {
         matrix_dot_adjoint(x, y)
     }
     #[doc(hidden)]
+    fn svd_gram_inner(x: &[Self], y: &[Self]) -> f64 {
+        Self::svd_inner(x, y).real().into()
+    }
+    #[doc(hidden)]
     fn svd_abs(self) -> Self::Real;
     #[doc(hidden)]
     fn svd_component_max(self) -> Option<f64>;
@@ -101,9 +105,10 @@ pub trait SvdScalar: LapackScalar<Real: LapackReal> {
 }
 
 macro_rules! real {
-    ($ty:ty) => {
+    ($ty:ty $(, $extra:item)?) => {
         impl SvdScalar for $ty {
             const SVD_TALL_QR: bool = true;
+            $($extra)?
 
             #[cfg(all(feature = "x86", target_arch = "x86_64"))]
             #[inline]
@@ -161,7 +166,14 @@ macro_rules! real {
         }
     };
 }
-real!(f32);
+real!(
+    f32,
+    // Widen before multiplying. Even extreme finite FP32 inputs have
+    // representable squares in FP64, and the Gram test needs the low bits.
+    fn svd_gram_inner(x: &[Self], y: &[Self]) -> f64 {
+        crate::simd::mixed_dot(0., x, y)
+    }
+);
 real!(f64);
 
 macro_rules! complex {
@@ -262,7 +274,6 @@ fn svd_with_magnitudes<T: SvdScalar>(
 
     if allow_tall_qr
         && T::SVD_TALL_QR
-        && Into::<f64>::into(T::Real::epsilon()) == f64::EPSILON
         && u.is_none()
         && vh.is_none()
         && magnitudes.is_empty()
@@ -576,7 +587,7 @@ fn try_gram_values<T: SvdScalar>(
 
     let mut scale: f64 = 0.;
     for (i, x) in columns.chunks_exact(m).enumerate() {
-        let diagonal = T::svd_inner(x, x).real().into();
+        let diagonal = T::svd_gram_inner(x, x);
         if !f64::is_finite(diagonal) || diagonal == 0. {
             return Ok(false);
         }
@@ -590,7 +601,7 @@ fn try_gram_values<T: SvdScalar>(
     for (i, x) in columns.chunks_exact(m).enumerate() {
         gram[i * n + i] *= inverse;
         for (j, y) in columns.chunks_exact(m).enumerate().skip(i + 1) {
-            let dot: f64 = T::svd_inner(x, y).real().into();
+            let dot: f64 = T::svd_gram_inner(x, y);
             gram[i * n + j] = dot * inverse;
         }
     }
@@ -1289,6 +1300,55 @@ fn read<T: SvdScalar>(out: MatrixRef<'_, T>, i: usize, j: usize, adjoint: bool) 
 #[cfg(test)]
 mod gram_tests {
     use super::{gesvd, try_gram_values, MatrixRef};
+
+    #[test]
+    fn fp32_gram_widens_before_multiplication_and_rejects_small_directions() {
+        const N: usize = 17;
+        let mut columns = Vec::new();
+        let mut gram = Vec::new();
+        for (m, n) in [(N, 2 * N), (2 * N, N)] {
+            let stride = n + 3;
+            let mut data = vec![f32::NAN; m * stride];
+            let mut values = [-1.0; N];
+            for scale in [2_f32.powi(100), 2_f32.powi(-100), 1.0] {
+                for (i, row) in data.chunks_exact_mut(stride).enumerate() {
+                    row[..n].fill(0.);
+                    if i < N {
+                        row[i] = scale * (2. - i as f32 / N as f32);
+                    }
+                }
+                // Rotate a pair in the larger dimension, leaving the
+                // singular values unchanged and testing off-diagonal terms.
+                let a = data[0];
+                let b = data[stride + 1];
+                data[0] = 0.8 * a;
+                data[stride + 1] = 0.8 * b;
+                data[1] = 0.6 * a;
+                data[stride] = -0.6 * b;
+                let view = MatrixRef::with_stride(&data, m, n, stride).unwrap();
+                assert!(try_gram_values(view, &mut values, &mut columns, &mut gram).unwrap());
+                gesvd(view, &mut values, None, None).unwrap();
+                for (i, value) in values.iter().enumerate() {
+                    assert!(
+                        (value / scale - (2. - i as f32 / N as f32)).abs() <= 2. * f32::EPSILON
+                    );
+                }
+            }
+            data[(N - 1) * (stride + 1)] = 1e-12;
+            let view = MatrixRef::with_stride(&data, m, n, stride).unwrap();
+            values.fill(-1.);
+            assert!(!try_gram_values(view, &mut values, &mut columns, &mut gram).unwrap());
+            assert_eq!(values, [-1.; N]);
+            gesvd(view, &mut values, None, None).unwrap();
+            assert!((values[N - 1] / 1e-12 - 1.).abs() < 1e-5);
+            data[1] = f32::INFINITY;
+            let view = MatrixRef::with_stride(&data, m, n, stride).unwrap();
+            assert_eq!(
+                gesvd(view, &mut values, None, None),
+                Err(super::LapackError::NonFiniteInput)
+            );
+        }
+    }
 
     #[test]
     fn guarded_values_path_keeps_clustered_scales_and_rank() {
