@@ -161,6 +161,10 @@ def provider_environment(provider, workers, paths):
     if library is not None and provider not in ("faer", "mlx"):
         env["BLAS_COMPARE_CBLAS_LIBRARY"] = str(library)
         env["BLAS_COMPARE_CBLAS_PROVIDER"] = "blis" if provider == "blis" else "openblas"
+        # Idle OpenBLAS validation threads can spin through the first Rust
+        # timing round. Leave the timed OpenBLAS process on its own policy.
+        if workers > 1 and provider in ("portable", "native", "avx2"):
+            env.setdefault("OPENBLAS_THREAD_TIMEOUT", "4")
     return env
 
 
@@ -285,13 +289,18 @@ def prepare(args, out):
             provenance["cuda"] = {"compute": "FP32 pedantic",
                                   "devices": info("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader") if shutil.which("nvidia-smi") else "",
                                   "visible": os.environ.get("CUDA_VISIBLE_DEVICES")}
-    if set(providers) & {"openblas", "portable", "native", "avx2", "metal", "cuda"}:
+    openblas_users = set(providers) & {"openblas", "portable", "native", "avx2", "metal", "cuda"}
+    if openblas_users:
         directory = LEGACY["resolve_openblas"](args)
         library = paths["openblas"] = LEGACY["shared_library"](directory).resolve(strict=True)
         if not LEGACY["usable_openblas"](directory, args.threads):
             raise ValueError(f"the OpenBLAS image must provide LP64 CBLAS, LAPACKE, and {args.threads} workers")
         provenance["openblas"] = {"path": str(library), "sha256": digest(library),
                                   "configuration": "LP64 CBLAS and LAPACKE", "workers": args.threads}
+        provenance["openblas"]["thread_timeout_by_provider"] = {
+            provider: provider_environment(provider, args.threads, paths).get("OPENBLAS_THREAD_TIMEOUT")
+            for provider in sorted(openblas_users)
+        }
     exports = set()
     if "blis" in providers:
         helper = runpy.run_path(str(HERE / "benchmark-blis.py"))

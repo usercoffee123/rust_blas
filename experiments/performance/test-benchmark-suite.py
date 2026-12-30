@@ -3,6 +3,7 @@
 from argparse import Namespace
 from contextlib import redirect_stderr
 import fcntl
+import os
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -140,6 +141,16 @@ class PlanTests(unittest.TestCase):
                 "usable_openblas": lambda *args: True,
             }):
                 _, plan, workers, _ = prepare(args, root)
+                args.threads = 4
+                args.provider.append("openblas")
+                with patch.dict(os.environ, {}, clear=True):
+                    _, threaded, _, _ = prepare(args, root)
+                    os.environ["OPENBLAS_THREAD_TIMEOUT"] = "20"
+                    _, custom, _, _ = prepare(args, root)
+            self.assertEqual(threaded["providers_provenance"]["openblas"]["thread_timeout_by_provider"],
+                             {"native": "4", "avx2": "4", "portable": "4", "openblas": None})
+            self.assertEqual(custom["providers_provenance"]["openblas"]["thread_timeout_by_provider"],
+                             dict.fromkeys(args.provider, "20"))
             self.assertNotIn("x86", workers["broad"].read_text())
             self.assertIn("x86", workers["broad-x86"].read_text())
             self.assertEqual(plan["providers_provenance"]["native"]["cpu_policy"], "auto")
@@ -177,6 +188,21 @@ class PlanTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_idle_reference_threads_only_get_short_timeout_for_threaded_rust(self):
+        env = LAUNCHER["provider_environment"]
+        paths = {"openblas": Path("libopenblas"), "blis": Path("libblis")}
+        key = "OPENBLAS_THREAD_TIMEOUT"
+        with patch.dict(os.environ, {}, clear=True):
+            for provider in ("native", "portable", "avx2"):
+                self.assertEqual(env(provider, 4, paths)[key], "4")
+                self.assertNotIn(key, env(provider, 1, paths))
+            for provider in ("openblas", "blis", "faer", "mlx", "cuda", "metal"):
+                self.assertNotIn(key, env(provider, 4, paths))
+            self.assertNotIn(key, os.environ)
+            os.environ[key] = "18"
+            for provider in ("native", "portable", "avx2", "openblas"):
+                self.assertEqual(env(provider, 4, paths)[key], "18")
+
     def test_raw_timing_enforces_rounds_floor_and_intel_call_count(self):
         check = LAUNCHER["check_worker_timing"]
         args = Namespace(rounds=2, sample_ms=20)

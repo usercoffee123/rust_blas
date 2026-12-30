@@ -100,6 +100,15 @@ reports at 1, 2, 4, and 8 workers. Broad threaded kernel comparisons use
 eligible real GEMM. Intel threaded comparisons also include the LAPACK
 workspace path. The worker limit is a cap.
 
+The threaded portable, native and AVX2 workers use OpenBLAS to validate
+large products before timing Rust. Those processes default to
+`OPENBLAS_THREAD_TIMEOUT=4` so idle OpenBLAS threads release CPU time
+promptly on builds that support the setting. The timed OpenBLAS worker
+keeps its normal policy. An explicit environment value takes precedence
+in every process. In `plan.json`, the field
+`providers_provenance.openblas.thread_timeout_by_provider` records each
+worker's setting. A null value means the environment variable was unset.
+
 Routine timing prepares fixtures and restores destructive inputs outside
 the timer. Small calls share a timer. --timing include-reset charges the
 reset in supported broad cases. Workflow timing includes the work described
