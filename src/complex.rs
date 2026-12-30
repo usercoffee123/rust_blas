@@ -192,6 +192,15 @@ macro_rules! complex_level1 {
                     if let Some(x) = self.as_slice() {
                         return crate::Vector::norm(x);
                     }
+                    if self.len() >= 4 {
+                        // Iterate in logical order even for a negative stride.
+                        let sum = crate::simd::strided_complex_sum_squares(self.iter(), |z| {
+                            [f64::from(z.re), f64::from(z.im)]
+                        });
+                        if sum.is_finite() && sum >= f64::MIN_POSITIVE * self.len() as f64 {
+                            return sum.sqrt() as $real;
+                        }
+                    }
                     nrm2_values(self.iter().copied())
                 }
                 #[inline]

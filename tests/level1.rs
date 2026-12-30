@@ -931,3 +931,35 @@ fn long_complex_dots_retain_small_terms_between_large_opposites() {
     );
     assert_eq!(x.dot(&y).unwrap(), Complex32::new(32768., 32768.));
 }
+
+#[test]
+fn strided_complex_norm_skips_padding_and_preserves_logical_order() {
+    macro_rules! check {
+        ($complex:ident, $real:ty) => {{
+            let z = $complex::new;
+            let mut x = [z(<$real>::NAN, 0.0); 70];
+            for i in 0..17 {
+                x[1 + 4 * i] = z(i as $real, -3.0);
+            }
+            for n in 4..=17 {
+                for (start, stride) in [(1, 4), (1 + 4 * (n - 1), -4)] {
+                    let view = Strided::new(&x, start, stride, n).unwrap();
+                    assert_eq!(view.norm(), view.iter().copied().collect::<Vec<_>>().norm());
+                }
+            }
+            x[1].re = <$real>::INFINITY;
+            x[65].im = <$real>::NAN;
+            assert_eq!(
+                Strided::new(&x, 1, 4, 17).unwrap().norm(),
+                <$real>::INFINITY
+            );
+            assert!(Strided::new(&x, 65, -4, 17).unwrap().norm().is_nan());
+            for value in [<$real>::from_bits(1), <$real>::MAX / 8.0] {
+                x.fill(z(value, 0.0));
+                assert_eq!(Strided::every(&x[..8], 2).unwrap().norm(), 2.0 * value);
+            }
+        }};
+    }
+    check!(Complex32, f32);
+    check!(Complex64, f64);
+}

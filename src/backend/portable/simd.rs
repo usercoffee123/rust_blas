@@ -620,19 +620,38 @@ fn interleaved_f64(x: &[Complex64]) -> f64x2 {
 #[inline]
 pub(crate) fn complex_sum_squares<T>(x: &[T], pair: impl Fn(&T) -> [f64; 2]) -> f64 {
     let (blocks, tail) = x.as_chunks::<4>();
-    let mut sums = [f64x2::ZERO; 4];
-    for block in blocks {
-        for (sum, value) in sums.iter_mut().zip(block) {
-            let z = f64x2::new(pair(value));
-            *sum += z * z;
-        }
-    }
-    let [a, b, c, d] = sums;
-    let sum = ((a + b) + (c + d)).reduce_add();
+    let sum = complex_square_blocks(blocks.iter().map(|block| block.each_ref().map(&pair)));
     tail.iter().fold(sum, |sum, value| {
         let [re, im] = pair(value);
         sum + (re * re + im * im)
     })
+}
+
+#[inline]
+pub(crate) fn strided_complex_sum_squares<T>(
+    mut values: impl ExactSizeIterator<Item = T>,
+    pair: impl Fn(T) -> [f64; 2],
+) -> f64 {
+    let blocks =
+        (0..values.len() / 4).map(|_| std::array::from_fn(|_| pair(values.next().unwrap())));
+    let sum = complex_square_blocks(blocks);
+    values.fold(sum, |sum, value| {
+        let [re, im] = pair(value);
+        sum + (re * re + im * im)
+    })
+}
+
+#[inline]
+fn complex_square_blocks(blocks: impl Iterator<Item = [[f64; 2]; 4]>) -> f64 {
+    let mut sums = [f64x2::ZERO; 4];
+    for block in blocks {
+        for (sum, value) in sums.iter_mut().zip(block) {
+            let z = f64x2::new(value);
+            *sum += z * z;
+        }
+    }
+    let [a, b, c, d] = sums;
+    ((a + b) + (c + d)).reduce_add()
 }
 
 macro_rules! complex_reductions {
