@@ -22,6 +22,17 @@ pub trait LapackComplex: LapackScalar<Real: LapackReal> {
     #[doc(hidden)]
     fn vector_norm(values: &[Self]) -> Self::Real;
     #[doc(hidden)]
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn try_apply_reflector(
+        _side: Side,
+        _v: &[Self],
+        _tau: Self,
+        _c: &mut MatrixMut<'_, Self>,
+        _work: &mut [Self],
+    ) -> bool {
+        false
+    }
+    #[doc(hidden)]
     fn scale_vector(values: &mut [Self], factor: Self);
     #[doc(hidden)]
     fn scale_vector_real(values: &mut [Self], factor: Self::Real);
@@ -36,6 +47,57 @@ macro_rules! complex_scalar {
 
             fn from_parts(re: $real, im: $real) -> Self {
                 Self::new(re, im)
+            }
+
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            fn try_apply_reflector(
+                side: Side,
+                v: &[Self],
+                tau: Self,
+                c: &mut MatrixMut<'_, Self>,
+                work: &mut [Self],
+            ) -> bool {
+                use blas_rust_x86::Real;
+                let Some(cpu) = super::qr::reflector_cpu() else {
+                    return false;
+                };
+                use bytemuck::{cast_slice, cast_slice_mut};
+                match side {
+                    Side::Left => {
+                        // Accumulate vᴴ C directly so both passes stream contiguous rows.
+                        let w = &mut work[..c.cols()];
+                        w.fill(Self::zero());
+                        for (i, &x) in v.iter().enumerate() {
+                            <$real>::complex_update(
+                                cpu,
+                                [x.re, -x.im],
+                                cast_slice(c.row(i)),
+                                cast_slice_mut(w),
+                                false,
+                            );
+                        }
+                        for (i, &x) in v.iter().enumerate() {
+                            let a = -tau * x;
+                            <$real>::complex_update(
+                                cpu,
+                                [a.re, a.im],
+                                cast_slice(w),
+                                cast_slice_mut(c.row_mut(i)),
+                                false,
+                            );
+                        }
+                    }
+                    Side::Right => {
+                        // Reuse each row immediately after projecting it onto v.
+                        for i in 0..c.rows() {
+                            let row = cast_slice_mut(c.row_mut(i));
+                            let [re, im] = <$real>::complex_dot(cpu, row, cast_slice(v), false);
+                            let a = -tau * Self::new(re, im);
+                            <$real>::complex_update(cpu, [a.re, a.im], cast_slice(v), row, true);
+                        }
+                    }
+                }
+                true
             }
 
             fn vector_norm(values: &[Self]) -> $real {
@@ -389,6 +451,12 @@ pub(super) fn apply_one<T: LapackComplex>(
     work: &mut [T],
 ) {
     if tau == T::zero() || c.rows() == 0 || c.cols() == 0 {
+        return;
+    }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    let mut c = c;
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    if c.cols() >= 64 && c.rows() >= 16 && T::try_apply_reflector(side, v, tau, &mut c, work) {
         return;
     }
     match side {

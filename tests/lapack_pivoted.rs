@@ -9,7 +9,7 @@ fn close(x: f64, y: f64) {
 
 #[test]
 fn pivoted_qr_reconstructs_permuted_tall_and_wide_inputs() {
-    for (m, n) in [(73, 19), (7, 29)] {
+    for (m, n) in [(73, 19), (7, 29), (137, 19)] {
         let stride = n + 2;
         let depth = m.min(n);
         let mut a = vec![99.; m * stride];

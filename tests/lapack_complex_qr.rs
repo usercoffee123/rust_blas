@@ -114,7 +114,11 @@ macro_rules! tests {
 
             #[test]
             fn applies_q_on_both_sides_in_all_orientations() {
-                let m = 5;
+                check_orientations(5, 3);
+                check_orientations(67, 65);
+            }
+
+            fn check_orientations(m: usize, width: usize) {
                 let k = 3;
                 let mut a: Vec<_> = (0..m * k).map(|i| entry(i / k, i % k)).collect();
                 let mut tau = vec![$c::default(); k];
@@ -142,7 +146,11 @@ macro_rules! tests {
                 }
                 let pad = $c::new(88., 6.);
                 for side in [Side::Left, Side::Right] {
-                    let (rows, cols) = if side == Side::Left { (m, 3) } else { (3, m) };
+                    let (rows, cols) = if side == Side::Left {
+                        (m, width)
+                    } else {
+                        (width, m)
+                    };
                     let stride = cols + 1;
                     for op in [
                         Transpose::None,

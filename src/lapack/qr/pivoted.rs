@@ -129,7 +129,8 @@ fn pivot_factor<T: LapackReal>(
 ) {
     let (m, n) = a.shape();
     let mut storage = Vec::new();
-    let mut packed = (m >= 64 && n >= 8 && m.checked_mul(n).is_some_and(|len| len <= 1 << 20))
+    // Bound the temporary column copy to 16 MiB for double precision.
+    let mut packed = (m >= 64 && n >= 8 && m.checked_mul(n).is_some_and(|len| len <= 1 << 21))
         .then(|| pack_columns(a, &mut storage))
         .flatten();
     let (current, original) = norms.split_at_mut(n);

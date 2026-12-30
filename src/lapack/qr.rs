@@ -826,6 +826,17 @@ fn unpack_columns<T: LapackReal>(a: &mut MatrixMut<'_, T>, columns: MatrixRef<'_
     }
 }
 
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+pub(super) fn reflector_cpu() -> Option<crate::backend::x86::Cpu> {
+    #[cfg(feature = "openblas-bench")]
+    if super::benchmark::force_portable() {
+        return None;
+    }
+    let cpu = crate::backend::x86::detect()?;
+    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+    Some(cpu)
+}
+
 fn factor_column<T: LapackReal>(columns: &mut MatrixMut<'_, T>, k: usize, scratch: &mut [T]) -> T {
     let (mut leading, mut trailing) = columns.split_rows(k + 1);
     let reflector = &mut leading.row_mut(k)[k..];
@@ -834,6 +845,17 @@ fn factor_column<T: LapackReal>(columns: &mut MatrixMut<'_, T>, k: usize, scratc
         let scaled = &mut scratch[..reflector.len()];
         for (value, &v) in scaled.iter_mut().zip(reflector.iter()) {
             *value = scalar * v;
+        }
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        // For long columns the four-row kernel reuses each reflector load
+        // across four projections and reduces memory traffic.
+        if (128..=2048).contains(&reflector.len()) && trailing.rows() > 0 {
+            let rows = trailing.rows();
+            let columns = subview(&mut trailing, 0, k, rows, scaled.len());
+            if T::try_update_qr_columns(reflector, scaled, columns) {
+                reflector[0] = beta;
+                return scalar;
+            }
         }
         let width = trailing.rows() / 4 * 4;
         for first in (0..width).step_by(4) {

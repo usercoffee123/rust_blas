@@ -193,6 +193,15 @@ pub trait LapackReal: LapackScalar<Real = Self> + PartialOrd + Into<f64> {
     #[doc(hidden)]
     fn vector_norm(values: &[Self]) -> Self;
     #[doc(hidden)]
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn try_update_qr_columns(
+        _reflector: &[Self],
+        _scaled: &[Self],
+        _columns: MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
+    #[doc(hidden)]
     fn scale_vector(values: &mut [Self], alpha: Self);
     #[doc(hidden)]
     fn minimum_normal() -> Self;
@@ -213,6 +222,23 @@ macro_rules! lapack_real {
             }
             fn is_finite(self) -> bool {
                 self.is_finite()
+            }
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            fn try_update_qr_columns(
+                reflector: &[Self],
+                scaled: &[Self],
+                mut columns: MatrixMut<'_, Self>,
+            ) -> bool {
+                use blas_rust_x86::Real;
+                let Some(cpu) = qr::reflector_cpu() else {
+                    return false;
+                };
+                for j in 0..columns.rows() {
+                    let target = columns.row_mut(j);
+                    let projection = Self::dot(cpu, reflector, target);
+                    Self::update(cpu, -projection, Some(scaled), target);
+                }
+                true
             }
             fn vector_norm(values: &[Self]) -> Self {
                 crate::Vector::norm(values)
