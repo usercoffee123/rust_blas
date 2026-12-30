@@ -4,6 +4,25 @@
 
 The host has a 6.8 CPU quota and 31 GB memory limit. CUDA development uses GPU 0 and CPUs 72–73. CPU benchmarks run sequentially after compilation. Each run records the worker hashes, validation status and timing data under `target/round2`.
 
+### Updated six-worker comparison on 5bf42fe
+
+All 84 measurements passed validation. In the [21-case sweep](experiments/performance/results/epyc-blackwell-2026-12-30/5bf42fe-6t.csv),
+native Rust won **4 of 21** cases. The median paired speedup rose from
+0.703× to 0.920×. The implementation and validation thread policy both
+changed. The sweep cannot separate their contributions.
+
+| Workload | Rust | OpenBLAS | OpenBLAS time ÷ Rust time |
+|---|---:|---:|---:|
+| DGEMM 2000² | 51.9 ms | 54.6 ms | 1.0505× |
+| QR 6000² | 1746.2 ms | 1748.8 ms | 1.0015× |
+| QR 8000² | 3952.7 ms | 4053.2 ms | 1.0254× |
+| Cholesky 4000² | 102.9 ms | 105.0 ms | 1.0203× |
+
+These are all four wins. Only DGEMM exceeded 5%, by a small margin.
+The largest losses were 8000² LU (512 ms extra), 8000² DGEMM (256 ms)
+and 6000² LU (249 ms). The 2000² LU case took 3.18× OpenBLAS time.
+The 75% target remains open.
+
 ### First full comparison on 56f270c
 
 On one worker, Rust won **602 of 1,401** valid comparisons (43.0%).
@@ -178,6 +197,7 @@ the packaged ndarray consumer passed. Apple Silicon was unavailable.
 - 2026-12-30 20:05 UTC — Pushed the row updates, Cholesky solver, CUDA tuning and GEMM tail kernel. All 48 rank-update medians improved and 25 now beat OpenBLAS. The 4000² Cholesky diagnostic dropped from 226.63 to 95.95 ms. The integrated CUDA kernel passed five tests with device execution required, five under CPU fallback and five with both engines. Compute Sanitizer found zero errors. Reviewing LU and singular-value candidates.
 - 2026-12-30 20:10 UTC — The second five-block GEMV run did not reproduce the hot-input gain consistently. Across ten blocks the candidate slowed both rotating cases and the odd padded matrix. Kept the original streaming path and froze 5bf42fe for release verification and both full sweeps.
 - 2026-12-30 20:15 UTC — All release checks passed on 5bf42fe. Default ran 201 tests, combined features ran 299 and the all-feature workspace ran 355. All 38 Python tests, strict x86 Clippy, formatting and the packaged ndarray consumer passed. Fresh workers finished building. The scaling and four-provider sweeps are running sequentially. The updated six-worker sweep has recorded 21 of 84 measurements, including 0 that did not validate.
+- 2026-12-30 20:20 UTC — Published benchmark tables in 265bffc. In the new six-worker sweep 4000² Cholesky took 102.9 ms versus 105.0 ms for OpenBLAS. LU improved to 246.5 ms at that order but still trails 157.0 ms for OpenBLAS. These one-block timings need the queued repeat comparison. The updated six-worker sweep has recorded 70 of 84 measurements, including 0 that did not validate.
 <!-- parallel-run -->
 
 ## Linux x86-64 tuning on AMD EPYC 9554
