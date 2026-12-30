@@ -40,6 +40,8 @@ dependencies = [
  "blas-rust-cuda",
  "blas-rust-metal",
  "blas-rust-sme",
+ "blas-rust-x86",
+ "bytemuck",
  "faer",
  "ndarray",
  "rayon",
@@ -62,6 +64,13 @@ name = "blas-rust-sme"
 version = "0.1.0"
 dependencies = [
  "rayon",
+]
+
+[[package]]
+name = "blas-rust-x86"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

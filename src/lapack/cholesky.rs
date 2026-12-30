@@ -105,6 +105,15 @@ pub(crate) fn potrs_with_workspace<T: LapackScalar>(
     for index in 0..factor.rows() {
         check_positive_pivot(index, factor[(index, index)])?;
     }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    if triangle == Triangle::Lower
+        && matches!(b.cols(), 8 | 16 | 32 | 64 | 128)
+        && b.rows() >= 32
+        && gemm.as_deref().is_none_or(GemmWorkspace::uses_x86)
+        && T::try_lower_cholesky_solve(factor, &mut b)
+    {
+        return Ok(());
+    }
     let (first, second) = match triangle {
         Triangle::Lower => (Transpose::None, Transpose::ConjugateTranspose),
         Triangle::Upper => (Transpose::ConjugateTranspose, Transpose::None),
@@ -118,6 +127,34 @@ pub(crate) fn potrs_with_workspace<T: LapackScalar>(
         gemm.as_deref_mut(),
     )?;
     solve_triangle_with_workspace(factor, second, triangle, Diagonal::NonUnit, b, gemm)
+}
+
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+pub(super) fn try_lower_solve(factor: MatrixRef<'_, f64>, b: &mut MatrixMut<'_, f64>) -> bool {
+    #[cfg(feature = "openblas-bench")]
+    if super::benchmark::force_portable() {
+        return false;
+    }
+    let Some(cpu) = crate::backend::x86::detect() else {
+        return false;
+    };
+    let cols = b.cols();
+    let Some(data) = b.contiguous_data_mut() else {
+        return false;
+    };
+    let l = factor.backing_slice();
+    let stride = factor.row_stride();
+    use blas_rust_x86::solve::lower_cholesky;
+    match cols {
+        8 => lower_cholesky(cpu, l, stride, data.as_chunks_mut::<8>().0),
+        16 => lower_cholesky(cpu, l, stride, data.as_chunks_mut::<16>().0),
+        32 => lower_cholesky(cpu, l, stride, data.as_chunks_mut::<32>().0),
+        64 => lower_cholesky(cpu, l, stride, data.as_chunks_mut::<64>().0),
+        128 => lower_cholesky(cpu, l, stride, data.as_chunks_mut::<128>().0),
+        _ => return false,
+    }
+    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+    true
 }
 
 /// Factors the selected triangle of A with [`potrf`] and solves
@@ -186,6 +223,11 @@ fn try_potrf<T: LapackScalar>(
     } else {
         BLOCK
     };
+    #[cfg(feature = "threading")]
+    if gemm.uses_x86() && gemm.num_threads().get() > 1 {
+        // Leave more of the trailing matrix for parallel rank updates.
+        block = block.min(MEDIUM_BLOCK);
+    }
     let mut diagonal_work = Vec::new();
     if block == WIDE_BLOCK
         && n >= 8 * RECURSIVE_OUTER_BLOCK

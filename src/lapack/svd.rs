@@ -1,8 +1,9 @@
 //! One-sided Jacobi singular value decomposition and least squares.
 
 use super::{
-    filled_workspace, resize_workspace, symmetric_eigen::finite_hypot, LapackError, LapackReal,
-    LapackScalar, QrWork,
+    filled_workspace, resize_workspace,
+    symmetric_eigen::{finite_hypot, tridiagonal_ql},
+    LapackError, LapackReal, LapackScalar, QrWork,
 };
 use crate::{
     level3::gemm, matrix::matrix_dot_adjoint, Complex32, Complex64, GemmOptions, GemmWorkspace,
@@ -58,6 +59,10 @@ pub trait SvdScalar: LapackScalar<Real: LapackReal> {
     #[doc(hidden)]
     fn svd_norm(column: &[Self]) -> Self::Real;
     #[doc(hidden)]
+    fn svd_inner(x: &[Self], y: &[Self]) -> Self {
+        matrix_dot_adjoint(x, y)
+    }
+    #[doc(hidden)]
     fn svd_abs(self) -> Self::Real;
     #[doc(hidden)]
     fn svd_component_max(self) -> Option<f64>;
@@ -97,6 +102,24 @@ macro_rules! real {
     ($ty:ty) => {
         impl SvdScalar for $ty {
             const SVD_TALL_QR: bool = true;
+
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            #[inline]
+            fn svd_inner(x: &[Self], y: &[Self]) -> Self {
+                // Short rotations do not amortize the horizontal reduction.
+                if x.len() < 256 {
+                    return matrix_dot_adjoint(x, y);
+                }
+                #[cfg(feature = "openblas-bench")]
+                if super::benchmark::force_portable() {
+                    return matrix_dot_adjoint(x, y);
+                }
+                if let Some(cpu) = crate::backend::x86::detect() {
+                    super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+                    return <Self as blas_rust_x86::Real>::dot(cpu, x, y);
+                }
+                matrix_dot_adjoint(x, y)
+            }
 
             fn svd_qr(a: MatrixMut<'_, Self>, tau: &mut [Self]) -> Result<(), LapackError> {
                 super::geqrf(a, tau)
@@ -142,6 +165,29 @@ real!(f64);
 macro_rules! complex {
     ($ty:ty, $real:ty) => {
         impl SvdScalar for $ty {
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            #[inline]
+            fn svd_inner(x: &[Self], y: &[Self]) -> Self {
+                if x.len() >= 16 {
+                    #[cfg(feature = "openblas-bench")]
+                    if super::benchmark::force_portable() {
+                        return matrix_dot_adjoint(x, y);
+                    }
+                    if let Some(cpu) = crate::backend::x86::detect() {
+                        super::report_gemm_backend(crate::GemmBackend::Custom(cpu.name()));
+                        let [re, im] = <$real as blas_rust_x86::Real>::complex_dot(
+                            cpu,
+                            bytemuck::cast_slice(x),
+                            bytemuck::cast_slice(y),
+                            true,
+                        );
+                        // matrix_dot_adjoint conjugates the second operand.
+                        return Self::new(re, -im);
+                    }
+                }
+                matrix_dot_adjoint(x, y)
+            }
+
             fn svd_norm(column: &[Self]) -> $real {
                 column.norm()
             }
@@ -256,33 +302,78 @@ fn svd_with_magnitudes<T: SvdScalar>(
         norms,
         order,
     } = scratch;
-    if need_left {
-        resize_workspace(basis, rows, T::zero())?;
-    }
+    let gram = !T::SVD_TALL_QR
+        && magnitudes.is_empty()
+        && (16..=COMPLEX_GRAM_LIMIT).contains(&k)
+        && rows <= 4 * k;
     resize_matrix(columns, rows, k)?;
-    if need_rotations {
+    if need_rotations || (gram && need_left) {
         resize_matrix(rotations, k, k)?;
-        rotations.fill(T::zero());
     } else {
         rotations.clear();
     }
     read_columns(a, columns, rows, wide)?;
-    if need_rotations {
-        for j in 0..k {
-            rotations[j * k + j] = T::one();
-        }
-    }
     resize_workspace(norms, k, ColumnNorm::ZERO)?;
     resize_workspace(order, k, 0_usize)?;
-    let ordinary_values = T::SVD_TALL_QR && !need_left && !need_rotations && (8..=64).contains(&k);
-    if !ordinary_values || !diagonalize_values(columns, rows, norms) {
-        if ordinary_values {
-            read_columns(a, columns, rows, wide)?;
+    if gram {
+        resize_matrix(basis, k, k)?;
+    }
+    if gram && complex_gram(columns, rows, basis, norms, rotations) {
+        if need_left {
+            // Recover each normalized column of U as A v / sigma. Both
+            // factors and the output are stored as contiguous columns.
+            resize_matrix(basis, k, rows)?;
+            let right = MatrixRef::new(rotations, k, k).expect("square right vectors");
+            let input = MatrixRef::new(columns, k, rows).expect("transposed input");
+            let out = MatrixMut::new(basis, k, rows).expect("transposed output");
+            if let Some(workspace) = gemm {
+                let backend = workspace
+                    .mul_mat_into_with(right, input, out, GemmOptions::default())
+                    .expect("SVD product dimensions agree");
+                super::report_gemm_backend(backend);
+            } else {
+                crate::level3::gemm(
+                    T::one(),
+                    right,
+                    Transpose::None,
+                    input,
+                    Transpose::None,
+                    T::zero(),
+                    out,
+                )
+                .expect("SVD product dimensions agree");
+            }
+            std::mem::swap(columns, basis);
+            for (column, norm) in columns.chunks_exact_mut(rows).zip(norms.iter()) {
+                let inverse = T::Real::from_f64(norm.to_f64().recip());
+                for x in column {
+                    *x = x.svd_scale(inverse);
+                }
+            }
         }
-        let min_subnormal =
-            ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
-        let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
-        diagonalize(columns, rows, rotations, norms, deflation_limit)?;
+    } else {
+        if need_rotations {
+            rotations.fill(T::zero());
+            for j in 0..k {
+                rotations[j * k + j] = T::one();
+            }
+        } else {
+            rotations.clear();
+        }
+        let ordinary_values =
+            T::SVD_TALL_QR && !need_left && !need_rotations && (8..=64).contains(&k);
+        if !ordinary_values || !diagonalize_values(columns, rows, norms) {
+            if ordinary_values {
+                read_columns(a, columns, rows, wide)?;
+            }
+            let min_subnormal =
+                ColumnNorm::new((T::Real::minimum_normal() * T::Real::epsilon()).into());
+            let deflation_limit = min_subnormal.multiply(ColumnNorm::new(0.5));
+            diagonalize(columns, rows, rotations, norms, deflation_limit)?;
+        }
+    }
+    if need_left {
+        resize_workspace(basis, rows, T::zero())?;
     }
     for (j, index) in order.iter_mut().enumerate() {
         *index = j;
@@ -332,6 +423,135 @@ fn read_columns<T: SvdScalar>(
     Ok(())
 }
 
+const COMPLEX_GRAM_LIMIT: usize = 128;
+
+// For well-conditioned complex jobs reduce AᴴA (AAᴴ for wide inputs)
+// to a tridiagonal matrix. The phase of each off-diagonal can be removed by
+// a diagonal unitary similarity, so only its magnitude enters the QL step.
+fn complex_gram<T: SvdScalar>(
+    columns: &[T],
+    rows: usize,
+    gram: &mut [T],
+    norms: &mut [ColumnNorm],
+    vectors: &mut [T],
+) -> bool {
+    let n = norms.len();
+    let mut phases = [T::one(); COMPLEX_GRAM_LIMIT];
+    let mut taus = [T::Real::zero(); COMPLEX_GRAM_LIMIT];
+    let mut diagonal = [0.; COMPLEX_GRAM_LIMIT];
+    let mut off = [0.; COMPLEX_GRAM_LIMIT];
+    let diagonal = &mut diagonal[..n];
+    let off = &mut off[..n];
+    let minimum: f64 = T::Real::minimum_normal().into();
+    let mut scale = 0_f64;
+    for (d, x) in diagonal.iter_mut().zip(columns.chunks_exact(rows)) {
+        *d = T::svd_inner(x, x).real().into();
+        if !(minimum.sqrt()..=minimum.sqrt().recip()).contains(d) {
+            return false;
+        }
+        scale = scale.max(*d);
+    }
+    let inverse = T::Real::from_f64(scale.recip());
+    for (i, x) in columns.chunks_exact(rows).enumerate() {
+        gram[i * n + i] = T::from_real(T::Real::from_f64(diagonal[i] / scale));
+        for (j, y) in columns.chunks_exact(rows).enumerate().skip(i + 1) {
+            gram[i * n + j] = T::svd_inner(y, x).svd_scale(inverse);
+        }
+    }
+
+    for k in 0..n {
+        diagonal[k] = gram[k * n + k].real().into();
+        if k + 1 == n {
+            break;
+        }
+        let (leading, trailing) = gram.split_at_mut((k + 1) * n);
+        let v = &mut leading[k * n + k + 1..];
+        let norm: f64 = T::svd_inner(v, v).real().into();
+        if norm < minimum {
+            continue;
+        }
+        let norm = norm.sqrt();
+        off[k] = norm;
+        let head: f64 = v[0].svd_abs().into();
+        // Do not divide by a subnormal phase magnitude. In this case
+        // the first entry is negligible compared with the column norm.
+        let phase = if head < minimum {
+            T::one()
+        } else {
+            v[0].svd_divide(T::Real::from_f64(head))
+        };
+        phases[k + 1] = -phases[k] * phase.conj();
+        let factor = phase.svd_scale(T::Real::from_f64(1. / (head + norm)));
+        for x in &mut v[1..] {
+            *x = x.conj() * factor;
+        }
+        v[0] = T::one();
+        let tau = T::Real::from_f64(1. + head / norm);
+
+        taus[k] = tau;
+        // Apply H B H with H = I - tau v vᴴ using only B's upper triangle.
+        let mut work = [T::zero(); COMPLEX_GRAM_LIMIT];
+        let work = &mut work[..v.len()];
+        for (i, row) in trailing.chunks_exact(n).enumerate() {
+            let active = &row[k + 1 + i..];
+            work[i] = work[i] + crate::matrix::matrix_dot(active, &v[i..]);
+            for (dst, &z) in work[i + 1..].iter_mut().zip(&active[1..]) {
+                *dst = *dst + z.conj() * v[i];
+            }
+        }
+        let correction = T::Real::from_f64(-0.5) * tau * T::svd_inner(v, work).real();
+        for (dst, &x) in work.iter_mut().zip(v.iter()) {
+            *dst = (*dst + x.svd_scale(correction)).svd_scale(tau);
+        }
+        for (i, row) in trailing.chunks_exact_mut(n).enumerate() {
+            for ((dst, &x), &y) in row[k + 1 + i..].iter_mut().zip(&v[i..]).zip(&work[i..]) {
+                *dst = *dst - (v[i] * y.conj() + work[i] * x.conj());
+            }
+        }
+    }
+    if !vectors.is_empty() {
+        vectors.fill(T::zero());
+        for i in 0..n {
+            vectors[i * n + i] = phases[i];
+        }
+    }
+    if !tridiagonal_ql(diagonal, off, |i, c, s| {
+        if !vectors.is_empty() {
+            let (left, right) = pair(vectors, n, i, i + 1);
+            let sine = T::from_real(T::Real::from_f64(s));
+            rotate_columns(left, right, T::Real::from_f64(c), sine, sine);
+        }
+    }) {
+        return false;
+    }
+    // Squaring the spectrum amplifies error for poorly conditioned inputs.
+    // Keep Jacobi for those and for all rank-revealing least-squares jobs.
+    let largest = diagonal.iter().copied().fold(0., f64::max);
+    if diagonal.iter().any(|&d| d <= largest / 16.) {
+        return false;
+    }
+    let root = scale.sqrt();
+    for (dst, &d) in norms.iter_mut().zip(diagonal.iter()) {
+        *dst = ColumnNorm::new(root * d.sqrt());
+    }
+    if !vectors.is_empty() {
+        for k in (0..n - 1).rev() {
+            if taus[k] == T::Real::zero() {
+                continue;
+            }
+            let v = &gram[k * n + k + 1..(k + 1) * n];
+            for column in vectors.chunks_exact_mut(n) {
+                let active = &mut column[k + 1..];
+                let weight = T::svd_inner(active, v).svd_scale(taus[k]);
+                for (x, &y) in active.iter_mut().zip(v) {
+                    *x = *x - weight * y;
+                }
+            }
+        }
+    }
+    true
+}
+
 const GRAM_LIMIT: usize = 32;
 
 // The squared-spectrum route uses a tight condition bound before returning
@@ -372,7 +592,7 @@ fn try_gram_values<T: SvdScalar>(
     let diagonal = &mut diagonal[..n];
     let off = &mut off[..n];
     gram_tridiagonal(&mut gram[..n], diagonal, off);
-    if !tridiagonal_ql(diagonal, off) {
+    if !tridiagonal_ql(diagonal, off, |_, _, _| {}) {
         return Ok(false);
     }
     diagonal.sort_unstable_by(|x, y| y.total_cmp(x));
@@ -433,57 +653,6 @@ fn gram_tridiagonal(gram: &mut [[f64; GRAM_LIMIT]], diagonal: &mut [f64], off: &
             }
         }
     }
-}
-
-// Implicit QL with a Wilkinson shift, storing the subdiagonal entries
-// alongside the diagonal. The final subdiagonal slot is scratch.
-fn tridiagonal_ql(diagonal: &mut [f64], off: &mut [f64]) -> bool {
-    for l in 0..diagonal.len() {
-        for iteration in 0..=32 {
-            let m = (l..diagonal.len() - 1)
-                .find(|&i| {
-                    off[i].abs() <= f64::EPSILON * (diagonal[i].abs() + diagonal[i + 1].abs())
-                })
-                .unwrap_or(diagonal.len() - 1);
-            if m == l {
-                break;
-            }
-            if iteration == 32 {
-                return false;
-            }
-            let gap = (diagonal[l + 1] - diagonal[l]) / (2. * off[l]);
-            let mut g =
-                diagonal[m] - diagonal[l] + off[l] / (gap + finite_hypot(gap, 1.).copysign(gap));
-            let (mut c, mut s, mut p) = (1., 1., 0.);
-            let mut split = false;
-            for i in (l..m).rev() {
-                let f = s * off[i];
-                let b = c * off[i];
-                let radius = finite_hypot(f, g);
-                off[i + 1] = radius;
-                if radius == 0. {
-                    diagonal[i + 1] -= p;
-                    off[m] = 0.;
-                    split = true;
-                    break;
-                }
-                let rec = radius.recip();
-                s = f * rec;
-                c = g * rec;
-                g = diagonal[i + 1] - p;
-                let r = (diagonal[i] - g) * s + 2. * c * b;
-                p = s * r;
-                diagonal[i + 1] = g + p;
-                g = c * r - b;
-            }
-            if !split {
-                diagonal[l] -= p;
-                off[l] = g;
-                off[m] = 0.;
-            }
-        }
-    }
-    diagonal.iter().all(|x| x.is_finite())
 }
 
 fn svd_tall_qr<T: SvdScalar>(
@@ -885,7 +1054,7 @@ fn diagonalize_values<T: SvdScalar>(
     let mut squared = [0.; 64];
     let squared = &mut squared[..k];
     for (length, column) in squared.iter_mut().zip(columns.chunks_exact(rows)) {
-        *length = matrix_dot_adjoint(column, column).real().into();
+        *length = T::svd_inner(column, column).real().into();
         if !length.is_finite() || (*length == 0. && column.iter().any(|&value| value != T::zero()))
         {
             return false;
@@ -908,7 +1077,7 @@ fn diagonalize_values<T: SvdScalar>(
                     continue;
                 }
                 let (left, right) = pair(columns, rows, p, q);
-                let dot: f64 = matrix_dot_adjoint(left, right).real().into();
+                let dot: f64 = T::svd_inner(left, right).real().into();
                 if dot.abs() <= 8. * epsilon * (np * nq).sqrt() {
                     continue;
                 }
@@ -918,8 +1087,8 @@ fn diagonalize_values<T: SvdScalar>(
                 let cosine = 1. / (1. + t * t).sqrt();
                 let sine = T::from_real(T::Real::from_f64(cosine * t));
                 rotate_columns(left, right, T::Real::from_f64(cosine), sine, sine);
-                squared[p] = matrix_dot_adjoint(left, left).real().into();
-                squared[q] = matrix_dot_adjoint(right, right).real().into();
+                squared[p] = T::svd_inner(left, left).real().into();
+                squared[q] = T::svd_inner(right, right).real().into();
                 if !(floor..=ceiling).contains(&squared[p])
                     || !(floor..=ceiling).contains(&squared[q])
                 {
@@ -962,7 +1131,7 @@ fn diagonalize<T: SvdScalar>(
                     continue;
                 }
                 let (left, right) = pair(columns, rows, p, q);
-                let correlation = matrix_dot_adjoint(right, left);
+                let correlation = T::svd_inner(right, left);
                 let gamma: f64 = correlation.svd_abs().into();
                 if gamma <= 8. * epsilon {
                     continue;
@@ -1191,5 +1360,152 @@ mod gram_tests {
         assert_eq!(values, [-1.; N]);
         gesvd(a, &mut values, None, None).unwrap();
         assert!((values[N - 1] / (1e-12 / 2_f64.sqrt()) - 1.).abs() < 2e-13);
+    }
+
+    #[test]
+    fn complex_gram_reconstructs_padded_tall_and_wide_inputs() {
+        use super::{complex_gram, read_columns, ColumnNorm, Complex64, MatrixMut};
+        for (m, n) in [(37, 19), (19, 37), (16, 16)] {
+            let k = m.min(n);
+            let rows = m.max(n);
+            let mut a = vec![Complex64::new(f64::NAN, f64::NAN); m * (n + 3)];
+            for (i, row) in a.chunks_exact_mut(n + 3).enumerate() {
+                for (j, z) in row[..n].iter_mut().enumerate() {
+                    let p = (i * n + j) as f64;
+                    *z = Complex64::new(
+                        if i == j { 3. } else { 0. } + p.sin() * 0.03,
+                        (p * p).cos() * 0.04,
+                    );
+                }
+            }
+            let a = MatrixRef::with_stride(&a, m, n, n + 3).unwrap();
+            let mut columns = vec![Complex64::default(); rows * k];
+            read_columns(a, &mut columns, rows, n > m).unwrap();
+            assert!(complex_gram(
+                &columns,
+                rows,
+                &mut vec![Complex64::default(); k * k],
+                &mut vec![ColumnNorm::ZERO; k],
+                &mut []
+            ));
+            let mut s = vec![0.; k];
+            let mut values = vec![0.; k];
+            gesvd(a, &mut values, None, None).unwrap();
+            let mut u = vec![Complex64::default(); m * m];
+            let mut vh = vec![Complex64::default(); n * n];
+            gesvd(
+                a,
+                &mut s,
+                Some(MatrixMut::new(&mut u, m, m).unwrap()),
+                Some(MatrixMut::new(&mut vh, n, n).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(s, values);
+            for i in 0..m {
+                for j in 0..n {
+                    let z = (0..k).fold(Complex64::default(), |sum, p| {
+                        sum + u[i * m + p] * Complex64::new(s[p], 0.) * vh[p * n + j]
+                    });
+                    let err = z - a[(i, j)];
+                    assert!(err.re.hypot(err.im) < 1e-12, "reconstruction {i} {j} {err}");
+                }
+            }
+            for (q, len) in [(&u, m), (&vh, n)] {
+                for i in 0..len {
+                    for j in 0..len {
+                        let dot = (0..len).fold(Complex64::default(), |sum, p| {
+                            sum + q[i * len + p].conj() * q[j * len + p]
+                        });
+                        let err = dot - Complex64::new(if i == j { 1. } else { 0. }, 0.);
+                        assert!(err.re.hypot(err.im) < 1e-11, "orthogonality {i} {j} {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_complex_gram_preserves_a_known_spectrum() {
+        use super::{Complex32, MatrixMut};
+        const N: usize = 32;
+        // A unitary Fourier matrix with independently scaled rows.
+        let mut a = [Complex32::default(); N * N];
+        for i in 0..N {
+            let scale = (1. + i as f64 / N as f64) / (N as f64).sqrt();
+            for j in 0..N {
+                let (s, c) = (std::f64::consts::TAU * (i * j) as f64 / N as f64).sin_cos();
+                a[i * N + j] = Complex32::new((c * scale) as f32, (s * scale) as f32);
+            }
+        }
+        let mut values = [0.; N];
+        let mut right = [Complex32::default(); N * N];
+        gesvd(
+            MatrixRef::new(&a, N, N).unwrap(),
+            &mut values,
+            None,
+            Some(MatrixMut::new(&mut right, N, N).unwrap()),
+        )
+        .unwrap();
+        for (i, &s) in values.iter().enumerate() {
+            let expected = 1. + (N - 1 - i) as f32 / N as f32;
+            assert!((s - expected).abs() < 2e-5);
+            // Each right singular vector is a scaled Fourier row, up to phase.
+            let dot = (0..N).fold(Complex32::default(), |sum, j| {
+                sum + a[(N - 1 - i) * N + j].conj() * right[i * N + j]
+            });
+            assert!((dot.re.hypot(dot.im) - expected).abs() < 2e-5);
+        }
+    }
+
+    #[test]
+    fn complex_gram_handles_a_subnormal_reflector_head() {
+        use super::{Complex64, MatrixMut};
+        const N: usize = 16;
+        let mut a = [Complex64::default(); N * N];
+        for i in 0..N {
+            a[i * N + i].re = 1.;
+        }
+        let tiny = f64::from_bits(1);
+        a[1] = Complex64::new(tiny, tiny);
+        a[2].re = 0.3;
+        let mut values = [0.; N];
+        let mut right = [Complex64::default(); N * N];
+        gesvd(
+            MatrixRef::new(&a, N, N).unwrap(),
+            &mut values,
+            None,
+            Some(MatrixMut::new(&mut right, N, N).unwrap()),
+        )
+        .unwrap();
+        // The nontrivial singular values are those of a 2-by-2 shear.
+        let root = 1_f64.hypot(0.15);
+        assert!((values[0] - (root + 0.15)).abs() < 1e-13);
+        assert!((values[N - 1] - (root - 0.15)).abs() < 1e-13);
+        for row in right.chunks_exact(N) {
+            let norm = row.iter().map(|z| z.re * z.re + z.im * z.im).sum::<f64>();
+            assert!((norm - 1.).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn complex_gram_falls_back_for_nearly_dependent_columns() {
+        use super::{Complex64, MatrixMut};
+        const N: usize = 16;
+        let mut a = [Complex64::default(); N * N];
+        for i in 0..N {
+            a[i * N + i].re = 1.;
+        }
+        a[1].im = 1.;
+        a[N + 1].re = 1e-12;
+        let mut values = [0.; N];
+        let mut left = [Complex64::default(); N * N];
+        gesvd(
+            MatrixRef::new(&a, N, N).unwrap(),
+            &mut values,
+            Some(MatrixMut::new(&mut left, N, N).unwrap()),
+            None,
+        )
+        .unwrap();
+        assert!((values[N - 1] / (1e-12 / 2_f64.sqrt()) - 1.).abs() < 1e-12);
     }
 }

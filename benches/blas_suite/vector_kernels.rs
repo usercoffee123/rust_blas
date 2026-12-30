@@ -166,6 +166,11 @@ macro_rules! vectors {
             let (n, step) = (len as i32, inc as i32);
             let alpha = <$ty>::make(0.5, 0.);
             let scale = <$ty>::make(0.75, 0.125);
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            let vectorized = inc == 1
+                && (matches!(case.op, Dot | Dotu | Axpy)
+                    || case.op == Scal && matches!(case.precision, Precision::S | Precision::D))
+                && crate::x86::cpu().is_some_and(|cpu| len * size_of::<$ty>() >= cpu.bytes());
             let reset = matches!(case.op, Axpy | Scal | Rot | Swap);
             // Use a widened scalar reference for these finite, bounded inputs.
             // A faulty norm in either implementation must not disqualify the other.
@@ -329,6 +334,10 @@ macro_rules! vectors {
                                 left.swap_with(&mut right).unwrap();
                             }
                             _ => unreachable!(),
+                        }
+                        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                        if vectorized {
+                            return Route::X86;
                         }
                         Route::Portable
                     }

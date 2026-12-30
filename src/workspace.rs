@@ -39,6 +39,8 @@ pub enum GemmBackend {
 /// portable and does not probe the CPU.
 #[derive(Default)]
 pub struct GemmWorkspace {
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    x86: Option<backend::x86::X86>,
     backend: Option<Box<dyn KernelBackend + Send + Sync>>,
     #[cfg(feature = "threading")]
     parallel: Option<ParallelGemm>,
@@ -122,6 +124,30 @@ impl GemmWorkspace {
                 return GemmBackend::Custom(kernel.name());
             }
         }
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        if let Some(kernel) = &mut self.x86 {
+            #[cfg(feature = "threading")]
+            if let Some(pool) = &mut self.parallel {
+                let plan = backend::RowPlan::for_work(
+                    size,
+                    pool.workers.len(),
+                    24,
+                    768 * 1024,
+                    backend::x86::MR,
+                );
+                if plan.workers > 1
+                    && options.alpha != T::zero()
+                    && backend::x86::eligible(size.m, size.n, size.k)
+                {
+                    return pool.run(a, b, out, options, plan, |ws, a, b, out, options| {
+                        ws.mul_mat_checked(size.with_rows(out.rows()), a, b, out, options)
+                    });
+                }
+            }
+            if backend::try_gemm(kernel, size, a, b, &mut out, options) {
+                return GemmBackend::Custom(kernel.name());
+            }
+        }
         T::workspace_gemm_checked(self, size, a, b, out, options)
     }
 
@@ -166,6 +192,12 @@ impl GemmWorkspace {
         options: GemvOptions<T>,
     ) -> GemvBackend {
         if let Some(kernel) = self.backend.as_deref_mut() {
+            if backend::try_gemv(kernel, a, x, y, options) {
+                return GemvBackend::Custom(kernel.name());
+            }
+        }
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        if let Some(kernel) = &mut self.x86 {
             if backend::try_gemv(kernel, a, x, y, options) {
                 return GemvBackend::Custom(kernel.name());
             }

@@ -749,3 +749,40 @@ fn symmetric_tiles_and_tails_match_for_dense_and_packed_storage() {
         }
     }
 }
+
+#[test]
+fn strided_gemv_padded_reverse_input_and_output_with_scaling() {
+    use blas_rust::{Strided, StridedMut};
+    let (m, n) = (37, 65);
+    let data: Vec<_> = (0..m * (n + 3))
+        .map(|i| c((i % 7) as f64, (i % 5) as f64))
+        .collect();
+    let a = MatrixRef::with_stride(&data, m, n, n + 3).unwrap();
+    for op in [N, T, H] {
+        let (rows, cols) = if op == N { (m, n) } else { (n, m) };
+        let x: Vec<_> = (0..cols).map(|i| c((i % 3) as f64, -1.)).collect();
+        let packed: Vec<_> = x.iter().rev().flat_map(|&v| [v, c(99., 99.)]).collect();
+        for beta in [c(0., 0.), c(0.5, -1.)] {
+            let initial = if beta == c(0., 0.) {
+                c(f64::NAN, f64::NAN)
+            } else {
+                c(1., 2.)
+            };
+            let mut expected = vec![initial; rows];
+            let mut y = [initial, c(17., 19.)].repeat(rows);
+            gemv(op, c(2., 1.), a, &x, beta, &mut expected).unwrap();
+            gemv_strided(
+                op,
+                c(2., 1.),
+                a,
+                Strided::new(&packed, 2 * cols - 2, -2, cols).unwrap(),
+                beta,
+                StridedMut::new(&mut y, 2 * rows - 2, -2, rows).unwrap(),
+            )
+            .unwrap();
+            for (pair, v) in y.chunks_exact(2).rev().zip(expected) {
+                assert_eq!(pair, [v, c(17., 19.)]);
+            }
+        }
+    }
+}

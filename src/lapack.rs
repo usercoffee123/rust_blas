@@ -32,6 +32,8 @@ fn report_gemm_backend(_backend: crate::GemmBackend) {
 fn report_block_backend(blocks: &BlockGemm<'_>) {
     if blocks.used_sme() {
         report_gemm_backend(crate::GemmBackend::Sme);
+    } else if let Some(name) = blocks.custom_backend() {
+        report_gemm_backend(crate::GemmBackend::Custom(name));
     }
 }
 
@@ -74,11 +76,25 @@ pub trait LapackScalar: MatrixScalar {
     fn positive_diagonal(self) -> bool;
     #[doc(hidden)]
     fn root_diagonal(self) -> Self;
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    #[doc(hidden)]
+    fn try_lower_cholesky_solve(
+        _factor: MatrixRef<'_, Self>,
+        _b: &mut MatrixMut<'_, Self>,
+    ) -> bool {
+        false
+    }
 }
 
 macro_rules! lapack_scalar {
-    ($ty:ty, $magnitude:expr, $euclidean:expr) => {
+    ($ty:ty, $magnitude:expr, $euclidean:expr $(, $solve:path)?) => {
         impl LapackScalar for $ty {
+            $(
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                fn try_lower_cholesky_solve(factor: MatrixRef<'_, Self>, b: &mut MatrixMut<'_, Self>) -> bool {
+                    $solve(factor, b)
+                }
+            )?
             #[inline]
             fn pivot_magnitude(self) -> f64 {
                 ($magnitude)(self)
@@ -106,7 +122,12 @@ macro_rules! lapack_scalar {
 lapack_scalar!(f32, |x: f32| f64::from(x.abs()), |x: f32| f64::from(
     x.abs()
 ));
-lapack_scalar!(f64, |x: f64| x.abs(), |x: f64| x.abs());
+lapack_scalar!(
+    f64,
+    |x: f64| x.abs(),
+    |x: f64| x.abs(),
+    cholesky::try_lower_solve
+);
 lapack_scalar!(
     Complex32,
     |x: Complex32| f64::from(x.re.abs()) + f64::from(x.im.abs()),

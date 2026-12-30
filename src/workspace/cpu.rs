@@ -67,11 +67,19 @@ impl GemmWorkspace {
         }
     }
 
+    pub(crate) fn uses_x86(&self) -> bool {
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        return self.x86.is_some();
+        #[cfg(not(all(feature = "x86", target_arch = "x86_64")))]
+        false
+    }
+
     pub(crate) fn prefers_wide_f64_panels(&self) -> bool {
         #[cfg(feature = "sme2-gemm")]
-        return self.sme.as_ref().is_some_and(SmeGemm::has_f64_sme);
-        #[cfg(not(feature = "sme2-gemm"))]
-        false
+        if self.sme.as_ref().is_some_and(SmeGemm::has_f64_sme) {
+            return true;
+        }
+        self.uses_x86()
     }
 
     #[cfg(feature = "sme2-gemm")]
@@ -250,31 +258,28 @@ impl GemmWorkspace {
     /// Falls back to portable Rust when native support is unavailable.
     #[inline]
     pub fn new() -> Self {
-        #[cfg(feature = "sme")]
-        {
-            Self {
-                sme: SmeGemm::detect(),
-                ..Self::portable()
-            }
+        Self {
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            x86: crate::backend::x86::detect().map(crate::backend::x86::X86::new),
+            ..Self::prefer_sme()
         }
-        #[cfg(not(feature = "sme"))]
-        Self::portable()
     }
 
-    /// Equivalent to [`Self::new`], with an explicit preference for SME.
+    /// Uses SME when available, with portable CPU fallback.
     pub fn prefer_sme() -> Self {
-        Self::new()
+        Self {
+            #[cfg(feature = "sme")]
+            sme: SmeGemm::detect(),
+            ..Self::portable()
+        }
     }
 
     pub(crate) fn prefers_packed_level3(&self) -> bool {
         #[cfg(feature = "sme")]
-        {
-            self.sme.is_some()
+        if self.sme.is_some() {
+            return true;
         }
-        #[cfg(not(feature = "sme"))]
-        {
-            false
-        }
+        self.uses_x86()
     }
 
     #[cfg(all(feature = "metal", feature = "sme"))]

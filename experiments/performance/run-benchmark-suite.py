@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+from functools import lru_cache
 from hashlib import sha256
 import io
 import json
@@ -22,7 +23,7 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 LEGACY = runpy.run_path(str(HERE / "run-blas-comparison.py"))
-PROVIDERS = ("openblas", "portable", "native", "metal", "cuda", "blis", "faer", "mlx")
+PROVIDERS = ("openblas", "portable", "native", "avx2", "metal", "cuda", "blis", "faer", "mlx")
 SUITES = ("core", "intel", "dispatch", "workflow")
 TIERS = {"smoke": "small", "standard": "small", "extended": "medium", "exhaustive": "large"}
 WORKER_FIELDS = (
@@ -166,8 +167,10 @@ def provider_environment(provider, workers, paths):
 def supported(case, provider, args, paths, exports, faer_ids, native, gpu):
     level, name = case["level"], case["case"]
     broad = case["engine"] == "broad"
+    if provider == "avx2" and not x86_host():
+        return "AVX2 and FMA are unavailable"
     if provider == "native" and not native:
-        return "the host does not expose SME2 and FP64 ZA"
+        return "the host does not expose SME2 with FP64 ZA or x86 AVX2 with FMA"
     if provider in ("metal", "cuda"):
         if provider == "cuda" and "cuda" not in paths:
             return "CUDA requires a visible NVIDIA GPU, driver and cuBLAS"
@@ -206,11 +209,25 @@ def argv_for_engine(engine, args):
     return (["--all-sizes"] if args.all_sizes else []) if engine == "intel" else ["--tier", TIERS[args.tier]]
 
 
+@lru_cache(maxsize=1)
+def x86_host():
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    if sys.platform == "linux":
+        try:
+            with Path("/proc/cpuinfo").open() as cpuinfo:
+                flags = next((line.split() for line in cpuinfo if line.startswith("flags")), [])
+        except OSError:
+            return False
+        return "avx2" in flags and "fma" in flags
+    return False
+
+
 def hardware(args):
     is_mac = sys.platform == "darwin" and platform.machine() == "arm64"
     native = is_mac and all(info("sysctl", "-n", f"hw.optional.arm.FEAT_{name}") == "1"
                             for name in ("SME2", "SME_F64F64"))
-    return native, is_mac
+    return native or x86_host(), is_mac
 
 
 def selected_providers(args):
@@ -228,7 +245,7 @@ def prepare(args, out):
         raise ValueError("--baseline must be among the selected providers")
     native, gpu = hardware(args)
     features = ["openblas-bench", "ndarray"]
-    if native and set(providers) & {"native", "metal"}:
+    if native and gpu and set(providers) & {"native", "metal"}:
         features += ["sme2-gemm", "sme2-gemv"]
     if gpu and "metal" in providers:
         features.append("metal")
@@ -244,6 +261,9 @@ def prepare(args, out):
             continue
         target = "blas_compare" if engine == "intel" else "blas_suite"
         binary = binaries[engine] = build(target, features, out)
+        # Keep the portable binary free of x86 Level 1 runtime dispatch.
+        if native and not gpu and set(providers) & {"native", "avx2"}:
+            binaries[engine + "-x86"] = build(target, features + ["x86"], out)
         catalogs[engine] = load_catalog(binary, argv_for_engine(engine, args), engine)
     cases = select_cases(args, catalogs)
     for case in cases:
@@ -254,6 +274,10 @@ def prepare(args, out):
 
     paths = {}
     provenance = {}
+    if any(key.endswith("-x86") for key in binaries):
+        for provider in set(providers) & {"native", "avx2"}:
+            provenance[provider] = {"features": features + ["x86"],
+                                    "cpu_policy": "avx2" if provider == "avx2" else "auto"}
     if "cuda" in features:
         worker = next(iter(binaries.values()))
         if subprocess.run([str(worker), "--probe-cuda"], cwd=REPO).returncode == 0:
@@ -261,7 +285,7 @@ def prepare(args, out):
             provenance["cuda"] = {"compute": "FP32 pedantic",
                                   "devices": info("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader") if shutil.which("nvidia-smi") else "",
                                   "visible": os.environ.get("CUDA_VISIBLE_DEVICES")}
-    if set(providers) & {"openblas", "portable", "native", "metal", "cuda"}:
+    if set(providers) & {"openblas", "portable", "native", "avx2", "metal", "cuda"}:
         directory = LEGACY["resolve_openblas"](args)
         library = paths["openblas"] = LEGACY["shared_library"](directory).resolve(strict=True)
         if not LEGACY["usable_openblas"](directory, args.threads):
@@ -390,6 +414,9 @@ def run_worker(args, engine, provider, cases, path, binary, paths, order_seed):
                 old.rename(archive.with_name(archive.name + old.name.removeprefix(path.name)))
     ids.write_text(listing)
     env = provider_environment(provider, args.threads, paths)
+    env.pop("BLAS_COMPARE_X86", None)
+    if provider == "avx2":
+        env["BLAS_COMPARE_X86"] = "avx2"
     flags = argv_for_engine(engine, args)
     if provider == "faer":
         cmd = [str(binary), *flags, *(["--intel"] if engine == "intel" else []),
@@ -398,7 +425,7 @@ def run_worker(args, engine, provider, cases, path, binary, paths, order_seed):
         cmd = [str(paths["mlx"]), str(HERE / "benchmark-mlx.py")]
         env["MLX_ENABLE_TF32"] = "0"
     else:
-        cmd = [str(binary), *flags, "--backend", "openblas" if provider == "blis" else provider,
+        cmd = [str(binary), *flags, "--backend", {"blis": "openblas", "avx2": "native"}.get(provider, provider),
                "--order-seed", str(order_seed)]
         if engine == "broad":
             cmd += ["--timing", args.timing]
@@ -531,7 +558,7 @@ def execute(args, out, plan, binaries, paths):
     attempts = set()
     providers = plan["providers"]
     for engine, binary in binaries.items():
-        if engine in ("faer", "mlx"):
+        if engine not in ("broad", "intel"):
             continue
         relevant = [case for case in plan["cases"] if case["engine"] == engine
                     and any((case["case"], provider) in scheduled for provider in providers)]
@@ -554,7 +581,10 @@ def execute(args, out, plan, binaries, paths):
                         continue
                     path = block_dir / f"{engine}-{shard + 1:02}-{provider}"
                     print(f"Block {block}/{args.repeats} {provider} {engine} batch {shard + 1}: {len(active)} cases", flush=True)
-                    complete = run_worker(args, engine, provider, active, path, binaries.get(provider, binary),
+                    worker = binaries.get(provider, binary)
+                    if provider in ("native", "avx2"):
+                        worker = binaries.get(engine + "-x86", worker)
+                    complete = run_worker(args, engine, provider, active, path, worker,
                                           paths, (order_seed + shard) % 2**64)
                     for row in worker_rows(args, block, provider, active, path, complete):
                         attempts.add((block, row["case"], provider))

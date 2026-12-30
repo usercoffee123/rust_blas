@@ -181,11 +181,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+- Enable `x86` on x86-64 for runtime selection of AVX-512F or AVX2 with FMA.
+  `GemmWorkspace::new()` uses these kernels for eligible real and complex
+  FP32 and FP64 GEMM and GEMV. Contiguous dot products, scaled addition,
+  and real scaling also use runtime detection. See the [x86 guide](BACKENDS.md#x86-64)
+  for explicit selection and packed right operands.
 - Enable `sme` for eligible FP32 products, including some transpose, scaling,
   and padded layout cases. Enable `sme2-gemm` for eligible FP64 and complex
   products. Shapes outside the native kernels' supported ranges use portable Rust.
 - Enable `threading` and call `gemm.set_num_threads` with a
-  `NonZeroUsize` to set the worker limit for supported real GEMM paths.
+  `NonZeroUsize` to set the worker limit for supported GEMM paths.
   The default is one worker.
 - Use `GemmWorkspace::portable()` to skip native detection and stay on
   portable Rust. `GemmWorkspace::default()` also does this. The ordinary
@@ -383,7 +388,7 @@ OpenBLAS, BLIS, faer, and the supported Rust, CUDA and Metal paths. [Benchmark s
 | --- | --- | --- |
 | Vector operations and strides | [Vector traits](src/vector.rs), [strided views](src/strided.rs) | [Level 1](tests/level1.rs) |
 | Matrix views and shape checks | [Views](src/matrix.rs), [checked options](src/ops.rs) | [Matrix views](tests/matrix.rs), [convenience methods](tests/ergonomics.rs) |
-| Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [SME](backends/sme), [Metal](backends/metal), [CUDA](backends/cuda) | [Level 3](tests/level3.rs) |
+| Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [x86](backends/x86), [SME](backends/sme), [Metal](backends/metal), [CUDA](backends/cuda) | [Level 3](tests/level3.rs) |
 | Structured matrices | [Level 2 symmetric](src/level2/symmetric.rs), [Level 2 triangular](src/level2/triangular.rs), [Level 3 symmetric](src/level3/symmetric.rs), [rank updates](src/level3/rank_update.rs) | [Level 2](tests/level2.rs), [Level 3](tests/level3.rs) |
 | Solves and decompositions | [Dense API](src/linalg/dense.rs), [LU](src/lapack/lu.rs), [Cholesky](src/lapack/cholesky.rs), [LAPACK index](src/lapack.rs) | [Dense API](tests/linalg.rs), [LAPACK](tests/lapack.rs) |
 | Array layouts and packing | [ndarray adapter](src/ndarray_adapter.rs) | [Adapter tests](tests/ndarray_adapter.rs) |

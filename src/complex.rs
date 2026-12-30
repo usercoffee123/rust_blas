@@ -4,6 +4,10 @@ macro_rules! complex_type {
     ($name:ident, $real:ty) => {
         /// A complex scalar with public real and imaginary components.
         #[repr(C)]
+        #[cfg_attr(
+            all(feature = "x86", target_arch = "x86_64"),
+            derive(bytemuck::Pod, bytemuck::Zeroable)
+        )]
         #[derive(Debug, Clone, Copy, Default, PartialEq)]
         pub struct $name {
             /// Real component.
@@ -46,6 +50,40 @@ macro_rules! complex_level1 {
         pub(crate) mod $module {
             use super::$complex;
             use crate::{LengthMismatch, Strided, StridedMut};
+
+            #[inline]
+            fn dot_slice(x: &[$complex], y: &[$complex], conjugate: bool) -> $complex {
+                // In long FP32 reductions, bound the number of additions per
+                // lane and combine independent partial sums in double precision.
+                if size_of::<$real>() == 4 && x.len() > 4096 {
+                    let mut sum = [0f64; 2];
+                    for (a, b) in x.chunks(4096).zip(y.chunks(4096)) {
+                        let part = dot_block(a, b, conjugate);
+                        sum[0] += f64::from(part.re);
+                        sum[1] += f64::from(part.im);
+                    }
+                    return $complex::new(sum[0] as $real, sum[1] as $real);
+                }
+                dot_block(x, y, conjugate)
+            }
+
+            #[inline]
+            fn dot_block(x: &[$complex], y: &[$complex], conjugate: bool) -> $complex {
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                if let Some(cpu) = crate::backend::x86::vector_cpu(x) {
+                    let [re, im] = <$real as blas_rust_x86::Real>::complex_dot(
+                        cpu,
+                        bytemuck::cast_slice(x),
+                        bytemuck::cast_slice(y),
+                        conjugate,
+                    );
+                    // Preserve the per-term fallback on overflow and non-finite inputs.
+                    if re.is_finite() && im.is_finite() {
+                        return $complex::new(re, im);
+                    }
+                }
+                $dot(x, y, conjugate)
+            }
 
             #[inline]
             fn add_scaled_pair(alpha: $complex, x: &$complex, y: &mut $complex) {
@@ -133,7 +171,7 @@ macro_rules! complex_level1 {
                             return Ok($complex::new(sum as $real, 0.0));
                         }
                     }
-                    Ok($dot(self, other, true))
+                    Ok(dot_slice(self, other, true))
                 }
             }
 
@@ -142,7 +180,7 @@ macro_rules! complex_level1 {
                 #[inline]
                 fn dot_unconjugated(&self, other: &Self) -> Result<$complex, LengthMismatch> {
                     crate::check_lengths(self.len(), other.len())?;
-                    Ok($dot(self, other, false))
+                    Ok(dot_slice(self, other, false))
                 }
             }
 
@@ -219,6 +257,17 @@ macro_rules! complex_level1 {
                     let y = self;
                     crate::check_lengths(x.len(), y.len())?;
                     if alpha.re == 0.0 && alpha.im == 0.0 {
+                        return Ok(());
+                    }
+                    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                    if let Some(cpu) = crate::backend::x86::vector_cpu(x) {
+                        <$real as blas_rust_x86::Real>::complex_update(
+                            cpu,
+                            [alpha.re, alpha.im],
+                            bytemuck::cast_slice(x),
+                            bytemuck::cast_slice_mut(y),
+                            false,
+                        );
                         return Ok(());
                     }
                     if x.len() >= 64 {

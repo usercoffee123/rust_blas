@@ -74,7 +74,7 @@ pub(crate) fn product_buffer<T: MatrixScalar>(
 }
 
 #[inline]
-fn read<T: MatrixScalar>(a: &MatrixRef<'_, T>, op: Transpose, i: usize, j: usize) -> T {
+pub(crate) fn read<T: MatrixScalar>(a: &MatrixRef<'_, T>, op: Transpose, i: usize, j: usize) -> T {
     match op {
         Transpose::None => a[(i, j)],
         Transpose::Transpose => a[(j, i)],
@@ -83,7 +83,7 @@ fn read<T: MatrixScalar>(a: &MatrixRef<'_, T>, op: Transpose, i: usize, j: usize
 }
 
 #[inline]
-fn combine<T: MatrixScalar>(value: T, out: &mut T, beta: T) {
+pub(crate) fn combine<T: MatrixScalar>(value: T, out: &mut T, beta: T) {
     *out = if beta == T::zero() {
         value
     } else {

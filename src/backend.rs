@@ -17,6 +17,8 @@ pub(crate) mod metal;
 pub(crate) mod portable;
 #[cfg(feature = "sme")]
 pub(crate) mod sme;
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+pub mod x86;
 
 // The backend supplies row alignment and the CPU scheduler owns the workers.
 #[cfg(feature = "threading")]

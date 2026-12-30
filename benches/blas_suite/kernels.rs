@@ -3,7 +3,6 @@ use super::fixture_data::Data;
 #[cfg(any(feature = "metal", feature = "cuda"))]
 use super::GpuRhs;
 use super::{ffi, Backend, Context, Route, Runner};
-#[cfg(feature = "sme2-gemv")]
 use blas_rust::GemvBackend;
 use blas_rust::{
     level2, Complex32, Complex64, Diagonal, GemmOptions, GemvOptions, MatrixMut, MatrixRef,
@@ -267,17 +266,12 @@ trait Value: MatrixScalar + Copy + Debug {
     fn open_gbmv(case: &Case, a: &[Self], x: &[Self], y: &mut [Self]);
     fn open_syrk(case: &Case, a: &[Self], c: &mut [Self]);
 
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        let _ = (ctx, backend);
-        a.mul_vec_into_with(x, y, options).unwrap();
-        Route::Portable
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn pack_x86<'a>(
+        _: MatrixRef<'a, Self>,
+        _: Transpose,
+    ) -> Option<Box<dyn blas_rust::backend::KernelBackend + 'a>> {
+        None
     }
     fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a>;
     fn gpu(
@@ -453,28 +447,18 @@ impl Value for f32 {
     fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
         ctx.gpu.prepare_rhs(b)
     }
-    #[cfg(feature = "sme2-gemv")]
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        if backend == Backend::Portable {
-            a.mul_vec_into_with(x, y, options).unwrap();
-            Route::Portable
-        } else {
-            match a
-                .mul_vec_into_with_sme_f32(x, y, options, ctx.sme.as_ref())
-                .unwrap()
-            {
-                GemvBackend::Sme2 => Route::Sme,
-                GemvBackend::Portable | GemvBackend::Custom(_) => Route::Portable,
-            }
-        }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    fn pack_x86<'a>(
+        b: MatrixRef<'a, Self>,
+        op: Transpose,
+    ) -> Option<Box<dyn blas_rust::backend::KernelBackend + 'a>> {
+        Some(Box::new(blas_rust::backend::x86::PackedRhs::<f32>::new(
+            crate::x86::cpu()?,
+            b,
+            op,
+        )?))
     }
+
     #[cfg(any(feature = "metal", feature = "cuda"))]
     fn gpu(
         call: &Product<'_, Self>,
@@ -515,28 +499,6 @@ impl Value for f64 {
         |x: &f64| *x
     );
     cpu_gpu!();
-    #[cfg(feature = "sme2-gemv")]
-    fn cpu_gemv(
-        ctx: &Context,
-        backend: Backend,
-        a: MatrixRef<'_, Self>,
-        x: &[Self],
-        y: &mut [Self],
-        options: GemvOptions<Self>,
-    ) -> Route {
-        if backend == Backend::Portable {
-            a.mul_vec_into_with(x, y, options).unwrap();
-            Route::Portable
-        } else {
-            match a
-                .mul_vec_into_with_sme(x, y, options, ctx.sme.as_ref())
-                .unwrap()
-            {
-                GemvBackend::Sme2 => Route::Sme,
-                _ => Route::Portable,
-            }
-        }
-    }
 }
 macro_rules! complex {
     ($ty:ty,$p:ty,$gemm:path,$gemv:path,$gbmv:path,$syrk:path) => {
@@ -626,6 +588,18 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
     let setup = prepared
         .as_ref()
         .map_or(0., |_| start.elapsed().as_secs_f64() * 1e6);
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    let mut packed = if case.prepared && runner.options.backends.contains(&Backend::Native) {
+        V::pack_x86(bv, case.tb)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    let setup = if packed.is_some() {
+        start.elapsed().as_secs_f64() * 1e6
+    } else {
+        setup
+    };
     let (alpha, beta) = if case.accumulate {
         (V::one(), V::one())
     } else if case.scaled {
@@ -674,6 +648,18 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
                     V::open_gemm(&call, out);
                     Route::OpenBlas
                 }
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                Backend::Native if packed.is_some() => Route::cpu(
+                    ctx.native
+                        .mul_mat_into_using(
+                            packed.as_deref_mut().unwrap(),
+                            call.av,
+                            call.bv,
+                            call.output(out),
+                            options,
+                        )
+                        .unwrap(),
+                ),
                 Backend::Gpu => V::gpu(&call, ctx, out, prepared.as_ref()),
                 _ => call.cpu(ctx, mode, out),
             }
@@ -795,13 +781,36 @@ fn gemv<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
                 V::open_gemv(case, options, black_box(&a[i]), black_box(&x), out);
                 Route::OpenBlas
             } else if case.inc == 1 {
-                V::cpu_gemv(ctx, mode, black_box(views[i]), black_box(&x), out, options)
+                let ws = if mode == Backend::Portable {
+                    &mut ctx.portable
+                } else {
+                    &mut ctx.native
+                };
+                match ws
+                    .mul_vec_into_with(black_box(views[i]), black_box(&x), out, options)
+                    .unwrap()
+                {
+                    GemvBackend::Sme2 => Route::Sme,
+                    GemvBackend::Custom("avx512" | "avx2") => Route::X86,
+                    _ => Route::Portable,
+                }
             } else {
                 let x = Strided::new(&x, begin(x_len), case.inc, x_len).unwrap();
                 let y = StridedMut::new(out, begin(y_len), case.inc, y_len).unwrap();
-                level2::gemv_strided(options.op, options.alpha, views[i], x, options.beta, y)
-                    .unwrap();
-                Route::Portable
+                if level2::gemv_strided_dispatch(
+                    options.op,
+                    options.alpha,
+                    views[i],
+                    x,
+                    options.beta,
+                    y,
+                )
+                .unwrap()
+                {
+                    Route::X86
+                } else {
+                    Route::Portable
+                }
             }
         },
     );

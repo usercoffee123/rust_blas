@@ -31,12 +31,22 @@ continues to run the 21-case comparison and write the earlier formats.
 | --- | --- |
 | openblas | CBLAS and LAPACKE with an explicitly identified LP64 shared image. Set --openblas-dir to choose an existing build. |
 | portable | Portable Rust, using caller-visible layouts and scratch behavior. |
-| native | The Rust workspace with optional Apple SME/SME2. The actual route identifies portable fallbacks. |
+| native | The Rust workspace detects Apple SME/SME2 or Linux x86-64 AVX-512F and AVX2/FMA. The actual route identifies portable fallbacks. |
+| avx2 | Restricts the Linux x86-64 worker to AVX2/FMA, including on machines with AVX-512. |
 | cuda | NVIDIA cuBLAS FP32 GEMM and matching inference and weight reuse workflows. The worker probes the first visible device. Actual routes distinguish `cuda` from CPU fallback. |
 | metal | Rust FP32 candidate operations with the actual GPU or CPU route recorded. |
 | blis | A separate process loads the pinned BLIS CBLAS build with pthreads, or the image supplied through --blis-lib. Real and complex GEMM and selected CBLAS Level 1–3 routines are eligible. |
 | faer | Pinned faer in an isolated Rust worker for supported dense products, in-place Intel factorizations, and repeated solves. Nontrivial GEMM beta uses a timed scale followed by accumulation, and has its own route label. |
 | mlx | Full-precision FP32 inference workflows on Apple Silicon. Supply a Python environment with MLX and NumPy through --mlx-python. |
+
+On Linux x86-64, compare runtime dispatch with portable Rust and OpenBLAS using
+
+    ./scripts/benchmark --suite core --tier smoke --provider openblas \
+      --provider portable --provider avx2 --provider native
+
+The runner builds a separate worker without the x86 feature for portable
+measurements. This isolates Level 1 runtime dispatch as well as GEMM and GEMV.
+The plan records both worker hashes and the selected CPU policy.
 
 Provider support and memory-budget exclusions are visible in the plan.
 Reference-LAPACK stays available through the repository's differential tests.

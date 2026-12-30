@@ -423,13 +423,14 @@ fn factor_with_workspace<T: LapackReal>(
     let fp64 = std::mem::size_of::<T>() == std::mem::size_of::<f64>();
     let native = gemm.prefers_wide_f64_panels();
     #[cfg(feature = "threading")]
-    let transpose_projection = fp64 && !native && gemm.num_threads().get() > 1;
+    let transpose_projection = fp64 && (!native || gemm.uses_x86()) && gemm.num_threads().get() > 1;
     #[cfg(not(feature = "threading"))]
     let transpose_projection = false;
     let order = m.min(n);
     let compact_portable =
         transpose_projection && (1024..3072).contains(&order) && crate::backend::portable::NEON;
-    if fp64 && order >= 1024 && (native || compact_portable) {
+    let tall_x86 = m / 4 >= n && gemm.uses_x86();
+    if fp64 && (tall_x86 || (order >= 1024 && (native || compact_portable))) {
         let factored = if transpose_projection {
             factor_compact_blocks::<T, true>(a, tau, v, work, panels, gemm)
         } else {
@@ -531,11 +532,25 @@ fn factor_compact_blocks<T: LapackReal, const TRANSPOSE_PROJECTION: bool>(
     gemm: &mut GemmWorkspace,
 ) -> bool {
     let (m, n) = a.shape();
-    // Use the cache-blocked SME projection when the reduction is deep.
-    let block = if m.min(n) >= 3072 { 128 } else { 64 };
+    // Tall x86 panels benefit from contiguous reflector columns and a
+    // narrower block to reduce bandwidth spent on rank-one updates.
+    let tall_x86 = m / 4 >= n && gemm.uses_x86();
+    let block = if tall_x86 {
+        32
+    } else if m.min(n) >= 3072 && !(TRANSPOSE_PROJECTION && gemm.uses_x86()) {
+        128
+    } else {
+        64
+    };
     // With the transposed projection, give the row scheduler enough of
     // the trailing columns to distribute the work across the pool.
-    let trailing_cols = if TRANSPOSE_PROJECTION { 768 } else { 384 };
+    let trailing_cols = if TRANSPOSE_PROJECTION && gemm.uses_x86() {
+        1536
+    } else if TRANSPOSE_PROJECTION {
+        768
+    } else {
+        384
+    };
     let [vectors, transform, products] = panels;
     let scratch_cols = n.min(trailing_cols + block - 1);
     let Some((vectors_len, products_len)) = m
@@ -552,19 +567,22 @@ fn factor_compact_blocks<T: LapackReal, const TRANSPOSE_PROJECTION: bool>(
     }
 
     for start in (0..tau.len()).step_by(block) {
-        let end = start + block;
-        if end >= tau.len() || n - end < block {
+        let end = (start + block).min(tau.len());
+        if !tall_x86 && (end == tau.len() || n - end < block) {
             factor_panel(a, &mut tau[start..], start, n, v, work);
             break;
         }
         let (rows, cols) = (m - start, n - end);
         let scalars = &mut tau[start..end];
-        let mut input = subview(a, start, start, rows, block);
+        let mut input = subview(a, start, start, rows, end - start);
         let mut panel = pack_columns(&input, vectors).expect("allocated packed QR panel");
         for (j, scalar) in scalars.iter_mut().enumerate() {
             *scalar = factor_column(&mut panel, j, v);
         }
         unpack_columns(&mut input, panel.as_ref());
+        if cols == 0 {
+            break;
+        }
         // Reuse the packed columns as Vᵀ after writing back the factors.
         for (j, &scalar) in scalars.iter().enumerate() {
             let column = panel.row_mut(j);
@@ -614,7 +632,7 @@ fn factor_compact_blocks<T: LapackReal, const TRANSPOSE_PROJECTION: bool>(
             let mut projected = MatrixMut::new(projected, product_rows, product_cols).unwrap();
             let mut transformed = MatrixMut::new(transformed, product_rows, product_cols).unwrap();
 
-            // Apply C ← C − V(Tᵀ(VᵀC)). For a portable worker pool,
+            // Apply C ← C − V(Tᵀ(VᵀC)). For a row-partitioned worker pool,
             // store the projection as CᵀV so its row jobs split the
             // trailing columns. The transform then multiplies on the right.
             let (left, right, projection_op) = if TRANSPOSE_PROJECTION {
@@ -1014,4 +1032,31 @@ fn apply_one<T: LapackReal>(side: Side, v: &[T], t: T, mut c: MatrixMut<'_, T>, 
         Side::Right => (&*work, v),
     };
     ger(-t, x, y, c).expect("reflector GER shapes agree");
+}
+
+#[cfg(all(test, feature = "x86", target_arch = "x86_64"))]
+#[test]
+fn tall_least_squares_handles_padded_and_partial_compact_panels() {
+    for n in [128, 129, 133] {
+        let m = 4 * n + 3;
+        let stride = n + 3;
+        let mut a = vec![99.; m * stride];
+        let mut b = vec![0.; m];
+        for (i, row) in a.chunks_exact_mut(stride).enumerate() {
+            for (j, value) in row[..n].iter_mut().enumerate() {
+                *value = f64::from(i == j) + ((19 * i + 13 * j) % 17) as f64 / 256.;
+                b[i] += *value * (j % 7) as f64;
+            }
+        }
+        gels(
+            Transpose::None,
+            MatrixMut::with_stride(&mut a, m, n, stride).unwrap(),
+            MatrixMut::new(&mut b, m, 1).unwrap(),
+        )
+        .unwrap();
+        for (j, &x) in b[..n].iter().enumerate() {
+            assert!((x - (j % 7) as f64).abs() < 1e-10);
+        }
+        assert!(a.chunks_exact(stride).all(|row| row[n..] == [99.; 3]));
+    }
 }

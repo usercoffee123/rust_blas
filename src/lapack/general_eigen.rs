@@ -6,9 +6,7 @@ use super::{
     symmetric_eigen::{finite_hypot, rotate_complex64},
     LapackError, LapackScalar,
 };
-use crate::{
-    level2::gemv, level3::gemm, Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Vector,
-};
+use crate::{Complex32, Complex64, MatrixMut, MatrixRef, Side, Transpose, Vector};
 
 mod pencil;
 use pencil::{pencil, reveal_infinite, Shift};
@@ -355,16 +353,17 @@ fn write(a: &mut [C], n: usize) -> MatrixMut<'_, C> {
 
 fn product(a: &[C], b: &[C], n: usize) -> Result<Vec<C>, LapackError> {
     let mut c = filled_workspace(square_len(n)?, ZERO)?;
-    gemm(
+    let mut workspace = super::default_gemm_workspace();
+    let mut blocks = super::BlockGemm::new(Some(&mut workspace));
+    blocks.multiply(
         ONE,
         read(a, n),
-        Transpose::None,
         read(b, n),
         Transpose::None,
         ZERO,
         write(&mut c, n),
-    )
-    .expect("square product dimensions agree");
+    );
+    super::report_block_backend(&blocks);
     Ok(c)
 }
 
@@ -412,18 +411,55 @@ fn rotation(a: C, b: C) -> (f64, C) {
     (abs_a / length, phase * divide_real(b.conj(), length))
 }
 
-fn left_rotate(a: &mut [C], n: usize, p: usize, first_col: usize, c: f64, s: C) {
+fn left_rotate(a: &mut [C], n: usize, p: usize, first_col: usize, end: usize, c: f64, s: C) {
     let (head, tail) = a.split_at_mut((p + 1) * n);
-    let upper = &mut head[p * n + first_col..];
-    let lower = &mut tail[first_col..n];
+    let upper = &mut head[p * n + first_col..p * n + end];
+    let lower = &mut tail[first_col..end];
     rotate_complex64(c, -s.conj(), upper, lower);
 }
 
-fn right_rotate(a: &mut [C], n: usize, p: usize, rows: usize, c: f64, s: C) {
-    for row in a[..rows * n].chunks_exact_mut(n) {
-        let (x, y) = (row[p], row[p + 1]);
-        row[p] = scale_real(x, c) + y * s.conj();
-        row[p + 1] = scale_real(y, c) - x * s;
+#[inline]
+fn rotate_pair(row: &mut [C], p: usize, c: f64, s: C) {
+    let (x, y) = (row[p], row[p + 1]);
+    row[p] = scale_real(x, c) + y * s.conj();
+    row[p + 1] = scale_real(y, c) - x * s;
+}
+
+// Each row depends on its preceding rotation. Process four independent
+// rows together to overlap those chains while reusing the rotation data.
+fn finish_rotations(a: &mut [C], n: usize, first: usize, low: usize, rotations: &[(f64, C)]) {
+    let bottom = rotations.len();
+    let mut r = first;
+    while bottom - r >= 4 {
+        let start = (r + 4).max(low);
+        let (a0, rest) = a[r * n..(r + 4) * n].split_at_mut(n);
+        let (a1, rest) = rest.split_at_mut(n);
+        let (a2, a3) = rest.split_at_mut(n);
+        let mut rows = [a0, a1, a2, a3];
+        for (i, row) in rows.iter_mut().enumerate() {
+            let from = (r + i + 1).max(low);
+            for (p, &(c, s)) in (from..).zip(&rotations[from..start]) {
+                rotate_pair(row, p, c, s);
+            }
+        }
+        let mut carry = std::array::from_fn::<_, 4, _>(|i| rows[i][start]);
+        for (p, &(c, s)) in (start..).zip(&rotations[start..]) {
+            for (row, x) in rows.iter_mut().zip(&mut carry) {
+                let y = row[p + 1];
+                row[p] = scale_real(*x, c) + y * s.conj();
+                *x = scale_real(y, c) - *x * s;
+            }
+        }
+        for (row, x) in rows.into_iter().zip(carry) {
+            row[bottom] = x;
+        }
+        r += 4;
+    }
+    for i in r..bottom {
+        let start = (i + 1).max(low);
+        for (p, &(c, s)) in (start..).zip(&rotations[start..]) {
+            rotate_pair(&mut a[i * n..(i + 1) * n], p, c, s);
+        }
     }
 }
 
@@ -504,6 +540,7 @@ fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>)
     let basis = want_vectors.then(|| write(&mut basis_t, n));
     reduce_to_hessenberg(write(&mut a, n), basis)?;
 
+    let mut rotations = filled_workspace(n, (0., ZERO))?;
     let mut high = n;
     let mut iterations = 0;
     while high > 1 {
@@ -529,6 +566,10 @@ fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>)
             let step = magnitude(a[bottom * n + bottom - 1]);
             shift = a[bottom * n + bottom] + C::new(0.75 * step, 0.5 * step);
         }
+        // Below the cache crossover the immediate updates are cheaper.
+        // Deflated blocks have no effect on a values-only result.
+        let first = if want_vectors { 0 } else { low };
+        let defer = high - first > 160;
         for p in low..bottom {
             let (first_col, x, y) = if p == low {
                 (low, a[low * n + low] - shift, a[(low + 1) * n + low])
@@ -536,14 +577,30 @@ fn schur(mut a: Vec<C>, n: usize, want_vectors: bool) -> Result<(Vec<C>, Vec<C>)
                 (p - 1, a[p * n + p - 1], a[(p + 1) * n + p - 1])
             };
             let (c, s) = rotation(x, y);
-            left_rotate(&mut a, n, p, first_col, c, s);
+            left_rotate(
+                &mut a,
+                n,
+                p,
+                first_col,
+                if want_vectors { n } else { high },
+                c,
+                s,
+            );
             if p != low {
                 a[(p + 1) * n + p - 1] = ZERO;
             }
-            right_rotate(&mut a, n, p, (p + 3).min(high), c, s);
+            // The next bulge only depends on rows p through p+2.
+            let start = if defer { p } else { first };
+            for row in a[start * n..(p + 3).min(high) * n].chunks_exact_mut(n) {
+                rotate_pair(row, p, c, s);
+            }
+            rotations[p] = (c, s);
             if want_vectors {
                 rotate_basis_columns(&mut basis_t, n, p, c, s);
             }
+        }
+        if defer {
+            finish_rotations(&mut a, n, first, low, &rotations[..bottom]);
         }
     }
     if want_vectors {
@@ -644,7 +701,7 @@ fn eigenvectors(
 fn backsolve(form: &[C], basis: &[C], n: usize, left: bool) -> Result<Vec<C>, LapackError> {
     let mut result = filled_workspace(square_len(n)?, ZERO)?;
     let mut x = filled_workspace(n, ZERO)?;
-    let mut rotated = filled_workspace(n, ZERO)?;
+
     for j in 0..n {
         x.fill(ZERO);
         x[j] = ONE;
@@ -678,13 +735,12 @@ fn backsolve(form: &[C], basis: &[C], n: usize, left: bool) -> Result<Vec<C>, La
             x[i] = -sum / d;
         }
         normalize(&mut x)?;
-        gemv(Transpose::None, ONE, read(basis, n), &x, ZERO, &mut rotated)
-            .expect("eigenvector transformation dimensions agree");
-        normalize(&mut rotated)?;
-        for (i, &value) in rotated.iter().enumerate() {
+        for (i, &value) in x.iter().enumerate() {
             result[i * n + j] = value;
         }
     }
+    let mut result = product(basis, &result, n)?;
+    normalize_columns(&mut result, n)?;
     Ok(result)
 }
 

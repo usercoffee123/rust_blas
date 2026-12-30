@@ -20,18 +20,15 @@ done
 cp -R "$repo/tests/ndarray-downstream/src" "$scratch/consumer/"
 cp "$repo/tests/ndarray-downstream/Cargo.lock" "$scratch/consumer/"
 root_archive=("$scratch/sources/"blas-rust-[0-9]*)
-metal_archive=("$scratch/sources/"blas-rust-metal-[0-9]*)
-cuda_archive=("$scratch/sources/"blas-rust-cuda-[0-9]*)
-sme_archive=("$scratch/sources/"blas-rust-sme-[0-9]*)
 sed "s|path = \"../..\"|path = \"../sources/${root_archive[0]##*/}\"|" \
   "$repo/tests/ndarray-downstream/Cargo.toml" > "$scratch/consumer/Cargo.toml"
-cat >> "$scratch/consumer/Cargo.toml" <<MANIFEST
-
-[patch.crates-io]
-blas-rust-cuda = { path = "../sources/${cuda_archive[0]##*/}" }
-blas-rust-metal = { path = "../sources/${metal_archive[0]##*/}" }
-blas-rust-sme = { path = "../sources/${sme_archive[0]##*/}" }
-MANIFEST
+{
+  printf '\n[patch.crates-io]\n'
+  for archive in "$scratch/sources/"blas-rust-*-*; do
+    name=${archive##*/}
+    printf '%s = { path = "../sources/%s" }\n' "${name%-*}" "$name"
+  done
+} >> "$scratch/consumer/Cargo.toml"
 
 # Resolve the extracted sources before checking that the consumer builds locked.
 cargo metadata --format-version 1 --manifest-path "$scratch/consumer/Cargo.toml" >/dev/null

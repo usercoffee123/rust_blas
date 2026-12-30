@@ -199,19 +199,90 @@ pub(crate) fn gemv_checked<T: MatrixScalar>(
 
 /// Strided version of [`gemv`] for checked positive or negative vector strides.
 ///
-/// Matrix storage is still row-major, and no temporary vector is allocated.
+/// Matrix storage is still row-major. The x86 path may pack vectors on the stack.
 pub fn gemv_strided<T: MatrixScalar>(
     trans: Transpose,
     alpha: T,
     a: MatrixRef<'_, T>,
     x: Strided<'_, T>,
     beta: T,
-    mut y: StridedMut<'_, T>,
+    y: StridedMut<'_, T>,
 ) -> Result<()> {
+    gemv_strided_impl(trans, alpha, a, x, beta, y).map(|_| ())
+}
+
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+const GEMV_SCRATCH: usize = 2048;
+
+// Keep the fixed-size scratch off the stack of small and scalar calls.
+#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+#[inline(never)]
+fn packed_gemv<T: MatrixScalar>(
+    cpu: crate::backend::x86::Cpu,
+    options: GemvOptions<T>,
+    a: MatrixRef<'_, T>,
+    x: &Strided<'_, T>,
+    y: &mut StridedMut<'_, T>,
+) -> bool {
+    let mut scratch = [T::zero(); GEMV_SCRATCH];
+    let (input, rest) = scratch.split_at_mut(x.len());
+    let output = &mut rest[..y.len()];
+    for (dst, src) in input.iter_mut().zip(x.iter()) {
+        *dst = *src;
+    }
+    if options.beta != T::zero() {
+        for (dst, src) in output.iter_mut().zip(y.iter_mut()) {
+            *dst = *src;
+        }
+    }
+    let mut backend = crate::backend::x86::X86::new(cpu);
+    if !crate::backend::try_gemv(&mut backend, a, input, output, options) {
+        return false;
+    }
+    for (dst, src) in y.iter_mut().zip(output) {
+        *dst = *src;
+    }
+    true
+}
+
+#[cfg(feature = "openblas-bench")]
+#[doc(hidden)]
+pub fn gemv_strided_dispatch<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: Strided<'_, T>,
+    beta: T,
+    y: StridedMut<'_, T>,
+) -> Result<bool> {
+    gemv_strided_impl(trans, alpha, a, x, beta, y)
+}
+
+fn gemv_strided_impl<T: MatrixScalar>(
+    trans: Transpose,
+    alpha: T,
+    a: MatrixRef<'_, T>,
+    x: Strided<'_, T>,
+    beta: T,
+    mut y: StridedMut<'_, T>,
+) -> Result<bool> {
     let (rows, cols) = a.op_shape(trans);
     lengths(x.len(), y.len(), cols, rows)?;
     if rows == 0 || cols == 0 {
-        return Ok(());
+        return Ok(false);
+    }
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    if alpha != T::zero() && rows >= 16 && cols >= 16 && rows.saturating_add(cols) <= GEMV_SCRATCH {
+        if let Some(cpu) = crate::backend::x86::detect() {
+            let options = GemvOptions {
+                op: trans,
+                alpha,
+                beta,
+            };
+            if packed_gemv(cpu, options, a, &x, &mut y) {
+                return Ok(true);
+            }
+        }
     }
     if alpha == T::zero() || transposed(trans) {
         if beta != T::one() {
@@ -224,7 +295,7 @@ pub fn gemv_strided<T: MatrixScalar>(
             }
         }
         if alpha == T::zero() {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -244,7 +315,7 @@ pub fn gemv_strided<T: MatrixScalar>(
             update_y(yi, alpha * sum, beta);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// General banded counterpart of [`gemv`].

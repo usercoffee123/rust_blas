@@ -11,7 +11,7 @@ autobenches = false
 include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md", "BACKENDS.md"]
 
 [workspace]
-members = ["backends/cuda", "backends/metal", "backends/sme"]
+members = ["backends/cuda", "backends/metal", "backends/sme", "backends/x86"]
 default-members = ["."]
 resolver = "2"
 
@@ -31,9 +31,14 @@ blas-rust-metal = { version = "0.1.0", path = "backends/metal", optional = true 
 blas-rust-cuda = { version = "0.1.0", path = "backends/cuda", optional = true }
 faer = { version = "=0.24.4", default-features = false, features = ["std", "rayon", "linalg"], optional = true }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
+blas-rust-x86 = { version = "0.1.0", path = "backends/x86", optional = true }
+
 [features]
+x86 = ["dep:blas-rust-x86", "dep:bytemuck"]
 ndarray = ["dep:ndarray"]
-threading = ["dep:rayon", "blas-rust-sme?/threading"]
+threading = ["dep:rayon", "blas-rust-sme?/threading", "blas-rust-x86?/threading"]
 sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]

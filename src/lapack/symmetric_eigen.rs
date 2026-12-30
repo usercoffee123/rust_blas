@@ -1,4 +1,7 @@
-//! Symmetric and Hermitian eigenproblems using scaled Jacobi rotations.
+//! Symmetric and Hermitian eigenproblems using Jacobi rotations or Householder reduction.
+
+mod tridiagonal;
+pub(super) use tridiagonal::tridiagonal_ql;
 
 use super::{resize_workspace, LapackError, LapackReal};
 use crate::{rotation, Complex32, Complex64, MatrixMut, MatrixScalar, Triangle};
@@ -190,7 +193,7 @@ pub(crate) fn heev_with_workspace<T: HermitianEigenScalar>(
     if a.cols() != n || values.len() != n {
         return Err(LapackError::ShapeMismatch);
     }
-    let (magnitude, diagonal) = input_scale(&a, triangle)?;
+    let (magnitude, diagonal, dense_real) = input_scale(&a, triangle)?;
     if job == Eigenvectors::Compute {
         let len = n.checked_mul(n).ok_or(LapackError::WorkspaceAllocation)?;
         resize_workspace(vectors, len, T::zero())?;
@@ -226,13 +229,17 @@ pub(crate) fn heev_with_workspace<T: HermitianEigenScalar>(
     match triangle {
         Triangle::Lower => {
             normalize::<T, true>(&mut a, scale);
-            if !diagonal {
+            if dense_real {
+                tridiagonal::solve::<T, true>(&mut a, vectors)?;
+            } else if !diagonal {
                 jacobi::<T, true>(&mut a, vectors)?;
             }
         }
         Triangle::Upper => {
             normalize::<T, false>(&mut a, scale);
-            if !diagonal {
+            if dense_real {
+                tridiagonal::solve::<T, false>(&mut a, vectors)?;
+            } else if !diagonal {
                 jacobi::<T, false>(&mut a, vectors)?;
             }
         }
@@ -266,9 +273,12 @@ pub(crate) fn heev_with_workspace<T: HermitianEigenScalar>(
 fn input_scale<T: HermitianEigenScalar>(
     a: &MatrixMut<'_, T>,
     triangle: Triangle,
-) -> Result<(f64, bool), LapackError> {
+) -> Result<(f64, bool, bool), LapackError> {
     let mut largest = 0.0_f64;
+    let mut significant = 0;
     let mut diagonal = true;
+    let epsilon: f64 = T::Real::epsilon().into();
+    let mut real = true;
     for i in 0..a.rows() {
         let diag: f64 = a[(i, i)].real().into();
         if !diag.is_finite() {
@@ -288,9 +298,14 @@ fn input_scale<T: HermitianEigenScalar>(
             let component = re.abs().max(im.abs());
             largest = largest.max(component);
             diagonal &= component == 0.;
+            significant += usize::from(component > epsilon * diag.abs());
+            real &= im == 0.;
         }
     }
-    Ok((largest, diagonal))
+    // Sparse matrices often need very few Jacobi rotations. Dense real
+    // problems benefit from reducing the iteration to a tridiagonal one.
+    let dense_real = real && a.rows() >= 64 && significant > a.rows() * (a.rows() / 16);
+    Ok((largest, diagonal, dense_real))
 }
 
 fn normalize<T: HermitianEigenScalar, const LOWER: bool>(a: &mut MatrixMut<'_, T>, scale: f64) {

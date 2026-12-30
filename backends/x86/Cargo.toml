@@ -1,0 +1,13 @@
+[package]
+name = "blas-rust-x86"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime-checked x86-64 SIMD kernels for blas-rust"
+license-file.workspace = true
+publish = false
+
+[features]
+threading = ["dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }

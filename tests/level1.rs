@@ -916,3 +916,18 @@ fn modified_givens_returns_zero_for_nonfinite_inputs() {
     check!(f32);
     check!(f64);
 }
+
+#[test]
+fn long_complex_dots_retain_small_terms_between_large_opposites() {
+    let n = 131073;
+    let mut x = vec![Complex32::default(); n];
+    x[0] = Complex32::new(1e9, -1e9);
+    x[n - 1] = -x[0];
+    x[65536..98304].fill(Complex32::new(1., -1.));
+    let y = vec![Complex32::new(1., 0.); n];
+    assert_eq!(
+        x.dot_unconjugated(&y).unwrap(),
+        Complex32::new(32768., -32768.)
+    );
+    assert_eq!(x.dot(&y).unwrap(), Complex32::new(32768., 32768.));
+}

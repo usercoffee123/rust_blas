@@ -54,7 +54,10 @@ impl Backend {
     fn compiled(self) -> bool {
         match self {
             Self::OpenBlas | Self::Portable => true,
-            Self::Native => cfg!(feature = "sme"),
+            Self::Native => cfg!(any(
+                feature = "sme",
+                all(feature = "x86", target_arch = "x86_64")
+            )),
             Self::Gpu => cfg!(any(feature = "metal", feature = "cuda")),
         }
     }
@@ -66,6 +69,7 @@ enum Route {
     OpenBlas = 1,
     Portable = 2,
     Sme = 4,
+    X86 = 128,
     #[cfg(any(feature = "metal", feature = "cuda"))]
     Gpu = 8,
     Lapacke = 16,
@@ -79,8 +83,10 @@ impl Route {
             1 => "openblas",
             2 => "portable",
             4 => "sme",
+            128 => x86_name(),
             8 => gpu::ROUTE,
             16 => "openblas-lapacke",
+            32 if cfg!(all(feature = "x86", target_arch = "x86_64")) => "portable+x86",
             32 => "portable+sme",
             _ => "mixed",
         }
@@ -88,18 +94,21 @@ impl Route {
     fn cpu(backend: GemmBackend) -> Self {
         match backend {
             GemmBackend::Sme => Self::Sme,
+            GemmBackend::Custom("avx2" | "avx512") => Self::X86,
             _ => Self::Portable,
         }
     }
 }
+
+#[path = "../support/x86.rs"]
+mod x86;
+use x86::x86_name;
 
 struct Context {
     portable: GemmWorkspace,
     native: GemmWorkspace,
     #[cfg(any(feature = "metal", feature = "cuda"))]
     gpu: GpuWorkspace,
-    #[cfg(feature = "sme2-gemv")]
-    sme: Option<blas_rust::sme::Sme>,
 }
 
 struct Options {
@@ -493,7 +502,12 @@ impl Runner {
             work: case.work,
             unit: case.unit,
         };
-        let preparations = [0., 0., 0., setup_us];
+        let preparations =
+            if cfg!(all(feature = "x86", target_arch = "x86_64")) && modes == &[Backend::Native] {
+                [0., 0., setup_us, 0.]
+            } else {
+                [0., 0., 0., setup_us]
+            };
         if copy && self.options.timing == Timing::Routine {
             // Reset a bounded pool of destinations before timing a batch.
             // This keeps per-call timer overhead out of small BLAS samples.
@@ -1020,10 +1034,12 @@ fn main() -> std::process::ExitCode {
         native,
         #[cfg(any(feature = "metal", feature = "cuda"))]
         gpu: GpuWorkspace::new(),
-        #[cfg(feature = "sme2-gemv")]
-        sme: blas_rust::sme::Sme::detect(),
     };
-    #[cfg(feature = "sme")]
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    if options.backends.contains(&Backend::Native) {
+        assert_ne!(x86_name(), "unavailable");
+    }
+    #[cfg(all(feature = "sme", not(all(feature = "x86", target_arch = "x86_64"))))]
     if options.backends.contains(&Backend::Native) {
         assert!(
             blas_rust::sme::Sme::detect().is_some(),

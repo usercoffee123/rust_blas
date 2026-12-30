@@ -1,5 +1,56 @@
 # BLAS and LAPACK benchmark progress
 
+## Linux x86-64 tuning on AMD EPYC 9554
+
+The pre-tuning test runs passed 193 default debug tests, 260 combined debug tests, 332 all-feature release workspace tests and 33 Python benchmark tests. Counts overlap across configurations. The [local logs](target/verified/) include the baseline results.
+
+The benchmark compares portable Rust, AVX2, native dispatch and OpenBLAS with one round and a 5 ms sample floor. The 1,404 core, dispatch and workflow cases use one thread. The 21 full Intel cases use six threads. The runs overlap on distinct cores and share the host CPU quota. Treat small differences as provisional.
+
+### Results after tuning
+
+Native Rust beat OpenBLAS on **109 of 152 selected cases**, up from **23**. Rust improved its own median latency on 141 cases. The median of the per-case Rust speedups was **1.52×**. With a stricter 5% margin the OpenBLAS win count rose from 20 to 89.
+
+The full baseline had 530 wins against OpenBLAS in 1,401 valid single-thread comparisons and 4 wins in 21 six-thread comparisons. All 4,212 single-thread Rust measurements and all 84 six-thread measurements passed validation. OpenBLAS 0.3.26 with system LAPACKE failed the 32-element DSDOT and both complex ROTG checks. These rows have no speedup. The complete baseline ran alongside other work, including compilation.
+
+The follow-up selected workloads with large gaps and related cases to check for regressions. It ran the original and revised native workers separately on CPU 80 with the same OpenBLAS library, three independent blocks per build, two rounds and a 15 ms sample floor. All 1,824 measurements passed validation. The win count uses a median paired OpenBLAS-to-Rust latency ratio above one. The table shows medians across cases. These results apply to the selected workloads. The entire catalog has only been measured on the original build.
+
+| Workload | Cases | Wins before | Wins after | Rust speedup over original | Tuned Rust speedup over OpenBLAS |
+|---|---:|---:|---:|---:|---:|
+| Cholesky | 24 | 5 | 20 | 1.81× | 1.59× |
+| Complex GEMM | 1 | 0 | 0 | 1.02× | 0.99× |
+| Complex GEMV | 14 | 2 | 6 | 1.10× | 0.90× |
+| Complex SVD | 14 | 0 | 12 | 7.91× | 1.54× |
+| Complex eigenvalues | 4 | 0 | 0 | 1.46× | 0.79× |
+| LU | 6 | 0 | 2 | 1.53× | 0.92× |
+| QR and related workflows | 16 | 5 | 11 | 1.43× | 1.12× |
+| Real GEMV | 65 | 11 | 55 | 1.38× | 1.07× |
+| Strided GEMV | 8 | 0 | 3 | 6.89× | 0.98× |
+| All selected cases | 152 | 23 | 109 | 1.52× | 1.07× |
+
+### Changes and remaining gaps
+
+- Real GEMV processes four rows per group. Complex transposed GEMV reuses the destination across four rows. Strided GEMV gathers and scatters through bounded stack storage. Negative strides, padded matrices, tails and cancellation at extreme magnitudes have regression coverage.
+- Complex SVD uses a guarded Hermitian Gram reduction for well-conditioned inputs and retains Jacobi for difficult spectra. The 192×96 double-complex values-only case fell from 26.70 ms to 0.91 ms. OpenBLAS took 1.21 ms.
+- The x86 Cholesky solve streams the lower factor for contiguous FP64 right-hand sides of width 8, 16, 32, 64 or 128. The repeated 2048×2048 solve with eight columns and 32 uses fell from 403.14 ms to 139.62 ms. OpenBLAS took 210.87 ms.
+- Tall FP64 QR uses compact 32-column panels. The 8192×256 least-squares workflow with eight right-hand sides fell from 139.37 ms to 61.63 ms. OpenBLAS took 71.57 ms.
+- LU reuses a workspace for both triangular solves on large multi-column inputs. Complex Schur iterations apply deferred rotations across four independent rows. The 512×512 eigenvector case improved from 1,178 ms to 816 ms but still trails OpenBLAS at 471 ms.
+- An isolated rerun put 2048² complex GEMM within 1% of OpenBLAS. Two rotating 1024² FP64 GEMV cases regressed against the original Rust worker. Five longer repeats confirmed increases from 163 to 195 µs and 179 to 257 µs. Both still beat OpenBLAS in the longer run. The same kernel improved the larger 2048² and 4096² cases. No dispatch rule depends on benchmark buffer rotation.
+- Six-thread LU and Cholesky factorization, complex eigenvectors and narrow LU solves remain priorities. The selected follow-up measures single-thread work.
+
+### Verification and evidence
+
+Release tests passed in all three configurations with 198 default, 288 combined and 344 all-feature workspace tests. All 33 Python benchmark tests, workspace formatting, strict x86 backend Clippy and the whitespace check passed. The formatting check required a line-wrap change in the SME backend. The test counts overlap.
+
+Local artifacts include the [baseline](target/verified/broad/report/report.md), [six-thread measurements](target/verified/intel/report/report.md), [original worker](target/verified/repeat/report/report.md), [tuned worker](target/verified/tuned/report/report.md), [case selection](target/verified/selected.txt) and [comparison CSV](target/verified/comparison.csv).
+
+### Activity log
+
+- 2026-12-30 18:42 UTC — Ranked initial losses against OpenBLAS. Work is underway on matrix-vector products, complex SVD and repeated Cholesky solves. Broad has 3,527 validated measurements out of 3,528 recorded across a planned 1,404 cases. Intel has 16 validated measurements out of 16 recorded across a planned 21 cases.
+- 2026-12-30 18:47 UTC — The first tuning pass validated all 154 measurements in 77 selected cases. Reproduced an OpenBLAS precision loss on dsdot independently. Added a regression test for subnormal complex SVD inputs. Testing wider Cholesky solves, complex transpose GEMV and tall QR next. Broad has 5,373 validated measurements out of 5,376 recorded across a planned 1,404 cases. Intel has 55 validated measurements out of 55 recorded across a planned 21 cases.
+- 2026-12-30 18:52 UTC — The updated release workspace passed all 344 tests with every feature enabled. The combined release run passed 288 and the default run passed 198. Fixed edge cases in complex SVD and transposed GEMV. The single-thread baseline has three invalid OpenBLAS results and no invalid Rust results. The next comparison covers 152 selected cases with three independent repeats. Broad has 5,613 validated measurements out of 5,616 recorded across a planned 1,404 cases. Intel has 84 validated measurements out of 84 recorded across a planned 21 cases. Repeat has 72 validated measurements out of 72 recorded across a planned 152 cases.
+- 2026-12-30 18:57 UTC — Finished all 21 six-thread cases with 84 successful validations. Native Rust beat portable in 21 cases and OpenBLAS in four before tuning. Comparing the original and revised kernels on an isolated core for 152 selected cases using three repeats. Both runs use the same OpenBLAS build and numerical thresholds. Broad has 5,613 validated measurements out of 5,616 recorded across a planned 1,404 cases. Intel has 84 validated measurements out of 84 recorded across a planned 21 cases. Tuned has 912 validated measurements out of 912 recorded across a planned 152 cases. Repeat has 912 validated measurements out of 912 recorded across a planned 152 cases.
+- 2026-12-30 18:58 UTC — Finished the comparison and checked the two rotating GEMV regressions with five longer repeats. Final measurements and remaining losses are summarized above.
+
 ## Integrated M4 tuning
 
 The merge set includes SME DGEMM edge reuse, SME LU tile traversal, portable LU SIMD, lower Cholesky tuning, and threaded portable QR. The native lower Cholesky path uses recursive diagonal panels from order 3,072.

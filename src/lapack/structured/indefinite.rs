@@ -2,7 +2,7 @@
 
 use super::{subtract_row, swap_rows};
 use crate::{
-    lapack::{check_pivot_length, LapackError, LapackReal, LapackScalar},
+    lapack::{check_pivot_length, resize_workspace, LapackError, LapackReal, LapackScalar},
     MatrixMut, MatrixRef, Triangle,
 };
 
@@ -316,6 +316,12 @@ where
         return Err(LapackError::ShapeMismatch);
     }
     check_pivot_length(n, pivots.len())?;
+    // Copy pivot columns once so every trailing row update reads contiguous
+    // slices. Keep the two columns separate for 2-by-2 pivots.
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    resize_workspace(&mut x, n, T::zero())?;
+    resize_workspace(&mut y, n, T::zero())?;
     let order = Order {
         n,
         triangle,
@@ -338,13 +344,13 @@ where
             if diagonal == T::zero() {
                 first_zero.get_or_insert(order.index(k));
             } else {
-                update_single(order, &mut a, k, diagonal);
+                update_single(order, &mut a, k, diagonal, &mut x);
             }
         } else {
             pivots[order.index(k)] = SymmetricPivot::Pair(output_pivot);
             pivots[order.index(k + 1)] = SymmetricPivot::Pair(output_pivot);
             if let Some(pair) = Pair::from_factor(order, a.as_ref(), k) {
-                update_pair(order, &mut a, k, pair);
+                update_pair(order, &mut a, k, pair, &mut x, &mut y);
             } else {
                 first_zero.get_or_insert(order.index(k));
             }
@@ -357,37 +363,82 @@ where
     }
 }
 
-fn update_single<T: LapackScalar>(order: Order, a: &mut MatrixMut<'_, T>, k: usize, diagonal: T) {
-    // Visit rows from the end so earlier rows still contain the unscaled
-    // column entries when updating the selected triangle.
-    for i in (k + 1..order.n).rev() {
-        let factor = order.stored(a.as_ref(), i, k) / diagonal;
-        for j in k + 1..=i {
-            let current = order.stored(a.as_ref(), i, j);
-            let entry = order.stored(a.as_ref(), j, k);
-            order.set(a, i, j, current - factor * order.conj(entry));
+impl Order {
+    fn trailing_row(self, first: usize, i: usize) -> std::ops::Range<usize> {
+        match self.triangle {
+            Triangle::Lower => first..i + 1,
+            Triangle::Upper => self.index(i)..self.n - first,
         }
-        order.set(a, i, k, factor);
+    }
+
+    fn copy_column<T: LapackScalar>(
+        self,
+        a: MatrixRef<'_, T>,
+        k: usize,
+        first: usize,
+        out: &mut [T],
+    ) {
+        for j in first..self.n {
+            out[self.index(j)] = self.conj(self.stored(a, j, k));
+        }
+    }
+
+    fn real_diagonal<T: LapackScalar>(self, row: &mut [T], i: usize) {
+        if self.adjoint {
+            row[i] = T::from_real(row[i].real());
+        }
     }
 }
 
-fn update_pair<T: LapackScalar>(order: Order, a: &mut MatrixMut<'_, T>, k: usize, pair: Pair<T>)
-where
+fn update_single<T: LapackScalar>(
+    order: Order,
+    a: &mut MatrixMut<'_, T>,
+    k: usize,
+    diagonal: T,
+    x: &mut [T],
+) {
+    order.copy_column(a.as_ref(), k, k + 1, x);
+    for i in k + 1..order.n {
+        let factor = order.stored(a.as_ref(), i, k) / diagonal;
+        let range = order.trailing_row(k + 1, i);
+        let row = a.row_mut(order.index(i));
+        for (entry, &value) in row[range.clone()].iter_mut().zip(&x[range]) {
+            *entry = *entry - factor * value;
+        }
+        order.real_diagonal(row, order.index(i));
+        row[order.index(k)] = factor;
+    }
+}
+
+fn update_pair<T: LapackScalar>(
+    order: Order,
+    a: &mut MatrixMut<'_, T>,
+    k: usize,
+    pair: Pair<T>,
+    x: &mut [T],
+    y: &mut [T],
+) where
     T::Real: LapackReal,
 {
-    for i in (k + 2..order.n).rev() {
+    order.copy_column(a.as_ref(), k, k + 2, x);
+    order.copy_column(a.as_ref(), k + 1, k + 2, y);
+    for i in k + 2..order.n {
         let (left, right) = pair.row(
             order.stored(a.as_ref(), i, k),
             order.stored(a.as_ref(), i, k + 1),
         );
-        for j in k + 2..=i {
-            let current = order.stored(a.as_ref(), i, j);
-            let x = order.conj(order.stored(a.as_ref(), j, k));
-            let y = order.conj(order.stored(a.as_ref(), j, k + 1));
-            order.set(a, i, j, current - left * x - right * y);
+        let range = order.trailing_row(k + 2, i);
+        let row = a.row_mut(order.index(i));
+        for ((entry, &u), &v) in row[range.clone()]
+            .iter_mut()
+            .zip(&x[range.clone()])
+            .zip(&y[range])
+        {
+            *entry = *entry - left * u - right * v;
         }
-        order.set(a, i, k, left);
-        order.set(a, i, k + 1, right);
+        order.real_diagonal(row, order.index(i));
+        row[order.index(k)] = left;
+        row[order.index(k + 1)] = right;
     }
 }
 

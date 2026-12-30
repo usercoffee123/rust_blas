@@ -149,6 +149,39 @@ pub(crate) fn rank_update<T: MatrixScalar>(
             matrix_dot::<T>(x, y)
         }
     };
+    // A tall real transpose can go directly into GEMM without constructing
+    // a full transposed copy. Discard the unused half before touching C.
+    if blocks.x86()
+        && b.is_none()
+        && op != Transpose::None
+        && alpha != T::zero()
+        && size_of::<T>() == size_of::<T::Real>()
+        && (32..=512).contains(&n)
+        && k >= 2 * n
+    {
+        let mut scratch = Vec::new();
+        if scratch.try_reserve_exact(n * n).is_ok() {
+            scratch.resize(n * n, T::zero());
+            blocks.product(
+                a,
+                a,
+                MatrixMut::new(&mut scratch, n, n)?,
+                GemmOptions {
+                    alpha,
+                    beta: T::zero(),
+                    op_a: op,
+                    op_b: Transpose::None,
+                },
+            );
+            for (i, row) in scratch.chunks_exact(n).enumerate() {
+                let output = c.row_mut(i);
+                for j in triangle_columns(triangle, i, n) {
+                    combine(row[j], &mut output[j], beta);
+                }
+            }
+            return Ok(());
+        }
+    }
     let staged_a = (op != Transpose::None && alpha != T::zero() && n >= 24 && k >= 48)
         .then(|| rank_rows(a, op))
         .flatten();
@@ -188,13 +221,13 @@ pub(crate) fn rank_update<T: MatrixScalar>(
         && blocks.workspace.is_some();
     if size_of::<T>() == size_of::<f64>()
         && size_of::<T::Real>() == size_of::<f64>()
-        && !native
+        && (!native || blocks.x86())
         && b.is_none()
         && contiguous
         && alpha != T::zero()
         && n >= if narrow_lower { 256 } else { 512 }
         && k >= 64
-        && (parallel || narrow_lower)
+        && (parallel || narrow_lower || blocks.x86())
     {
         return split_rank_k(alpha, a, triangle, beta, c, hermitian, blocks);
     }

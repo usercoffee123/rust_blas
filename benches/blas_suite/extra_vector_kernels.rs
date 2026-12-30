@@ -206,13 +206,23 @@ macro_rules! complex_cases {
                     let a = <$ty>::new(0.75, 0.25);
                     let b = <$ty>::new(-0.5, 0.125);
                     let seed = [<$ty>::new(0., 0.); 3];
-                    runner.compare(
+                    // Independent ROTG reference. Some CBLAS builds overwrite
+                    // only one component of the returned complex radius.
+                    let norm = (0.75_f64.powi(2) + 0.25_f64.powi(2)).sqrt();
+                    let total = norm.hypot(0.5_f64.hypot(0.125));
+                    let expected = [
+                        <$ty>::make(0.75 * total / norm, 0.25 * total / norm),
+                        <$ty>::make(norm / total, 0.),
+                        <$ty>::make(-0.34375 / (norm * total), -0.21875 / (norm * total)),
+                    ];
+                    runner.compare_with_reference(
                         case,
                         &seed,
                         false,
                         1,
                         0.,
                         <$ty>::close,
+                        Some(&expected),
                         |_, mode, out, _| {
                             let (mut a, mut b) = (black_box(a), black_box(b));
                             if mode == Backend::OpenBlas {

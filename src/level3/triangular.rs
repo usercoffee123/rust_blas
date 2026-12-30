@@ -2,8 +2,8 @@
 
 use super::{read, scale, BlockGemm};
 use crate::{
-    Diagonal, GemmWorkspace, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side, Transpose,
-    Triangle,
+    Diagonal, GemmOptions, GemmWorkspace, MatrixError, MatrixMut, MatrixRef, MatrixScalar, Side,
+    Transpose, Triangle,
 };
 
 #[inline]
@@ -385,6 +385,7 @@ fn subtract_solved_panel<T: MatrixScalar, const START: usize>(
 fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool, const BLOCK: usize>(
     alpha: T,
     a: &MatrixRef<'_, T>,
+    op: Transpose,
     upper: bool,
     diagonal: Diagonal,
     b: &mut MatrixMut<'_, T>,
@@ -401,12 +402,7 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool, const BLOCK: usiz
         let diag = a.submatrix(first..end, first..end);
         let (mut before, mut tail) = b.split_rows(first);
         let (mut block, mut after) = tail.split_rows(end - first);
-        if crate::matrix::use_tiled_triangular_left::<T>() {
-            triangular_left_tiled::<T, SOLVE, false>(T::one(), &diag, upper, diagonal, &mut block);
-        } else {
-            debug_assert!(!SOLVE);
-            multiply_triangular_rows(T::one(), &diag, upper, diagonal, &mut block);
-        }
+        triangular_left::<T, SOLVE>(T::one(), &diag, op, upper, diagonal, &mut block);
         let (peers, range) = if forward {
             (&mut after, end..dim)
         } else {
@@ -415,28 +411,28 @@ fn triangular_left_blocked<T: MatrixScalar, const SOLVE: bool, const BLOCK: usiz
         if range.is_empty() {
             continue;
         }
-        if SOLVE {
-            let coefficients = a.submatrix(range, first..end);
-            let (_, update) = peers.split_rows(0);
-            blocks.multiply(
-                -T::one(),
-                coefficients,
-                block.as_ref(),
-                Transpose::None,
-                T::one(),
-                update,
-            );
+        let diagonal_rows = first..end;
+        let coefficients = if SOLVE == (op == Transpose::None) {
+            a.submatrix(range, diagonal_rows)
         } else {
-            let coefficients = a.submatrix(first..end, range);
-            blocks.multiply(
-                T::one(),
-                coefficients,
-                peers.as_ref(),
-                Transpose::None,
-                T::one(),
-                block,
-            );
-        }
+            a.submatrix(diagonal_rows, range)
+        };
+        let (rhs, output, sign) = if SOLVE {
+            (block.as_ref(), peers.reborrow(), -T::one())
+        } else {
+            (peers.as_ref(), block.reborrow(), T::one())
+        };
+        blocks.product(
+            coefficients,
+            rhs,
+            output,
+            GemmOptions {
+                alpha: sign,
+                beta: T::one(),
+                op_a: op,
+                op_b: Transpose::None,
+            },
+        );
     }
     if !SOLVE && alpha != T::one() {
         scale(b, alpha);
@@ -617,7 +613,9 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
         blocks.used_sme = true;
         return Ok(());
     }
-    let block_cols = if blocks
+    let block_cols = if blocks.x86() && dim >= 256 {
+        8
+    } else if blocks
         .workspace
         .as_deref()
         .is_some_and(GemmWorkspace::prefers_wide_f64_panels)
@@ -627,8 +625,8 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
         64
     };
     match side {
-        Side::Left if tiled && dim >= 128 && b.cols() >= block_cols => {
-            triangular_left_blocked::<T, SOLVE, 64>(alpha, &a, upper, diagonal, &mut b, blocks);
+        Side::Left if dim >= 128 && b.cols() >= block_cols && (tiled || blocks.x86()) => {
+            triangular_left_blocked::<T, SOLVE, 64>(alpha, &a, op, upper, diagonal, &mut b, blocks);
         }
         #[cfg(feature = "sme2-gemm")]
         Side::Left
@@ -639,7 +637,7 @@ fn triangular<T: MatrixScalar, const SOLVE: bool>(
                 && b.cols() >= 32
                 && blocks.native() =>
         {
-            triangular_left_blocked::<T, false, 32>(alpha, &a, upper, diagonal, &mut b, blocks);
+            triangular_left_blocked::<T, false, 32>(alpha, &a, op, upper, diagonal, &mut b, blocks);
         }
         Side::Left => triangular_left::<T, SOLVE>(alpha, &a, op, upper, diagonal, &mut b),
         Side::Right if tiled && (32..=256).contains(&dim) && b.rows() >= 16 => {

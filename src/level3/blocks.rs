@@ -10,7 +10,7 @@ use crate::{
 pub(crate) struct BlockGemm<'a> {
     pub(super) workspace: Option<&'a mut GemmWorkspace>,
     pub(super) used_sme: bool,
-    used_custom: bool,
+    custom: Option<&'static str>,
 }
 
 impl<'a> BlockGemm<'a> {
@@ -18,7 +18,7 @@ impl<'a> BlockGemm<'a> {
         Self {
             workspace,
             used_sme: false,
-            used_custom: false,
+            custom: None,
         }
     }
 
@@ -27,12 +27,24 @@ impl<'a> BlockGemm<'a> {
     }
 
     pub(super) fn used_acceleration(&self) -> bool {
-        self.used_sme || self.used_custom
+        self.used_sme || self.custom.is_some()
     }
 
     pub(super) fn record_backend(&mut self, backend: GemmBackend) {
         self.used_sme |= backend == GemmBackend::Sme;
-        self.used_custom |= matches!(backend, GemmBackend::Custom(_));
+        if let GemmBackend::Custom(name) = backend {
+            self.custom = Some(name);
+        }
+    }
+
+    pub(crate) fn custom_backend(&self) -> Option<&'static str> {
+        self.custom
+    }
+
+    pub(super) fn x86(&self) -> bool {
+        self.workspace
+            .as_deref()
+            .is_some_and(GemmWorkspace::uses_x86)
     }
 
     pub(super) fn native(&self) -> bool {
@@ -75,17 +87,27 @@ impl<'a> BlockGemm<'a> {
         beta: T,
         out: MatrixMut<'_, T>,
     ) {
-        let size = GemmSize {
-            m: a.rows(),
-            n: out.cols(),
-            k: a.cols(),
-        };
-        let options = GemmOptions {
-            alpha,
-            beta,
-            op_a: Transpose::None,
-            op_b,
-        };
+        self.product(
+            a,
+            b,
+            out,
+            GemmOptions {
+                alpha,
+                beta,
+                op_a: Transpose::None,
+                op_b,
+            },
+        );
+    }
+
+    pub(super) fn product<T: MatrixScalar>(
+        &mut self,
+        a: MatrixRef<'_, T>,
+        b: MatrixRef<'_, T>,
+        out: MatrixMut<'_, T>,
+        options: GemmOptions<T>,
+    ) {
+        let (size, _) = GemmSize::from_inputs(a, b, options.op_a, options.op_b);
         if let Some(workspace) = &mut self.workspace {
             let backend = workspace.mul_mat_checked(size, a, b, out, options);
             self.record_backend(backend);

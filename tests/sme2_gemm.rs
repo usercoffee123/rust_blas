@@ -10,7 +10,7 @@ fn dgemm_uses_native_for_rectangular_fringe_and_preserves_beta_semantics() {
     if std::env::var_os("BLAS_REQUIRE_SME2").is_some() {
         assert!(native, "SME2 FP64 ZA required");
     }
-    let mut workspace = GemmWorkspace::new();
+    let mut workspace = GemmWorkspace::prefer_sme();
     for (m, n, k) in [(37, 53, 41), (32, 32, 32), (53, 35, 65)] {
         let a: Vec<_> = (0..m * k)
             .map(|i| ((i * 7 % 29) as f64 - 14.) / 29.)
@@ -61,7 +61,7 @@ fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
         beta: -2.,
         ..Default::default()
     };
-    let backend = GemmWorkspace::new()
+    let backend = GemmWorkspace::prefer_sme()
         .mul_mat_into_with(
             MatrixRef::new(&a, m, k).unwrap(),
             MatrixRef::new(&b, k, n).unwrap(),
@@ -79,7 +79,7 @@ fn dgemm_reports_portable_when_the_last_row_slab_falls_back() {
 #[test]
 fn dgemm_all_transposes_and_strides_preserve_padding() {
     let native = Sme::detect().is_some_and(|sme| sme.supports_f64_gemm());
-    let mut workspace = GemmWorkspace::new();
+    let mut workspace = GemmWorkspace::prefer_sme();
     for (m, n, k) in [(35, 43, 37), (73, 131, 67), (101, 100, 103), (128, 137, 64)] {
         for op_a in [Transpose::None, Transpose::Transpose] {
             for op_b in [Transpose::None, Transpose::ConjugateTranspose] {

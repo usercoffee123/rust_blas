@@ -116,6 +116,36 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(supports(case(), "faer", faer_ids=[("broad", CORE)]), "")
         self.assertIn("CPU GEMM", supports(dot, "openblas", threads=2))
 
+    def test_x86_workers_isolate_portable_vector_kernels(self):
+        prepare = LAUNCHER["prepare"]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "libopenblas"
+            library.write_bytes(b"library")
+
+            def build(target, features, out):
+                worker = out / (target + ("-x86" if "x86" in features else ""))
+                worker.write_text(",".join(features))
+                return worker
+
+            args = selection(provider=["portable", "native", "avx2"], baseline="portable",
+                             threads=1, timing="routine", list=False, catalog=False,
+                             max_memory_mib=4, rounds=1, repeats=1, sample_ms=10,
+                             seed=0, order_seed=0, shard_size=1, validate_only=False)
+            with patch.dict(prepare.__globals__, {
+                "hardware": lambda args: (True, False), "x86_host": lambda: True,
+                "build": build, "load_catalog": lambda *args: [case()], "info": lambda *args: "offline",
+            }), patch.dict(LAUNCHER["LEGACY"], {
+                "resolve_openblas": lambda args: root, "shared_library": lambda directory: library,
+                "usable_openblas": lambda *args: True,
+            }):
+                _, plan, workers, _ = prepare(args, root)
+            self.assertNotIn("x86", workers["broad"].read_text())
+            self.assertIn("x86", workers["broad-x86"].read_text())
+            self.assertEqual(plan["providers_provenance"]["native"]["cpu_policy"], "auto")
+            self.assertEqual(plan["providers_provenance"]["avx2"]["cpu_policy"], "avx2")
+            self.assertTrue(all(row["status"] == "scheduled" for row in plan["schedule"]))
+
     def test_budget_is_distinct_from_missing_provider_capability(self):
         prepare = LAUNCHER["prepare"]
         with TemporaryDirectory() as directory:

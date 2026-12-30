@@ -1,0 +1,144 @@
+//! Narrow Cholesky solves with row-major right-hand sides.
+
+use super::Cpu;
+use std::arch::x86_64::*;
+
+/// Solve L Lᵀ X = B for power-of-two widths from 8 through 128. The caller checks pivots.
+/// The factor has `b.len()` rows and columns, with `stride` elements per row.
+/// Padding and the upper triangle are ignored.
+pub fn lower_cholesky<const N: usize>(cpu: Cpu, l: &[f64], stride: usize, b: &mut [[f64; N]]) {
+    assert!(matches!(N, 8 | 16 | 32 | 64 | 128));
+    let n = b.len();
+    if n == 0 {
+        return;
+    }
+    assert!(stride >= n && l.len() >= n && (n - 1) <= (l.len() - n) / stride);
+    // SAFETY: the CPU token guarantees the selected instruction set.
+    unsafe {
+        if cpu.wide {
+            match N {
+                32 | 64 | 128 => wide::<N, 4>(l, stride, b),
+                16 => wide::<N, 2>(l, stride, b),
+                _ => wide::<N, 1>(l, stride, b),
+            }
+        } else {
+            narrow::<N, 2>(l, stride, b);
+        }
+    }
+}
+
+// Partial panels repeat the final valid row. Only the first count lanes
+// of the panel are solved, so unused destinations carry zero on the reverse pass.
+#[inline]
+fn panel(l: &[f64], stride: usize, start: usize, count: usize) -> [&[f64]; 4] {
+    std::array::from_fn(|r| {
+        let i = start + r.min(count - 1);
+        &l[i * stride..i * stride + i + 1]
+    })
+}
+
+macro_rules! solve {
+    ($name:ident, $feature:literal, $lanes:literal, $load:ident, $store:ident,
+     $splat:ident, $submul:ident, $div:ident) => {
+        #[target_feature(enable = $feature)]
+        unsafe fn $name<const N: usize, const V: usize>(
+            l: &[f64],
+            stride: usize,
+            b: &mut [[f64; N]],
+        ) {
+            // Reuse each solved row for four destinations. On the backward
+            // pass scatter updates into the preceding rows so both passes
+            // stream the stored lower triangle without a transpose or packing.
+            debug_assert_eq!(N % (V * $lanes), 0);
+            let n = b.len();
+            for offset in (0..N).step_by(V * $lanes) {
+                for start in (0..n).step_by(4) {
+                    let count = (n - start).min(4);
+                    let (solved, pending) = b.split_at_mut(start);
+                    let mut sums = [[$splat(0.); V]; 4];
+                    let rows = panel(l, stride, start, count);
+                    // SAFETY: offset ranges over whole vectors in N-element rows.
+                    unsafe {
+                        for i in 0..count {
+                            for v in 0..V {
+                                sums[i][v] = $load(pending[i][offset + v * $lanes..].as_ptr());
+                            }
+                        }
+                        let prefix = rows.map(|row| &row[..start]);
+                        for (j, row) in solved.iter().enumerate() {
+                            let x = std::array::from_fn::<_, V, _>(|v| {
+                                $load(row[offset + v * $lanes..].as_ptr())
+                            });
+                            for i in 0..4 {
+                                let weight = $splat(prefix[i][j]);
+                                for v in 0..V {
+                                    sums[i][v] = $submul(weight, x[v], sums[i][v]);
+                                }
+                            }
+                        }
+                        for i in 0..count {
+                            for v in 0..V {
+                                let mut value = sums[i][v];
+                                for j in 0..i {
+                                    value = $submul($splat(rows[i][start + j]), sums[j][v], value);
+                                }
+                                sums[i][v] = $div(value, $splat(rows[i][start + i]));
+                                $store(pending[i][offset + v * $lanes..].as_mut_ptr(), sums[i][v]);
+                            }
+                        }
+                    }
+                }
+                for start in (0..n).step_by(4).rev() {
+                    let count = (n - start).min(4);
+                    let (pending, current) = b.split_at_mut(start);
+                    let mut sums = [[$splat(0.); V]; 4];
+                    let rows = panel(l, stride, start, count);
+                    // SAFETY: offset ranges over whole vectors in N-element rows.
+                    unsafe {
+                        for i in (0..count).rev() {
+                            for v in 0..V {
+                                let mut value = $load(current[i][offset + v * $lanes..].as_ptr());
+                                for j in (i + 1..count).rev() {
+                                    value = $submul($splat(rows[j][start + i]), sums[j][v], value);
+                                }
+                                sums[i][v] = $div(value, $splat(rows[i][start + i]));
+                                $store(current[i][offset + v * $lanes..].as_mut_ptr(), sums[i][v]);
+                            }
+                        }
+                        let prefix = rows.map(|row| &row[..start]);
+                        for (j, row) in pending.iter_mut().enumerate() {
+                            for v in 0..V {
+                                let mut value = $load(row[offset + v * $lanes..].as_ptr());
+                                for i in (0..4).rev() {
+                                    value = $submul($splat(prefix[i][j]), sums[i][v], value);
+                                }
+                                $store(row[offset + v * $lanes..].as_mut_ptr(), value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+solve!(
+    wide,
+    "avx512f",
+    8,
+    _mm512_loadu_pd,
+    _mm512_storeu_pd,
+    _mm512_set1_pd,
+    _mm512_fnmadd_pd,
+    _mm512_div_pd
+);
+solve!(
+    narrow,
+    "avx2,fma",
+    4,
+    _mm256_loadu_pd,
+    _mm256_storeu_pd,
+    _mm256_set1_pd,
+    _mm256_fnmadd_pd,
+    _mm256_div_pd
+);

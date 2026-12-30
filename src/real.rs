@@ -134,6 +134,10 @@ macro_rules! real_level1 {
                     let x = self;
                     let y = other;
                     crate::check_lengths(x.len(), y.len())?;
+                    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                    if let Some(cpu) = crate::backend::x86::vector_cpu(x) {
+                        return Ok(<$ty as blas_rust_x86::Real>::dot(cpu, x, y));
+                    }
                     Ok($dot(x, y))
                 }
             }
@@ -195,6 +199,10 @@ macro_rules! real_level1 {
                 #[inline]
                 fn scale(&mut self, alpha: $ty) -> () {
                     let x = self;
+                    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                    if let Some(cpu) = crate::backend::x86::vector_cpu(x) {
+                        return <$ty as blas_rust_x86::Real>::update(cpu, alpha, None, x);
+                    }
                     $scal(alpha, x);
                 }
                 #[inline]
@@ -203,6 +211,11 @@ macro_rules! real_level1 {
                     let y = self;
                     crate::check_lengths(x.len(), y.len())?;
                     if alpha == 0.0 {
+                        return Ok(());
+                    }
+                    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                    if let Some(cpu) = crate::backend::x86::vector_cpu(x) {
+                        <$ty as blas_rust_x86::Real>::update(cpu, alpha, Some(x), y);
                         return Ok(());
                     }
                     $axpy(alpha, x, y);
@@ -232,8 +245,7 @@ macro_rules! real_level1 {
                 #[inline]
                 fn scale(&mut self, alpha: $ty) -> () {
                     if let Some(x) = self.unit_stride_data_mut() {
-                        $scal(alpha, x);
-                        return;
+                        return crate::VectorMut::scale(x, alpha);
                     }
                     if self.update_stride_two_or_four(|xi| *xi *= alpha) {
                         return;
@@ -250,8 +262,7 @@ macro_rules! real_level1 {
                         return Ok(());
                     }
                     if let Some((x, y)) = self.elementwise_slices(x) {
-                        $axpy(alpha, x, y);
-                        return Ok(());
+                        return crate::VectorMut::add_scaled(y, alpha, x);
                     }
                     if self.update_pair_stride_two_or_four(x, |xi, yi| *yi += alpha * *xi) {
                         return Ok(());

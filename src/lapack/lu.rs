@@ -50,7 +50,9 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
     let serial = true;
     // Deeper updates reduce traffic through a large trailing matrix. Keep
     // the inner pivot panels narrow so their searches and updates stay local.
-    let outer_block = if serial && depth >= 3 * LARGE_SERIAL_NATIVE_OUTER_BLOCK {
+    let outer_block = if !serial && gemm.uses_x86() {
+        NATIVE_OUTER_BLOCK / 2
+    } else if serial && depth >= 3 * LARGE_SERIAL_NATIVE_OUTER_BLOCK {
         LARGE_SERIAL_NATIVE_OUTER_BLOCK
     } else if depth >= 8 * LARGE_NATIVE_OUTER_BLOCK {
         LARGE_NATIVE_OUTER_BLOCK
@@ -380,7 +382,7 @@ pub(crate) fn getrs_with_workspace<T: LapackScalar>(
     lu: MatrixRef<'_, T>,
     pivots: &[usize],
     mut b: MatrixMut<'_, T>,
-    mut gemm: Option<&mut GemmWorkspace>,
+    gemm: Option<&mut GemmWorkspace>,
 ) -> Result<(), LapackError> {
     check_solve_shapes(lu.shape(), b.rows())?;
     let n = lu.rows();
@@ -398,6 +400,15 @@ pub(crate) fn getrs_with_workspace<T: LapackScalar>(
             return Err(LapackError::Singular { index });
         }
     }
+    // Reuse a single backend across both triangular solves. Narrow solves
+    // are cheaper in the direct kernel than packing both sets of panels.
+    let mut fallback = None;
+    let mut gemm =
+        if cfg!(all(feature = "x86", target_arch = "x86_64")) && n >= 256 && b.cols() >= 32 {
+            Some(gemm_or_default(gemm, &mut fallback))
+        } else {
+            gemm
+        };
     if op == Transpose::None {
         for (index, &pivot) in pivots.iter().enumerate() {
             swap_rows(&mut b, index, pivot);

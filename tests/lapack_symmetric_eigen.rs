@@ -347,3 +347,35 @@ fn all_four_precisions_match_reference_lapack() {
     reference_cases(&real32, n, 6e-6);
     reference_cases(&complex32, n, 8e-6);
 }
+
+#[test]
+fn dense_real_eigenpairs_agree_with_values_only_and_preserve_padding() {
+    let n = 83;
+    let original = symmetric(n);
+    let stride = n + 3;
+    for triangle in [Triangle::Lower, Triangle::Upper] {
+        let mut a = selected(&original, n, stride, triangle);
+        let mut scratch = a.clone();
+        let mut values = vec![0.; n];
+        let mut spectrum = vec![0.; n];
+        syev(
+            triangle,
+            Eigenvectors::Compute,
+            MatrixMut::with_stride(&mut a, n, n, stride).unwrap(),
+            &mut values,
+        )
+        .unwrap();
+        syev(
+            triangle,
+            Eigenvectors::ValuesOnly,
+            MatrixMut::with_stride(&mut scratch, n, n, stride).unwrap(),
+            &mut spectrum,
+        )
+        .unwrap();
+        check_vectors(&original, &a, &values, stride, 3e-12);
+        assert_eq!(values, spectrum);
+        for row in a.chunks_exact(stride).chain(scratch.chunks_exact(stride)) {
+            assert_eq!(&row[n..], &[17.; 3]);
+        }
+    }
+}

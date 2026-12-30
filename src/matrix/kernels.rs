@@ -11,7 +11,7 @@ use crate::{
     MatrixScalar, OperationError, Side, Transpose, Triangle,
 };
 
-pub trait Scalar: Sized {
+pub trait Scalar: Sized + Send + Sync {
     // Keep the old entry point callable through a MatrixScalar bound.
     #[doc(hidden)]
     #[inline]

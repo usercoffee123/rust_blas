@@ -104,13 +104,24 @@ impl GemmWorkspace {
             self.parallel = None;
             return Ok(());
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()?;
+        let builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        #[cfg(all(feature = "x86", target_arch = "x86_64", target_os = "linux"))]
+        let builder = if let Some(nodes) = self
+            .x86
+            .as_ref()
+            .and_then(|_| blas_rust_x86::numa::Nodes::detect())
+        {
+            builder.start_handler(move |i| nodes.place_worker(i))
+        } else {
+            builder
+        };
+        let pool = builder.build()?;
         let workers = (0..threads)
             .map(|_| Self {
                 #[cfg(feature = "sme")]
                 sme: self.sme.as_ref().map(SmeGemm::worker),
+                #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                x86: self.x86.as_ref().map(crate::backend::x86::X86::worker),
                 ..Self::default()
             })
             .collect();

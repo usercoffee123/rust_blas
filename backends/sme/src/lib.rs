@@ -1462,13 +1462,7 @@ impl Sme {
         n: usize,
         k: usize,
     ) -> Option<(usize, usize)> {
-        if !self.f32_sme2
-            || m < 1536
-            || n < 1536
-            || m % 16 != 0
-            || n % 16 != 0
-            || k < 1536
-        {
+        if !self.f32_sme2 || m < 1536 || n < 1536 || m % 16 != 0 || n % 16 != 0 || k < 1536 {
             return None;
         }
         let (rows, cols, depth) = blocked_f32_config(k);

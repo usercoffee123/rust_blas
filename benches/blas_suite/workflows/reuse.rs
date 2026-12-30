@@ -475,6 +475,8 @@ pub(super) fn fixed_product(
         .collect();
 
     let mut output = vec![0.; m * n * reuse];
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    let mut x86_rhs = None;
     #[cfg(feature = "sme")]
     let sme = runner
         .options
@@ -576,6 +578,27 @@ pub(super) fn fixed_product(
                 None
             };
 
+            #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+            let prepare_us = if mode == Backend::Native
+                && matches!(fixed, Fixed::Right)
+                && (!ready || x86_rhs.is_none())
+            {
+                let start = Instant::now();
+                x86_rhs = crate::x86::cpu().and_then(|cpu| {
+                    blas_rust::backend::x86::PackedRhs::<f32>::new(
+                        cpu,
+                        mat(&weights[0], k, n),
+                        blas_rust::Transpose::None,
+                    )
+                });
+                if ready {
+                    start.elapsed().as_secs_f64() * 1e6
+                } else {
+                    0.
+                }
+            } else {
+                prepare_us
+            };
             let mut observed = None;
             for (i, output) in output.chunks_exact_mut(m * n).enumerate() {
                 let (a, b) = operands(i);
@@ -601,6 +624,18 @@ pub(super) fn fixed_product(
                         };
                         Route::OpenBlas
                     }
+                    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+                    Backend::Native if x86_rhs.is_some() => Route::cpu(
+                        ctx.native
+                            .mul_mat_into_using(
+                                x86_rhs.as_mut().unwrap(),
+                                mat(a, m, k),
+                                mat(b, k, n),
+                                output,
+                                Default::default(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                    ),
                     #[cfg(feature = "sme")]
                     Backend::Native if packed_a.is_some() => {
                         sme.as_ref()
