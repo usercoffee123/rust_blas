@@ -2,10 +2,17 @@
 name = "blas-rust-cuda"
 version = "0.1.0"
 edition = "2021"
-description = "NVIDIA cuBLAS backend for blas-rust matrix multiplication"
+description = "NVIDIA CUDA backend for blas-rust matrix multiplication"
 repository = "https://github.com/usercoffee123/rust_blas"
 license-file.workspace = true
 publish = false
 
+[features]
+default = ["cublas"]
+cublas = ["cudarc/cublas"]
+# cudarc exposes Ptx and CudaContext::load_module behind this feature.
+# Our kernels are compiled offline with rustc and never invoke NVRTC.
+rust-kernel = ["cudarc/nvrtc"]
+
 [dependencies]
-cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "dynamic-loading", "cuda-13000"] }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-13000"] }

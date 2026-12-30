@@ -1,9 +1,9 @@
-#![cfg(feature = "cuda")]
+#![cfg(any(feature = "cuda", feature = "cuda-rust"))]
 
 use blas_rust::{CudaGemmBackend, CudaWorkspace, GemmOptions, MatrixMut, MatrixRef, Transpose};
 
 fn workspace() -> (CudaWorkspace, CudaGemmBackend) {
-    let ws = CudaWorkspace::new();
+    let ws = CudaWorkspace::with_cpu_fallback(blas_rust::GemmWorkspace::portable());
     let route = if ws.is_available() {
         assert_ne!(std::env::var("CUDA_VISIBLE_DEVICES").as_deref(), Ok("-1"));
         CudaGemmBackend::Cuda
@@ -132,4 +132,56 @@ fn small_invalid_and_empty_calls_preserve_cpu_semantics() {
         CudaGemmBackend::Cpu(_)
     ));
     assert_eq!(c, [0., 9.]);
+}
+
+#[cfg(feature = "cuda-rust")]
+#[test]
+fn rust_kernel_checks_partial_tiles_against_f64() {
+    // Exercise the explicit Rust selection even when both engines are present.
+    let mut ws = CudaWorkspace::rust_with_cpu_fallback(blas_rust::GemmWorkspace::portable());
+    let route = if ws.is_available() {
+        CudaGemmBackend::Cuda
+    } else {
+        assert!(
+            std::env::var_os("BLAS_REQUIRE_CUDA").is_none(),
+            "Rust CUDA kernel required"
+        );
+        CudaGemmBackend::Cpu(blas_rust::GemmBackend::Portable)
+    };
+    let (m, n, k) = (133, 257, 65);
+    let make = |length, factor| {
+        (0..length)
+            .map(|i: usize| ((i * factor + i / 13) % 103) as f32 / 51.0 - 1.0)
+            .collect::<Vec<_>>()
+    };
+    let x = make(m * k, 17usize);
+    let y = make(k * n, 31usize);
+    let a = MatrixRef::new(&x, k, m).unwrap();
+    let b = MatrixRef::new(&y, n, k).unwrap();
+    let rhs = ws.prepare_rhs(b);
+    let mut c = vec![2.5; m * n];
+    let opts = GemmOptions {
+        op_a: Transpose::Transpose,
+        op_b: Transpose::Transpose,
+        alpha: 0.75,
+        beta: -0.5,
+    };
+    assert_eq!(
+        ws.mul_mat_into_with_prepared_rhs(a, &rhs, &mut c, opts)
+            .unwrap(),
+        route
+    );
+    for i in 0..m {
+        for j in 0..n {
+            let reference = (0..k)
+                .map(|p| f64::from(x[p * m + i]) * f64::from(y[j * k + p]))
+                .sum::<f64>()
+                * 0.75
+                - 1.25;
+            assert!(
+                (f64::from(c[i * n + j]) - reference).abs() <= 1e-5 * (1. + reference.abs()),
+                "incorrect output at ({i}, {j})"
+            );
+        }
+    }
 }

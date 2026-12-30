@@ -62,7 +62,7 @@ mod workspace;
 mod complex;
 use std::fmt;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "cuda-rust"))]
 pub use backend::cuda::{CudaGemmBackend, CudaRhs, CudaWorkspace};
 #[cfg(feature = "metal")]
 pub use backend::metal::{MetalGemmBackend, MetalRhs, MetalWorkspace};
@@ -116,7 +116,7 @@ pub use workspace::{GemmBackend, GemmWorkspace};
 pub mod prelude {
     #[cfg(feature = "ndarray")]
     pub use crate::ndarray_adapter::{CopyPolicy, NdarrayWorkspace};
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "cuda-rust"))]
     pub use crate::CudaWorkspace;
     #[cfg(feature = "metal")]
     pub use crate::MetalWorkspace;

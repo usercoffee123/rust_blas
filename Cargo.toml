@@ -8,7 +8,7 @@ repository = "https://github.com/usercoffee123/rust_blas"
 license-file.workspace = true
 publish = false
 autobenches = false
-include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md", "BACKENDS.md"]
+include = ["src/**", "examples/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md", "BACKENDS.md"]
 
 [workspace]
 members = ["backends/cuda", "backends/metal", "backends/sme", "backends/x86"]
@@ -28,7 +28,7 @@ ndarray = { version = "0.17", optional = true }
 rayon = { version = "1.12", optional = true }
 blas-rust-sme = { version = "0.1.0", path = "backends/sme", optional = true }
 blas-rust-metal = { version = "0.1.0", path = "backends/metal", optional = true }
-blas-rust-cuda = { version = "0.1.0", path = "backends/cuda", optional = true }
+blas-rust-cuda = { version = "0.1.0", path = "backends/cuda", optional = true, default-features = false }
 faer = { version = "=0.24.4", default-features = false, features = ["std", "rayon", "linalg"], optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -43,11 +43,16 @@ sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]
 metal = ["dep:blas-rust-metal"]
-cuda = ["dep:blas-rust-cuda"]
+cuda = ["dep:blas-rust-cuda", "blas-rust-cuda/cublas"]
+cuda-rust = ["dep:blas-rust-cuda", "blas-rust-cuda/rust-kernel"]
 openblas-bench = []
 bench-faer = ["dep:faer"]
 reference-blas = []
 reference-lapack = ["reference-blas"]
+
+[[example]]
+name = "cuda_rust"
+required-features = ["cuda-rust"]
 
 [[bench]]
 name = "blas_compare"

@@ -10,7 +10,7 @@ use crate::{
     MatrixScalar,
 };
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "cuda-rust"))]
 pub(crate) mod cuda;
 #[cfg(feature = "metal")]
 pub(crate) mod metal;

@@ -13,7 +13,7 @@ use crate::{
 /// Backend used by a [`CudaWorkspace`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CudaGemmBackend {
-    /// NVIDIA cuBLAS completed the multiplication.
+    /// The workspace's selected CUDA GPU kernel completed the multiplication.
     Cuda,
     /// The operation ran on the CPU instead.
     Cpu(GemmBackend),
@@ -32,16 +32,18 @@ pub struct CudaRhs<'a> {
 /// Opt-in workspace for offloading large FP32 products to CUDA on NVIDIA GPUs.
 ///
 /// Calls take ordinary row-major CPU views and return with the result on the
-/// CPU. Reuse the workspace to reuse the cuBLAS handle, stream and staging buffers.
+/// CPU. Reuse the workspace to reuse the kernel, stream and staging buffers.
 /// Small problems, unavailable devices, and declined CUDA jobs use the CPU.
 /// Creating one does not change the behavior of other matrix APIs.
 pub struct CudaWorkspace {
     gpu: OnceCell<Option<Cuda>>,
+    open: fn() -> Option<Cuda>,
     cpu: GemmWorkspace,
     allow_tf32: bool,
 }
 
 impl CudaWorkspace {
+    /// Selects cuBLAS when the `cuda` feature is enabled, otherwise the Rust GPU kernel.
     /// Prepares the CPU fallback. The CUDA device is opened lazily on the
     /// first eligible job or a call to [`Self::is_available`] or
     /// [`Self::prepare_rhs`] with a nonempty operand.
@@ -51,8 +53,30 @@ impl CudaWorkspace {
 
     /// Creates a workspace with an explicit CPU fallback policy and scratch.
     pub fn with_cpu_fallback(cpu: GemmWorkspace) -> Self {
+        #[cfg(feature = "cuda")]
+        let open = Cuda::detect;
+        #[cfg(not(feature = "cuda"))]
+        let open = Cuda::detect_rust;
+        Self::with_engine(cpu, open)
+    }
+
+    /// Selects the Rust FP32 GPU kernel, even when cuBLAS is also enabled.
+    /// GPU failures use the CPU fallback directly and never switch to cuBLAS.
+    #[cfg(feature = "cuda-rust")]
+    pub fn rust() -> Self {
+        Self::rust_with_cpu_fallback(GemmWorkspace::new())
+    }
+
+    /// Selects the Rust GPU kernel with an explicit CPU fallback and scratch.
+    #[cfg(feature = "cuda-rust")]
+    pub fn rust_with_cpu_fallback(cpu: GemmWorkspace) -> Self {
+        Self::with_engine(cpu, Cuda::detect_rust)
+    }
+
+    fn with_engine(cpu: GemmWorkspace, open: fn() -> Option<Cuda>) -> Self {
         Self {
             gpu: OnceCell::new(),
+            open,
             cpu,
             allow_tf32: false,
         }
@@ -60,7 +84,7 @@ impl CudaWorkspace {
 
     /// Enables or disables fast TF32 input conversion for cuBLAS. The
     /// default uses full FP32. TF32 can change numerical results and only
-    /// affects products that actually run on the GPU.
+    /// affects products that actually run on cuBLAS. The Rust kernel always uses FP32.
     pub fn set_allow_tf32(&mut self, allow: bool) {
         self.allow_tf32 = allow;
     }
@@ -161,7 +185,7 @@ impl CudaWorkspace {
     }
 
     fn gpu(&self) -> Option<&Cuda> {
-        self.gpu.get_or_init(Cuda::detect).as_ref()
+        self.gpu.get_or_init(self.open).as_ref()
     }
 
     fn offload_candidate(
@@ -206,6 +230,7 @@ impl CudaWorkspace {
         if self.offload_candidate(size, options, prepared.is_some()) {
             let mut kernel = CudaKernel {
                 device: &mut self.gpu,
+                open: self.open,
                 prepared,
                 allow_tf32: self.allow_tf32,
             };
@@ -222,6 +247,7 @@ impl CudaWorkspace {
 
 struct CudaKernel<'a> {
     device: &'a mut OnceCell<Option<Cuda>>,
+    open: fn() -> Option<Cuda>,
     prepared: Option<&'a PreparedRhs>,
     allow_tf32: bool,
 }
@@ -232,7 +258,7 @@ impl KernelBackend for CudaKernel<'_> {
     }
 
     fn gemm_f32(&mut self, call: GemmCall<'_, f32>) -> bool {
-        self.device.get_or_init(Cuda::detect);
+        self.device.get_or_init(self.open);
         let Some(gpu) = self.device.get_mut().and_then(Option::as_mut) else {
             return false;
         };

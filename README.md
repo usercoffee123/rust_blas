@@ -201,6 +201,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   non-transposed and transposed products. These APIs require supported Apple
   Silicon and Clang with Arm SME support. See [the SME experiments](experiments/sme/README.md).
 
+## Use a Rust kernel on NVIDIA GPUs
+
+Enable `cuda-rust` and create `CudaWorkspace::rust()` to run a
+[register-tiled FP32 kernel](backends/cuda/kernels/sgemm.rs) written in Rust.
+This feature alone uses the NVIDIA driver without enabling cuBLAS. The
+compiled PTX ships with the backend, so a normal build uses stable Rust.
+A compatible GPU and driver are needed to run the kernel.
+
+```rust
+# #[cfg(not(feature = "cuda-rust"))]
+# fn main() {}
+# #[cfg(feature = "cuda-rust")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use blas_rust::{CudaWorkspace, MatrixRef};
+    let mut work = CudaWorkspace::rust();
+    let data = vec![1.0_f32; 256 * 256];
+    let a = MatrixRef::new(&data, 256, 256)?;
+    let mut output = vec![0.0; 256 * 256];
+    let route = work.mul_mat_into(a, a, &mut output)?;
+    println!("{route:?}");
+    assert_eq!(output[0], 256.);
+    Ok(())
+}
+```
+
+With only `cuda-rust` enabled, `CudaWorkspace::new()` also uses the Rust
+kernel. With both `cuda` and `cuda-rust`, `new()` selects cuBLAS and `rust()`
+selects the Rust kernel. Both support transpose, scaling, padded row-major
+views and prepared weights. Both report `CudaGemmBackend::Cuda` for GPU
+execution and `CudaGemmBackend::Cpu(_)` for fallback. The Rust kernel always
+computes in FP32, even when TF32 is enabled for cuBLAS.
+
+Run the GPU checks or the [timing example](examples/cuda_rust.rs) on a
+compatible machine. Both commands require actual GPU execution.
+
+```sh
+BLAS_REQUIRE_CUDA=1 cargo test --locked --release --features cuda-rust --test cuda
+cargo run --locked --release --features cuda-rust --example cuda_rust
+```
+
+See [CUDA kernel development](BACKENDS.md#rust-cuda-kernel) to regenerate the PTX.
+
 ## Use NVIDIA cuBLAS for FP32 GEMM
 
 Enable the `cuda` feature and use `CudaWorkspace`. The workspace loads the

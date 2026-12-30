@@ -115,6 +115,37 @@ operands and omits the C upload for zero beta. A cold workspace requires
 more work to trigger automatic initialization. These are dispatch heuristics,
 so measure representative shapes on the target device.
 
+### Rust CUDA kernel
+
+The `cuda-rust` feature selects a [Rust SGEMM kernel](backends/cuda/kernels/sgemm.rs)
+with `CudaWorkspace::rust()`. The backend loads the embedded PTX through
+the driver's module API. The `cudarc/nvrtc` feature exposes the PTX container
+used by that API. The code never invokes NVRTC. Building with only `cuda-rust`
+leaves `cudarc/cublas` disabled.
+
+A block has 32 × 8 threads and covers 32 × 128 output elements. Each thread
+computes a 4 × 4 register tile with FP32 fused multiply-adds. The inner loop
+uses logical strides to handle transposed operands without materializing an
+extra transpose. Threads at partial tiles clamp unused input coordinates and
+skip invalid stores. Zero beta skips the original C. The Rust and cuBLAS
+paths share host staging, synchronization, prepared weights and CPU fallback.
+When both features are enabled, `CudaWorkspace::new()` keeps using cuBLAS.
+
+The checked-in PTX lets consumers build with stable Rust. To edit the kernel,
+install nightly with the NVPTX target and regenerate the PTX. The initial
+compiler was Rust 1.103.0-nightly, commit `86e1353db`, dated 2026-12-29.
+Set `RUST_PTX_TOOLCHAIN` to choose another installed nightly. Commit changes
+to the Rust source and generated PTX together.
+
+```sh
+rustup toolchain install nightly --profile minimal --target nvptx64-nvidia-cuda
+backends/cuda/kernels/build-ptx.sh
+BLAS_REQUIRE_CUDA=1 cargo test --locked --release --features cuda-rust --test cuda
+CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda-rust --test cuda
+```
+
+### cuBLAS kernel
+
 [The driver](backends/cuda/src/lib.rs) packs logical rows into reusable
 pinned buffers. cuBLAS sees column-major transposes of those buffers.
 To compute the transpose of the requested product it takes B before A,
