@@ -236,6 +236,21 @@ macro_rules! kernels {
                 alpha: $t, beta: $t, transpose: bool,
             ) {
                 if !transpose {
+                    // On EPYC, stream long FP64 rows in address order for
+                    // L3-sized matrices. Keep four memory streams in flight
+                    // for larger matrices and reuse x across smaller rows.
+                    const MIB: usize = 1024 * 1024;
+                    if $w == 8 && size_of::<$t>() == 8
+                        && size_of_val(x) >= 4096
+                        && (4 * MIB..=16 * MIB).contains(&size_of_val(x).saturating_mul(y.len()))
+                    {
+                        for (i, dst) in y.iter_mut().enumerate() {
+                            // SAFETY: the wrapper checked all rows and features.
+                            let row = &a[i * stride..i * stride + x.len()];
+                            unsafe { row_dots::<1>(row, stride, x, std::slice::from_mut(dst), alpha, beta) };
+                        }
+                        return;
+                    }
                     let (blocks, tail) = y.as_chunks_mut::<4>();
                     for (i, block) in blocks.iter_mut().enumerate() {
                         // SAFETY: the wrapper checked all rows and features.

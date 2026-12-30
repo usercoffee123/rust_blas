@@ -264,22 +264,6 @@ fn gemv<T: MatrixScalar + Real>(cpu: Cpu, call: GemvCall<'_, T>) -> bool {
         return false;
     }
     let (a, x, y) = call.into_views();
-    // On EPYC, long FP64 rows in an L3-sized matrix stream better in
-    // address order when the matrix is cold. For smaller working sets
-    // reuse x across four rows. For larger ones keep four memory streams
-    // in flight to hide DRAM latency.
-    const MIB: usize = 1024 * 1024;
-    if opts.op == Transpose::None
-        && cpu.bytes() == 64
-        && size_of::<T>() == size_of::<f64>()
-        && size_of_val(x) >= 4096
-        && (4 * MIB..=16 * MIB).contains(&size_of_val(x).saturating_mul(y.len()))
-    {
-        for (i, dst) in y.iter_mut().enumerate() {
-            combine(opts.alpha * T::dot(cpu, a.row(i), x), dst, opts.beta);
-        }
-        return true;
-    }
     T::gemv(
         cpu,
         a.backing_slice(),
