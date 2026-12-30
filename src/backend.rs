@@ -10,6 +10,8 @@ use crate::{
     MatrixScalar,
 };
 
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda;
 #[cfg(feature = "metal")]
 pub(crate) mod metal;
 pub(crate) mod portable;

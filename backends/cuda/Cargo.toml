@@ -1,0 +1,11 @@
+[package]
+name = "blas-rust-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "NVIDIA cuBLAS backend for blas-rust matrix multiplication"
+repository = "https://github.com/usercoffee123/rust_blas"
+license-file.workspace = true
+publish = false
+
+[dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "dynamic-loading", "cuda-13000"] }

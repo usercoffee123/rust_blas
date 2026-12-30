@@ -196,6 +196,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   non-transposed and transposed products. These APIs require supported Apple
   Silicon and Clang with Arm SME support. See [the SME experiments](experiments/sme/README.md).
 
+## Use NVIDIA cuBLAS for FP32 GEMM
+
+Enable the `cuda` feature and use `CudaWorkspace`. The workspace loads the
+NVIDIA driver and cuBLAS at runtime through `cudarc`. The build needs no
+CUDA headers or compiler. GPU execution needs a compatible driver and
+cuBLAS shared library on the loader path. The workspace uses the first
+visible GPU. Set `CUDA_VISIBLE_DEVICES` before starting the process to
+choose a device.
+
+```rust
+# #[cfg(not(feature = "cuda"))]
+# fn main() {}
+# #[cfg(feature = "cuda")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use blas_rust::{CudaWorkspace, MatrixRef};
+
+    let mut work = CudaWorkspace::new();
+    let weights = vec![0.25_f32; 512 * 512];
+    let b = MatrixRef::new(&weights, 512, 512)?;
+    let rhs = work.prepare_rhs(b);
+    let mut output = vec![0.; 16 * 512];
+    for value in [1.0, 2.0] {
+        let batch = vec![value; 16 * 512];
+        let a = MatrixRef::new(&batch, 16, 512)?;
+        let route = work.mul_mat_into_prepared_rhs(a, &rhs, &mut output)?;
+        println!("{route:?}");
+        assert_eq!(output[0], 128. * value);
+    }
+    Ok(())
+}
+```
+
+For a single product use `work.mul_mat_into(a, b, &mut output)`.
+Use `mul_mat_into_with` for transpose and scaling. Results are ready in
+host memory when the call returns. Reuse the workspace to keep its stream,
+cuBLAS handle and staging buffers. Prepared weights stay on the original
+GPU and retain a borrowed host view for fallback.
+
+Small jobs, unavailable devices and failed submissions use the CPU.
+Check `CudaGemmBackend::Cuda` on each call to confirm GPU execution.
+`is_available()` initializes the device early. Full FP32 is the default.
+Use `work.set_allow_tf32(true)` to allow lower-precision TF32 inputs on
+supported hardware. This can change the numerical results.
+
+```sh
+BLAS_REQUIRE_CUDA=1 cargo test --locked --release --features cuda --test cuda
+./scripts/benchmark --suite core --provider openblas --provider cuda --case-id L3-sgemm-256x256x256-nn
+```
+
 ## Opt in to the Metal GPU
 
 Enable the Cargo feature `metal`. On Apple Silicon macOS, use
@@ -326,7 +375,7 @@ tools are installed. [Benchmark options](experiments/performance/blas-comparison
 
 Use `./scripts/benchmark --suite core --tier smoke` for a broader comparison
 and `--suite workflow` for end-to-end applications. The suite can compare
-OpenBLAS, BLIS, faer, and the supported Rust and Metal paths. [Benchmark suite](experiments/performance/benchmark-suite.md)
+OpenBLAS, BLIS, faer, and the supported Rust, CUDA and Metal paths. [Benchmark suite](experiments/performance/benchmark-suite.md)
 
 ### Find the implementation
 
@@ -334,7 +383,7 @@ OpenBLAS, BLIS, faer, and the supported Rust and Metal paths. [Benchmark suite](
 | --- | --- | --- |
 | Vector operations and strides | [Vector traits](src/vector.rs), [strided views](src/strided.rs) | [Level 1](tests/level1.rs) |
 | Matrix views and shape checks | [Views](src/matrix.rs), [checked options](src/ops.rs) | [Matrix views](tests/matrix.rs), [convenience methods](tests/ergonomics.rs) |
-| Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [SME](backends/sme), [Metal](backends/metal) | [Level 3](tests/level3.rs) |
+| Matrix multiplication and backend selection | [GEMM](src/level3.rs), [scalar dispatch](src/matrix/kernels.rs), [workspace dispatch](src/workspace.rs), [SME](backends/sme), [Metal](backends/metal), [CUDA](backends/cuda) | [Level 3](tests/level3.rs) |
 | Structured matrices | [Level 2 symmetric](src/level2/symmetric.rs), [Level 2 triangular](src/level2/triangular.rs), [Level 3 symmetric](src/level3/symmetric.rs), [rank updates](src/level3/rank_update.rs) | [Level 2](tests/level2.rs), [Level 3](tests/level3.rs) |
 | Solves and decompositions | [Dense API](src/linalg/dense.rs), [LU](src/lapack/lu.rs), [Cholesky](src/lapack/cholesky.rs), [LAPACK index](src/lapack.rs) | [Dense API](tests/linalg.rs), [LAPACK](tests/lapack.rs) |
 | Array layouts and packing | [ndarray adapter](src/ndarray_adapter.rs) | [Adapter tests](tests/ndarray_adapter.rs) |

@@ -90,6 +90,18 @@ class PlanTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "another benchmark process is using"):
                     LAUNCHER["run"](Namespace(list=False, catalog=False, out=root, resume=True))
 
+    def test_cuda_requires_a_device_and_an_fp32_product(self):
+        def reason(entry, visible=True):
+            paths = {"cuda": Path("worker")} if visible else {}
+            return LAUNCHER["supported"](entry, "cuda", Namespace(threads=1), paths,
+                                         set(), set(), False, False)
+
+        product = case(DISPATCH, precision="f32")
+        self.assertIn("NVIDIA", reason(product, visible=False))
+        self.assertIn("FP32", reason(case()))
+        self.assertEqual(reason(product), "")
+        self.assertEqual(reason(case(INTEL, precision="f32", engine="intel")), "")
+
     def test_provider_capability_reasons(self):
         def supports(entry, provider, *, exports=(), faer_ids=(), threads=1):
             return LAUNCHER["supported"](entry, provider, Namespace(threads=threads), {},

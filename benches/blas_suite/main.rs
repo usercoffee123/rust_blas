@@ -1,6 +1,13 @@
-#[cfg(feature = "metal")]
-use blas_rust::MetalWorkspace;
+#[cfg(all(
+    feature = "cuda",
+    any(not(feature = "metal"), not(target_os = "macos"))
+))]
+use blas_rust::CudaRhs as GpuRhs;
+#[cfg(all(feature = "metal", any(not(feature = "cuda"), target_os = "macos")))]
+use blas_rust::MetalRhs as GpuRhs;
 use blas_rust::{GemmBackend, GemmWorkspace};
+#[cfg(any(feature = "metal", feature = "cuda"))]
+use gpu::Workspace as GpuWorkspace;
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File};
@@ -17,6 +24,8 @@ mod compare_library;
 mod cases;
 mod ffi;
 mod fixture_data;
+#[path = "../support/gpu.rs"]
+mod gpu;
 mod kernels;
 mod lapack_cases;
 mod lapacke;
@@ -28,17 +37,17 @@ enum Backend {
     OpenBlas,
     Portable,
     Native,
-    Metal,
+    Gpu,
 }
 impl Backend {
-    const ALL: [Self; 4] = [Self::OpenBlas, Self::Portable, Self::Native, Self::Metal];
+    const ALL: [Self; 4] = [Self::OpenBlas, Self::Portable, Self::Native, Self::Gpu];
 
     fn name(self) -> &'static str {
         match self {
             Self::OpenBlas => "openblas",
             Self::Portable => "portable",
             Self::Native => "native",
-            Self::Metal => "metal",
+            Self::Gpu => gpu::NAME,
         }
     }
 
@@ -46,7 +55,7 @@ impl Backend {
         match self {
             Self::OpenBlas | Self::Portable => true,
             Self::Native => cfg!(feature = "sme"),
-            Self::Metal => cfg!(feature = "metal"),
+            Self::Gpu => cfg!(any(feature = "metal", feature = "cuda")),
         }
     }
 }
@@ -57,7 +66,7 @@ enum Route {
     OpenBlas = 1,
     Portable = 2,
     Sme = 4,
-    #[cfg(feature = "metal")]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     Gpu = 8,
     Lapacke = 16,
     LapackSme = 32,
@@ -70,7 +79,7 @@ impl Route {
             1 => "openblas",
             2 => "portable",
             4 => "sme",
-            8 => "gpu",
+            8 => gpu::ROUTE,
             16 => "openblas-lapacke",
             32 => "portable+sme",
             _ => "mixed",
@@ -87,8 +96,8 @@ impl Route {
 struct Context {
     portable: GemmWorkspace,
     native: GemmWorkspace,
-    #[cfg(feature = "metal")]
-    metal: MetalWorkspace,
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    gpu: GpuWorkspace,
     #[cfg(feature = "sme2-gemv")]
     sme: Option<blas_rust::sme::Sme>,
 }
@@ -237,7 +246,7 @@ impl Options {
                 "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_suite [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N | --sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--list | --catalog | --validate-only] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
+                    println!("blas_suite [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N | --sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--list | --catalog | --validate-only] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal|cuda ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -249,7 +258,7 @@ impl Options {
         if options.backends.is_empty() {
             options.backends = Backend::ALL
                 .into_iter()
-                .filter(|&mode| mode.compiled() && (!options.scaling || mode != Backend::Metal))
+                .filter(|&mode| mode.compiled() && (!options.scaling || mode != Backend::Gpu))
                 .collect();
         }
         for &backend in &options.backends {
@@ -264,7 +273,7 @@ impl Options {
             "multiple CPU workers require --scaling, which selects GEMM cases"
         );
         assert!(
-            !options.scaling || !options.backends.contains(&Backend::Metal),
+            !options.scaling || !options.backends.contains(&Backend::Gpu),
             "--scaling compares the three CPU arms"
         );
         assert!(
@@ -955,6 +964,14 @@ fn select_cases(options: &Options) -> Selection {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(feature = "cuda")]
+    if env::args().nth(1).as_deref() == Some("--probe-cuda") {
+        return if blas_rust::CudaWorkspace::new().is_available() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     let Some(options) = Options::parse() else {
         return std::process::ExitCode::SUCCESS;
     };
@@ -1001,8 +1018,8 @@ fn main() -> std::process::ExitCode {
     let ctx = Context {
         portable,
         native,
-        #[cfg(feature = "metal")]
-        metal: MetalWorkspace::new(),
+        #[cfg(any(feature = "metal", feature = "cuda"))]
+        gpu: GpuWorkspace::new(),
         #[cfg(feature = "sme2-gemv")]
         sme: blas_rust::sme::Sme::detect(),
     };
@@ -1013,13 +1030,12 @@ fn main() -> std::process::ExitCode {
             "SME unavailable; select portable and/or openblas"
         );
     }
-    #[cfg(feature = "metal")]
-    if (!fixtures.is_empty() || !application.is_empty())
-        && options.backends.contains(&Backend::Metal)
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    if (!fixtures.is_empty() || !application.is_empty()) && options.backends.contains(&Backend::Gpu)
     {
         assert!(
-            ctx.metal.is_available(),
-            "Metal unavailable; run with GPU access or select CPU backends"
+            ctx.gpu.is_available(),
+            "GPU unavailable; run with GPU access or select CPU backends"
         );
     }
     let config = std::env::var("OPENBLAS_VERBOSE").unwrap_or_default();
@@ -1121,11 +1137,11 @@ fn main() -> std::process::ExitCode {
     .unwrap();
     writeln!(
         metadata,
-        "compiled_sme={}\ncompiled_sme2_gemv={}\ncompiled_sme2_gemm={}\ncompiled_metal={}\ncompiled_threading={}",
+        "compiled_sme={}\ncompiled_sme2_gemv={}\ncompiled_sme2_gemm={}\ncompiled_metal={}\ncompiled_cuda={}\ncompiled_threading={}",
         cfg!(feature = "sme"),
         cfg!(feature = "sme2-gemv"),
         cfg!(feature = "sme2-gemm"),
-        cfg!(feature = "metal"),
+        cfg!(feature = "metal"), cfg!(feature = "cuda"),
         cfg!(feature = "threading"),
     )
     .unwrap();
@@ -1203,7 +1219,7 @@ fn main() -> std::process::ExitCode {
     )
     .unwrap();
     writeln!(summary,"case,level,backend,status,actual,rounds,median_ns,min_ns,max_ns,paired_speedup_vs_openblas,rate_unit,rate,prepare_us,timing,cpu_workers").unwrap();
-    writeln!(comparison,"case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,metal_us,metal_actual,timing,cpu_workers").unwrap();
+    writeln!(comparison,"case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,{0}_us,{0}_actual,timing,cpu_workers", gpu::NAME).unwrap();
     writeln!(
         validation,
         "case\tbackend\tactual\tinput_variant\toutput_index\tactual_value\treference_value"

@@ -18,7 +18,7 @@ trait Real: MatrixScalar + Copy + Debug + Into<f64> {
     fn from_f64(value: f64) -> Self;
     fn close(got: f64, expected: f64) -> bool;
     fn openblas(product: &Product<'_, Self>, output: &mut [Self]);
-    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route;
+    fn gpu(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route;
 }
 
 macro_rules! cblas_gemm {
@@ -64,22 +64,22 @@ impl Real for f32 {
 
     cblas_gemm!(cblas_sgemm);
 
-    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
-        #[cfg(feature = "metal")]
+    fn gpu(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
+        #[cfg(any(feature = "metal", feature = "cuda"))]
         {
             match ctx
-                .metal
+                .gpu
                 .mul_mat_into_with(product.a, product.b, output, product.options)
                 .unwrap()
             {
-                blas_rust::MetalGemmBackend::Metal => Route::Gpu,
-                blas_rust::MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
+                crate::gpu::Accelerated => Route::Gpu,
+                crate::gpu::Cpu(cpu) => Route::cpu(cpu),
             }
         }
-        #[cfg(not(feature = "metal"))]
+        #[cfg(not(any(feature = "metal", feature = "cuda")))]
         {
             let _ = (product, ctx, output);
-            unreachable!("Metal was not compiled in")
+            unreachable!("GPU was not compiled in")
         }
     }
 }
@@ -97,7 +97,7 @@ impl Real for f64 {
 
     cblas_gemm!(cblas_dgemm);
 
-    fn metal(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
+    fn gpu(product: &Product<'_, Self>, ctx: &mut Context, output: MatrixMut<'_, Self>) -> Route {
         Route::cpu(
             ctx.native
                 .mul_mat_into_with(product.a, product.b, output, product.options)
@@ -113,8 +113,8 @@ impl<T: Real> Product<'_, T> {
             return Route::OpenBlas;
         }
         let output = MatrixMut::new(output, self.case.m, self.case.n).unwrap();
-        if mode == Backend::Metal {
-            return T::metal(self, ctx, output);
+        if mode == Backend::Gpu {
+            return T::gpu(self, ctx, output);
         }
         let workspace = if mode == Backend::Portable {
             &mut ctx.portable

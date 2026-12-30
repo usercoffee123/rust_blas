@@ -1,9 +1,9 @@
-#[cfg(all(feature = "metal", feature = "threading"))]
+#[cfg(all(any(feature = "metal", feature = "cuda"), feature = "threading"))]
 use blas_rust::GemmWorkspace;
-#[cfg(feature = "metal")]
-use blas_rust::MetalWorkspace;
 use blas_rust::{GemmBackend, LinearAlgebraWorkspace};
 use cases::Case;
+#[cfg(any(feature = "metal", feature = "cuda"))]
+use gpu::Workspace as GpuWorkspace;
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File};
@@ -18,6 +18,8 @@ mod compare_library;
 mod cases;
 mod ffi;
 mod fixture_data;
+#[path = "../support/gpu.rs"]
+mod gpu;
 mod kernels;
 mod lapack_cases;
 mod lapack_fixture;
@@ -32,18 +34,18 @@ enum Backend {
     OpenBlas,
     Portable,
     Native,
-    Metal,
+    Gpu,
 }
 
 impl Backend {
-    const ALL: [Self; 4] = [Self::OpenBlas, Self::Portable, Self::Native, Self::Metal];
+    const ALL: [Self; 4] = [Self::OpenBlas, Self::Portable, Self::Native, Self::Gpu];
 
     fn name(self) -> &'static str {
         match self {
             Self::OpenBlas => "openblas",
             Self::Portable => "portable",
             Self::Native => "native",
-            Self::Metal => "metal",
+            Self::Gpu => gpu::NAME,
         }
     }
 
@@ -51,7 +53,7 @@ impl Backend {
         match self {
             Self::OpenBlas | Self::Portable => true,
             Self::Native => cfg!(feature = "sme2-gemm"),
-            Self::Metal => cfg!(feature = "metal"),
+            Self::Gpu => cfg!(any(feature = "metal", feature = "cuda")),
         }
     }
 }
@@ -62,7 +64,7 @@ enum Route {
     OpenBlas = 1,
     Portable = 2,
     Sme = 4,
-    #[cfg(feature = "metal")]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     Gpu = 8,
     Lapacke = 16,
     LapackSme = 32,
@@ -76,7 +78,7 @@ impl Route {
             1 => "openblas",
             2 => "portable",
             4 => "sme",
-            8 => "gpu",
+            8 => gpu::ROUTE,
             16 => "openblas-lapacke",
             32 => "portable+sme",
             64 => "custom",
@@ -96,8 +98,8 @@ impl Route {
 struct Context {
     portable: LinearAlgebraWorkspace,
     native: LinearAlgebraWorkspace,
-    #[cfg(feature = "metal")]
-    metal: MetalWorkspace,
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    gpu: GpuWorkspace,
 }
 
 struct Options {
@@ -194,7 +196,7 @@ impl Options {
                 "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_compare [--list | --catalog | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling for CPU GEMM | --threaded for all cases] [--threads N]");
+                    println!("blas_compare [--list | --catalog | --validate-only] [--out DIRECTORY]\n  [--all-sizes] [--sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--backend openblas|portable|native|metal|cuda ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--scaling for CPU GEMM | --threaded for all cases] [--threads N]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -203,7 +205,7 @@ impl Options {
         if options.backends.is_empty() {
             options.backends = Backend::ALL
                 .into_iter()
-                .filter(|&mode| mode.compiled() && (!options.scaling || mode != Backend::Metal))
+                .filter(|&mode| mode.compiled() && (!options.scaling || mode != Backend::Gpu))
                 .collect();
         }
         for &mode in &options.backends {
@@ -222,7 +224,7 @@ impl Options {
             "--scaling and --threaded select different protocols"
         );
         assert!(
-            !options.scaling || !options.backends.contains(&Backend::Metal),
+            !options.scaling || !options.backends.contains(&Backend::Gpu),
             "--scaling compares CPU arms"
         );
         assert!(
@@ -502,6 +504,14 @@ fn file_hash(path: &std::path::Path) -> String {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(feature = "cuda")]
+    if env::args().nth(1).as_deref() == Some("--probe-cuda") {
+        return if blas_rust::CudaWorkspace::new().is_available() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     let Some(options) = Options::parse() else {
         return std::process::ExitCode::SUCCESS;
     };
@@ -533,7 +543,7 @@ fn main() -> std::process::ExitCode {
                     .expect("initialize portable CPU workers");
             }
             if options.backends.contains(&Backend::Native)
-                || options.backends.contains(&Backend::Metal)
+                || options.backends.contains(&Backend::Gpu)
             {
                 native
                     .gemm_workspace()
@@ -546,20 +556,20 @@ fn main() -> std::process::ExitCode {
     let ctx = Context {
         portable,
         native,
-        #[cfg(feature = "metal")]
-        metal: {
+        #[cfg(any(feature = "metal", feature = "cuda"))]
+        gpu: {
             #[cfg(feature = "threading")]
             {
                 let mut fallback = GemmWorkspace::new();
-                if options.backends.contains(&Backend::Metal) {
+                if options.backends.contains(&Backend::Gpu) {
                     fallback
                         .set_num_threads(options.workers)
-                        .expect("initialize Metal fallback CPU workers");
+                        .expect("initialize GPU fallback CPU workers");
                 }
-                MetalWorkspace::with_cpu_fallback(fallback)
+                GpuWorkspace::with_cpu_fallback(fallback)
             }
             #[cfg(not(feature = "threading"))]
-            MetalWorkspace::new()
+            GpuWorkspace::new()
         },
     };
     #[cfg(feature = "sme")]
@@ -569,15 +579,15 @@ fn main() -> std::process::ExitCode {
             "SME unavailable; select CPU portable or OpenBLAS"
         );
     }
-    #[cfg(feature = "metal")]
-    if options.backends.contains(&Backend::Metal)
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    if options.backends.contains(&Backend::Gpu)
         && cases
             .iter()
             .any(|case| case.routine == cases::Routine::Sgemm)
     {
         assert!(
-            ctx.metal.is_available(),
-            "Metal unavailable; select CPU backends"
+            ctx.gpu.is_available(),
+            "GPU unavailable; select CPU backends"
         );
     }
     let (vendor, core, threads) = if compare_library::is_blis() {
@@ -654,12 +664,12 @@ fn main() -> std::process::ExitCode {
         "arguments={arguments:?}\ntier=large\nworkload=onemkl-2026.2\nall_sizes={}\nrounds={}\nseed={}\ncase_count={case_count}\nopenblas_config={vendor}\nopenblas_core={core}\nopenblas_threads={threads}\nopenblas_image={}\nopenblas_sha256={hash}\nbenchmark_sha256={}",
         options.all_sizes, options.rounds, options.seed, image.display(), file_hash(&env::current_exe().unwrap())).unwrap();
     writeln!(metadata,
-        "architecture={}\nos={}\ncpu={}\nrevision={}\nrustc={}\nworking_tree={:?}\ncompiled_sme2_gemm={}\ncompiled_metal={}\ncompiled_threading={}",
+        "architecture={}\nos={}\ncpu={}\nrevision={}\nrustc={}\nworking_tree={:?}\ncompiled_sme2_gemm={}\ncompiled_metal={}\ncompiled_cuda={}\ncompiled_threading={}",
         env::consts::ARCH, command_info("uname", &["-sr"]),
         command_info("sysctl", &["-n", "machdep.cpu.brand_string"]),
         command_info("git", &["rev-parse", "HEAD"]), command_info("rustc", &["--version"]),
         command_info("git", &["status", "--porcelain"]), cfg!(feature = "sme2-gemm"),
-        cfg!(feature = "metal"), cfg!(feature = "threading")).unwrap();
+        cfg!(feature = "metal"), cfg!(feature = "cuda"), cfg!(feature = "threading")).unwrap();
     writeln!(metadata,
         "workflow_rounds={}\norder_seed={}\ntiming=routine\ncpu_workers_requested={}\nscaling={}\nthreaded_workspaces={}\nsample_ms={}\nintel_warmup_calls={INTEL_WARMUP_CALLS}\nintel_timed_calls={INTEL_TIMED_CALLS}",
         options.rounds, options.order_seed, options.workers, options.scaling || options.threaded,
@@ -671,7 +681,7 @@ fn main() -> std::process::ExitCode {
     let mut validation = BufWriter::new(File::create(out.join("validation.tsv")).unwrap());
     writeln!(raw, "case,round,backend,actual,calls,timed_seconds,ns_per_call,prepare_us,timing,cpu_workers,wall_seconds").unwrap();
     writeln!(summary, "case,level,backend,status,actual,rounds,median_ns,min_ns,max_ns,paired_speedup_vs_openblas,rate_unit,rate,prepare_us,timing,cpu_workers").unwrap();
-    writeln!(comparison, "case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,metal_us,metal_actual,timing,cpu_workers").unwrap();
+    writeln!(comparison, "case,level,openblas_us,openblas_actual,portable_us,portable_actual,native_us,native_actual,{0}_us,{0}_actual,timing,cpu_workers", gpu::NAME).unwrap();
     writeln!(
         validation,
         "case\tbackend\tactual\tinput_variant\toutput_index\tactual_value\treference_value"

@@ -1,7 +1,7 @@
 # Adding a BLAS backend
 
 The public matrix and vector views describe host memory. `src/backend` holds
-portable kernels and the built-in SME and Metal adapters. `src/workspace`
+portable kernels and the built-in SME, Metal and CUDA adapters. `src/workspace`
 validates requests, manages CPU worker pools, and supplies fallback execution.
 Blocked BLAS and LAPACK use the same workspace for their matrix products.
 
@@ -59,3 +59,26 @@ least a supported case, a declined case, transposed or padded storage, and an
 invalid shape. Test device-unavailable behavior on a host without your
 accelerator. Measure transfers and warm versus first-use latency when setting
 GPU crossovers.
+
+
+## NVIDIA CUDA
+
+[The workspace](src/backend/cuda.rs) offers a checked call to a borrowed
+kernel before invoking its configured CPU fallback. It estimates transfer
+volume from the logical matrix shapes, omits the B upload for prepared
+operands and omits the C upload for zero beta. A cold workspace requires
+more work to trigger automatic initialization. These are dispatch heuristics,
+so measure representative shapes on the target device.
+
+[The driver](backends/cuda/src/lib.rs) packs logical rows into reusable
+pinned buffers. cuBLAS sees column-major transposes of those buffers.
+To compute the transpose of the requested product it takes B before A,
+swaps their operation flags, and uses dimensions N, M, K. Device leading
+dimensions are the stored column counts. The host output changes only
+after successful synchronization. A synchronization error disables the
+workspace's GPU path. Create a fresh workspace after device recovery.
+
+Prepared operands own an immutable device allocation and retain the
+originating stream. Another workspace uses the CPU host view. The default
+compute mode is `CUBLAS_COMPUTE_32F_PEDANTIC`. TF32 requires an explicit
+opt-in and is excluded from the standard FP32 benchmark comparison.

@@ -1,7 +1,5 @@
 use super::*;
 use crate::ffi;
-#[cfg(feature = "metal")]
-use blas_rust::MetalGemmBackend;
 
 pub(super) fn run(
     runner: &mut Runner,
@@ -42,9 +40,9 @@ pub(super) fn run(
         "GFLOP/s",
         |ctx, mode| {
             let mut output = vec![0.; reuse * plane];
-            #[cfg(feature = "metal")]
-            let prepared = if mode == Backend::Metal && reuse > 1 {
-                ctx.metal
+            #[cfg(any(feature = "metal", feature = "cuda"))]
+            let prepared = if mode == Backend::Gpu && reuse > 1 {
+                ctx.gpu
                     .prepare_rhs_for(
                         mat(&inputs[..plane], rows, width),
                         b,
@@ -94,22 +92,22 @@ pub(super) fn run(
                                 .map_err(|e| e.to_string())?,
                         )
                     }
-                    #[cfg(feature = "metal")]
-                    Backend::Metal => {
+                    #[cfg(any(feature = "metal", feature = "cuda"))]
+                    Backend::Gpu => {
                         let a = mat(a, rows, width);
                         let backend = if let Some(prepared) = &prepared {
-                            ctx.metal.mul_mat_into_prepared_rhs(a, prepared, c)
+                            ctx.gpu.mul_mat_into_prepared_rhs(a, prepared, c)
                         } else {
-                            ctx.metal.mul_mat_into(a, b, c)
+                            ctx.gpu.mul_mat_into(a, b, c)
                         }
                         .map_err(|e| e.to_string())?;
                         match backend {
-                            MetalGemmBackend::Metal => Route::Gpu,
-                            MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
+                            crate::gpu::Accelerated => Route::Gpu,
+                            crate::gpu::Cpu(cpu) => Route::cpu(cpu),
                         }
                     }
-                    #[cfg(not(feature = "metal"))]
-                    Backend::Metal => unreachable!("Metal backend was not compiled in"),
+                    #[cfg(not(any(feature = "metal", feature = "cuda")))]
+                    Backend::Gpu => unreachable!("GPU backend was not compiled in"),
                 };
                 observed_route = Some(match observed_route {
                     Some(first) if first != route => Route::Mixed,

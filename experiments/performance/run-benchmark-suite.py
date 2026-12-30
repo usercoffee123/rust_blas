@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import random
 import runpy
+import shutil
 from statistics import median
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 LEGACY = runpy.run_path(str(HERE / "run-blas-comparison.py"))
-PROVIDERS = ("openblas", "portable", "native", "metal", "blis", "faer", "mlx")
+PROVIDERS = ("openblas", "portable", "native", "metal", "cuda", "blis", "faer", "mlx")
 SUITES = ("core", "intel", "dispatch", "workflow")
 TIERS = {"smoke": "small", "standard": "small", "extended": "medium", "exhaustive": "large"}
 WORKER_FIELDS = (
@@ -167,12 +168,14 @@ def supported(case, provider, args, paths, exports, faer_ids, native, gpu):
     broad = case["engine"] == "broad"
     if provider == "native" and not native:
         return "the host does not expose SME2 and FP64 ZA"
-    if provider == "metal":
-        if not gpu:
+    if provider in ("metal", "cuda"):
+        if provider == "cuda" and "cuda" not in paths:
+            return "CUDA requires a visible NVIDIA GPU, driver and cuBLAS"
+        if provider == "metal" and not gpu:
             return "Metal requires Apple Silicon macOS"
         if not (case["precision"] == "f32" and case["routine"] == "gemm"
                 or name.startswith(("workflow-inference-", "workflow-reuse-sgemm-"))):
-            return "outside the FP32 Metal comparison"
+            return f"outside the FP32 {provider} comparison"
         if broad and args.threads > 1:
             return "the broad worker sweep covers CPU GEMM"
     if broad and args.threads > 1 and (
@@ -229,6 +232,8 @@ def prepare(args, out):
         features += ["sme2-gemm", "sme2-gemv"]
     if gpu and "metal" in providers:
         features.append("metal")
+    if "cuda" in providers and sys.platform != "darwin":
+        features.append("cuda")
     if args.threads > 1:
         features.append("threading")
     binaries = {}
@@ -249,7 +254,14 @@ def prepare(args, out):
 
     paths = {}
     provenance = {}
-    if set(providers) & {"openblas", "portable", "native", "metal"}:
+    if "cuda" in features:
+        worker = next(iter(binaries.values()))
+        if subprocess.run([str(worker), "--probe-cuda"], cwd=REPO).returncode == 0:
+            paths["cuda"] = worker
+            provenance["cuda"] = {"compute": "FP32 pedantic",
+                                  "devices": info("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader") if shutil.which("nvidia-smi") else "",
+                                  "visible": os.environ.get("CUDA_VISIBLE_DEVICES")}
+    if set(providers) & {"openblas", "portable", "native", "metal", "cuda"}:
         directory = LEGACY["resolve_openblas"](args)
         library = paths["openblas"] = LEGACY["shared_library"](directory).resolve(strict=True)
         if not LEGACY["usable_openblas"](directory, args.threads):
@@ -289,7 +301,7 @@ def prepare(args, out):
             reason = supported(case, provider, args, paths, exports, faer_ids, native, gpu)
             peak = case["peak_bytes"]
             # A worker may have both host-visible and provider-owned staging.
-            if provider in ("metal", "mlx") and case["engine"] == "broad":
+            if provider in ("metal", "cuda", "mlx") and case["engine"] == "broad":
                 peak *= 2
             if reason:
                 status = "unsupported"

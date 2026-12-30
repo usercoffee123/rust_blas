@@ -500,11 +500,11 @@ pub(super) fn fixed_product(
     let mut b_scratch = sme
         .as_ref()
         .map(|sme| vec![0.; sme.recommended_b_scratch_len(m, n, k)]);
-    #[cfg(feature = "metal")]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     let b = mat(&weights[0], k, n);
-    #[cfg(feature = "metal")]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     let mut prepared_b = None;
-    #[cfg(not(any(feature = "sme", feature = "metal")))]
+    #[cfg(not(any(feature = "sme", any(feature = "metal", feature = "cuda"))))]
     let _ = ready;
 
     measure_state(
@@ -536,17 +536,17 @@ pub(super) fn fixed_product(
             } else {
                 prepare_us
             };
-            #[cfg(feature = "metal")]
+            #[cfg(any(feature = "metal", feature = "cuda"))]
             let fresh_b;
-            #[cfg(feature = "metal")]
+            #[cfg(any(feature = "metal", feature = "cuda"))]
             let mut prepare_us = prepare_us;
-            #[cfg(feature = "metal")]
-            let packed_b = if mode == Backend::Metal && matches!(fixed, Fixed::Right) {
+            #[cfg(any(feature = "metal", feature = "cuda"))]
+            let packed_b = if mode == Backend::Gpu && matches!(fixed, Fixed::Right) {
                 if ready {
                     if prepared_b.is_none() {
                         let start = Instant::now();
                         let prepared = ctx
-                            .metal
+                            .gpu
                             .prepare_rhs_for(
                                 mat(&activations[0], m, k),
                                 b,
@@ -562,7 +562,7 @@ pub(super) fn fixed_product(
                     prepared_b.as_ref().and_then(Option::as_ref)
                 } else {
                     fresh_b = ctx
-                        .metal
+                        .gpu
                         .prepare_rhs_for(
                             mat(&activations[0], m, k),
                             b,
@@ -615,18 +615,18 @@ pub(super) fn fixed_product(
                             .map_err(|e| e.to_string())?;
                         Route::Sme
                     }
-                    #[cfg(feature = "metal")]
-                    Backend::Metal => {
+                    #[cfg(any(feature = "metal", feature = "cuda"))]
+                    Backend::Gpu => {
                         let a = mat(a, m, k);
                         let used = if let Some(rhs) = packed_b {
-                            ctx.metal.mul_mat_into_prepared_rhs(a, rhs, output)
+                            ctx.gpu.mul_mat_into_prepared_rhs(a, rhs, output)
                         } else {
-                            ctx.metal.mul_mat_into(a, mat(b, k, n), output)
+                            ctx.gpu.mul_mat_into(a, mat(b, k, n), output)
                         }
                         .map_err(|e| e.to_string())?;
                         match used {
-                            blas_rust::MetalGemmBackend::Metal => Route::Gpu,
-                            blas_rust::MetalGemmBackend::Cpu(route) => Route::cpu(route),
+                            crate::gpu::Accelerated => Route::Gpu,
+                            crate::gpu::Cpu(route) => Route::cpu(route),
                         }
                     }
                     _ => {

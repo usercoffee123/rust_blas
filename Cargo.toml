@@ -11,7 +11,7 @@ autobenches = false
 include = ["src/**", "benches/**", "tests/**", "build.rs", "README.md", "LAPACK.md", "BACKENDS.md"]
 
 [workspace]
-members = ["backends/metal", "backends/sme"]
+members = ["backends/cuda", "backends/metal", "backends/sme"]
 default-members = ["."]
 resolver = "2"
 
@@ -28,6 +28,7 @@ ndarray = { version = "0.17", optional = true }
 rayon = { version = "1.12", optional = true }
 blas-rust-sme = { version = "0.1.0", path = "backends/sme", optional = true }
 blas-rust-metal = { version = "0.1.0", path = "backends/metal", optional = true }
+blas-rust-cuda = { version = "0.1.0", path = "backends/cuda", optional = true }
 faer = { version = "=0.24.4", default-features = false, features = ["std", "rayon", "linalg"], optional = true }
 
 [features]
@@ -37,6 +38,7 @@ sme = ["dep:blas-rust-sme"]
 sme2-gemv = ["sme", "blas-rust-sme/sme2-gemv"]
 sme2-gemm = ["sme", "blas-rust-sme/sme2-gemm"]
 metal = ["dep:blas-rust-metal"]
+cuda = ["dep:blas-rust-cuda"]
 openblas-bench = []
 bench-faer = ["dep:faer"]
 reference-blas = []

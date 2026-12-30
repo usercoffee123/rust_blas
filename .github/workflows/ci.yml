@@ -18,6 +18,8 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features sme2-gemv
       - run: cargo test --locked --features metal
+      - name: Check CUDA fallback without a GPU
+        run: CUDA_VISIBLE_DEVICES=-1 cargo test --locked --release --features cuda --test cuda
 
   ndarray-downstream:
     name: Rust ndarray integration (${{ matrix.os }})

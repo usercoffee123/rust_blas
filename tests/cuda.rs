@@ -1,0 +1,135 @@
+#![cfg(feature = "cuda")]
+
+use blas_rust::{CudaGemmBackend, CudaWorkspace, GemmOptions, MatrixMut, MatrixRef, Transpose};
+
+fn workspace() -> (CudaWorkspace, CudaGemmBackend) {
+    let ws = CudaWorkspace::new();
+    let route = if ws.is_available() {
+        assert_ne!(std::env::var("CUDA_VISIBLE_DEVICES").as_deref(), Ok("-1"));
+        CudaGemmBackend::Cuda
+    } else {
+        assert!(
+            std::env::var_os("BLAS_REQUIRE_CUDA").is_none(),
+            "CUDA required"
+        );
+        CudaGemmBackend::Cpu(blas_rust::GemmBackend::Portable)
+    };
+    (ws, route)
+}
+
+#[test]
+fn padded_products_all_orientations_reuse_and_resize() {
+    let (mut ws, route) = workspace();
+    for (m, n, k) in [(129, 133, 131), (257, 137, 159), (128, 128, 128)] {
+        for ta in [false, true] {
+            for tb in [false, true] {
+                let (ar, ac) = if ta { (k, m) } else { (m, k) };
+                let (br, bc) = if tb { (n, k) } else { (k, n) };
+                let (lda, ldb, ldc) = (ac + 2, bc + 3, n + 5);
+                let pattern = |len, step: usize| {
+                    (0..len)
+                        .map(|i| ((i * step % 17) as f32 - 8.) / 8.)
+                        .collect::<Vec<_>>()
+                };
+                let y = pattern((br - 1) * ldb + bc, 7);
+                let b = MatrixRef::with_stride(&y, br, bc, ldb).unwrap();
+                let rhs = ws.prepare_rhs(b);
+                for i in 0..3 {
+                    let x = pattern((ar - 1) * lda + ac, 3 + i);
+                    let a = MatrixRef::with_stride(&x, ar, ac, lda).unwrap();
+                    let mut out = vec![123.; (m - 1) * ldc + n];
+                    for row in out.chunks_mut(ldc) {
+                        row[..n].fill(if i == 1 { 3. } else { f32::NAN });
+                    }
+                    let mut expected = out.clone();
+                    let opts = GemmOptions {
+                        op_a: if ta {
+                            Transpose::Transpose
+                        } else {
+                            Transpose::None
+                        },
+                        op_b: if tb {
+                            Transpose::ConjugateTranspose
+                        } else {
+                            Transpose::None
+                        },
+                        alpha: -0.75,
+                        beta: if i == 1 { 0.5 } else { 0. },
+                    };
+                    a.mul_mat_into_with(
+                        b,
+                        MatrixMut::with_stride(&mut expected, m, n, ldc).unwrap(),
+                        opts,
+                    )
+                    .unwrap();
+                    let c = MatrixMut::with_stride(&mut out, m, n, ldc).unwrap();
+                    let actual = if i == 0 {
+                        ws.mul_mat_into_with(a, b, c, opts)
+                    } else {
+                        ws.mul_mat_into_with_prepared_rhs(a, &rhs, c, opts)
+                    }
+                    .unwrap();
+                    assert_eq!(actual, route);
+                    assert_eq!(out, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_rhs_is_tied_to_its_workspace_and_host_fallback_preserves_beta() {
+    let (mut ws, route) = workspace();
+    let n = 128;
+    let x = vec![1.; n * n];
+    let a = MatrixRef::new(&x, n, n).unwrap();
+    let mut c = vec![2.; n * n];
+    let rhs = ws
+        .prepare_rhs_for(a, a, &mut c, GemmOptions::default())
+        .unwrap()
+        .unwrap();
+    let mut other = CudaWorkspace::new();
+    let opts = GemmOptions {
+        beta: 3.,
+        ..Default::default()
+    };
+    assert!(matches!(
+        other
+            .mul_mat_into_with_prepared_rhs(a, &rhs, &mut c, opts)
+            .unwrap(),
+        CudaGemmBackend::Cpu(_)
+    ));
+    assert!(c.iter().all(|&v| v == 134.));
+    ws.set_allow_tf32(true);
+    assert_eq!(
+        ws.mul_mat_into_prepared_rhs(a, &rhs, &mut c).unwrap(),
+        route
+    );
+    assert!(c.iter().all(|&v| v == 128.));
+}
+
+#[test]
+fn small_invalid_and_empty_calls_preserve_cpu_semantics() {
+    let mut ws = CudaWorkspace::new();
+    let a = MatrixRef::new(&[2.], 1, 1).unwrap();
+    let mut c = [7., 9.];
+    let bad = MatrixMut::new(&mut c, 1, 2).unwrap();
+    assert!(ws.mul_mat_into(a, a, bad).is_err());
+    assert_eq!(c, [7., 9.]);
+    assert!(ws
+        .prepare_rhs_for(a, a, &mut c, GemmOptions::default())
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        ws.mul_mat_into(a, a, &mut c).unwrap(),
+        CudaGemmBackend::Cpu(_)
+    ));
+    assert_eq!(c, [4., 9.]);
+    let x = MatrixRef::new(&[], 1, 0).unwrap();
+    let y = MatrixRef::new(&[], 0, 1).unwrap();
+    assert!(matches!(
+        ws.mul_mat_into(x, y, &mut c).unwrap(),
+        CudaGemmBackend::Cpu(_)
+    ));
+    assert_eq!(c, [0., 9.]);
+}

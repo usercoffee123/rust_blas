@@ -32,6 +32,7 @@ continues to run the 21-case comparison and write the earlier formats.
 | openblas | CBLAS and LAPACKE with an explicitly identified LP64 shared image. Set --openblas-dir to choose an existing build. |
 | portable | Portable Rust, using caller-visible layouts and scratch behavior. |
 | native | The Rust workspace with optional Apple SME/SME2. The actual route identifies portable fallbacks. |
+| cuda | NVIDIA cuBLAS FP32 GEMM and matching inference and weight reuse workflows. The worker probes the first visible device. Actual routes distinguish `cuda` from CPU fallback. |
 | metal | Rust FP32 candidate operations with the actual GPU or CPU route recorded. |
 | blis | A separate process loads the pinned BLIS CBLAS build with pthreads, or the image supplied through --blis-lib. Real and complex GEMM and selected CBLAS Level 1–3 routines are eligible. |
 | faer | Pinned faer in an isolated Rust worker for supported dense products, in-place Intel factorizations, and repeated solves. Nontrivial GEMM beta uses a timed scale followed by accumulation, and has its own route label. |
@@ -56,6 +57,16 @@ cases distinct from benchmarks of the real LAPACKE routines.
     ./scripts/benchmark --suite workflow --tier smoke \
       --case-id workflow-inference-sgemm-16x512x512-reuse8 \
       --provider openblas --provider metal --provider mlx --mlx-python .venv/bin/python
+
+For CUDA comparisons the runner loads cuBLAS dynamically and uses the
+same host-visible outputs as the CPU providers. The timed calls include
+transfers and synchronization. Reuse-only cases record preparation
+separately. Check the actual route column for small jobs.
+
+    ./scripts/benchmark --suite core --suite workflow --tier exhaustive \
+      --provider openblas --provider portable --provider cuda \
+      --case-id L3-sgemm-1024x1024x1024-nn \
+      --case-id workflow-inference-sgemm-16x512x512-reuse8
 
 ## Freeze and reproduce a comparison
 

@@ -1,5 +1,7 @@
 use super::cases::{Case, Op, Precision};
 use super::fixture_data::Data;
+#[cfg(any(feature = "metal", feature = "cuda"))]
+use super::GpuRhs;
 use super::{ffi, Backend, Context, Route, Runner};
 #[cfg(feature = "sme2-gemv")]
 use blas_rust::GemvBackend;
@@ -7,8 +9,6 @@ use blas_rust::{
     level2, Complex32, Complex64, Diagonal, GemmOptions, GemvOptions, MatrixMut, MatrixRef,
     MatrixScalar, Side, Strided, StridedMut, Transpose, Triangle,
 };
-#[cfg(feature = "metal")]
-use blas_rust::{MetalGemmBackend, MetalRhs};
 use std::fmt::Debug;
 use std::hint::black_box;
 use std::time::Instant;
@@ -280,7 +280,7 @@ trait Value: MatrixScalar + Copy + Debug {
         Route::Portable
     }
     fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a>;
-    fn metal(
+    fn gpu(
         call: &Product<'_, Self>,
         ctx: &mut Context,
         out: &mut [Self],
@@ -414,11 +414,11 @@ macro_rules! open_kernels {
         }
     };
 }
-macro_rules! cpu_metal {
+macro_rules! cpu_gpu {
     () => {
         type Prepared<'a> = ();
         fn prepare(_: &Context, _: MatrixRef<'_, Self>) {}
-        fn metal(
+        fn gpu(
             call: &Product<'_, Self>,
             ctx: &mut Context,
             out: &mut [Self],
@@ -429,10 +429,10 @@ macro_rules! cpu_metal {
     };
 }
 impl Value for f32 {
-    #[cfg(not(feature = "metal"))]
-    cpu_metal!();
-    #[cfg(feature = "metal")]
-    type Prepared<'a> = MetalRhs<'a>;
+    #[cfg(not(any(feature = "metal", feature = "cuda")))]
+    cpu_gpu!();
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    type Prepared<'a> = GpuRhs<'a>;
     fn make(re: f64, _: f64) -> Self {
         re as Self
     }
@@ -449,9 +449,9 @@ impl Value for f32 {
         cblas_ssyrk,
         |x: &f32| *x
     );
-    #[cfg(feature = "metal")]
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     fn prepare<'a>(ctx: &Context, b: MatrixRef<'a, Self>) -> Self::Prepared<'a> {
-        ctx.metal.prepare_rhs(b)
+        ctx.gpu.prepare_rhs(b)
     }
     #[cfg(feature = "sme2-gemv")]
     fn cpu_gemv(
@@ -475,8 +475,8 @@ impl Value for f32 {
             }
         }
     }
-    #[cfg(feature = "metal")]
-    fn metal(
+    #[cfg(any(feature = "metal", feature = "cuda"))]
+    fn gpu(
         call: &Product<'_, Self>,
         ctx: &mut Context,
         c: &mut [Self],
@@ -484,16 +484,16 @@ impl Value for f32 {
     ) -> Route {
         let out = call.output(c);
         let route = if let Some(b) = prepared {
-            ctx.metal
+            ctx.gpu
                 .mul_mat_into_with_prepared_rhs(call.av, b, out, call.options)
         } else {
-            ctx.metal
+            ctx.gpu
                 .mul_mat_into_with(call.av, call.bv, out, call.options)
         }
         .unwrap();
         match route {
-            MetalGemmBackend::Metal => Route::Gpu,
-            MetalGemmBackend::Cpu(cpu) => Route::cpu(cpu),
+            crate::gpu::Accelerated => Route::Gpu,
+            crate::gpu::Cpu(cpu) => Route::cpu(cpu),
         }
     }
 }
@@ -514,7 +514,7 @@ impl Value for f64 {
         ffi::cblas_dsyrk,
         |x: &f64| *x
     );
-    cpu_metal!();
+    cpu_gpu!();
     #[cfg(feature = "sme2-gemv")]
     fn cpu_gemv(
         ctx: &Context,
@@ -552,7 +552,7 @@ macro_rules! complex {
                     && <$p as Value>::close(got.im, expected.im)
             }
             open_kernels!($gemm, $gemv, $gbmv, $syrk, |x: &$ty| std::ptr::from_ref(x));
-            cpu_metal!();
+            cpu_gpu!();
         }
     };
 }
@@ -621,7 +621,7 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
         .collect();
     let bv = MatrixRef::with_stride(&b, br, bc, bc + case.pad).unwrap();
     let start = Instant::now();
-    let prepared = (case.prepared && runner.options.backends.contains(&Backend::Metal))
+    let prepared = (case.prepared && runner.options.backends.contains(&Backend::Gpu))
         .then(|| V::prepare(&runner.ctx, bv));
     let setup = prepared
         .as_ref()
@@ -674,7 +674,7 @@ fn gemm<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
                     V::open_gemm(&call, out);
                     Route::OpenBlas
                 }
-                Backend::Metal => V::metal(&call, ctx, out, prepared.as_ref()),
+                Backend::Gpu => V::gpu(&call, ctx, out, prepared.as_ref()),
                 _ => call.cpu(ctx, mode, out),
             }
         },
@@ -728,7 +728,7 @@ fn gemm_batch<V: Value>(runner: &mut Runner, case: &Case, data: &mut Data) {
                         V::open_gemm(product, c);
                         Route::OpenBlas
                     }
-                    Backend::Metal => V::metal(product, ctx, c, None),
+                    Backend::Gpu => V::gpu(product, ctx, c, None),
                     _ => product.cpu(ctx, mode, c),
                 };
             }
