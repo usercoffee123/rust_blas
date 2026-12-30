@@ -240,7 +240,11 @@ where
                     } else {
                         &scratch.right[j * len..(j + 1) * len]
                     };
-                    T::Real::tile(cpu, panel, rhs, &mut tile);
+                    if n - start <= nr / 2 {
+                        T::Real::half_tile(cpu, panel, rhs, &mut tile);
+                    } else {
+                        T::Real::tile(cpu, panel, rhs, &mut tile);
+                    }
                     for (i, values) in tile[..rows].iter().enumerate() {
                         let dst = &mut call.out.row_mut(row + i)[start..n.min(start + nr)];
                         for (c, v) in dst.iter_mut().zip(values.chunks_exact(T::PARTS)) {

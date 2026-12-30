@@ -16,16 +16,22 @@ macro_rules! products {
         #[test]
         fn $name() {
             let value: fn(usize) -> $ty = $value;
-            let (m, n, k) = (7, 133, 131);
-            let input: Vec<_> = (0..(k + 3) * (n + 3)).map(value).collect();
+            let (m, max_n, k) = (7, 145, 259);
+            let input: Vec<_> = (0..(k + 3) * (max_n + 3)).map(value).collect();
             let mut ws = GemmWorkspace::portable();
             for cpu in cpus() {
                 let mut kernel = X86::new(cpu);
-                for (op_a, op_b) in [
-                    (N, N),
-                    (T, N),
-                    (N, T),
-                    (ConjugateTranspose, ConjugateTranspose),
+                // Exercise both sides of the half-tile cutoff and a
+                // partial second depth panel with ordinary and packed B.
+                let lanes = cpu.bytes() / size_of::<$ty>();
+                for (op_a, op_b, n) in [
+                    (N, N, 133),
+                    (N, N, 128 + lanes),
+                    (N, N, 129 + lanes),
+                    (T, N, 133),
+                    (N, T, 133),
+                    (ConjugateTranspose, ConjugateTranspose, 133),
+                    (ConjugateTranspose, ConjugateTranspose, 129),
                 ] {
                     let (ar, ac) = if op_a == N { (m, k) } else { (k, m) };
                     let (br, bc) = if op_b == N { (k, n) } else { (n, k) };

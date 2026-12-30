@@ -164,6 +164,22 @@ macro_rules! kernels {
                 }
             }
 
+            #[target_feature(enable = $feature)]
+            pub(super) unsafe fn half_tile(a: &[[$t; MR]], b: &[$t], out: &mut [[$t; 32]; MR]) {
+                let mut sums = [$splat(0.); MR];
+                for (a, b) in a.iter().zip(b.as_chunks::<{ 2 * $w }>().0) {
+                    // SAFETY: the first vector of each full packed row is present.
+                    let lo = unsafe { $load(b.as_ptr()) };
+                    for (sum, &v) in sums.iter_mut().zip(a) {
+                        *sum = $fma($splat(v), lo, *sum);
+                    }
+                }
+                for (dst, lo) in out.iter_mut().zip(sums) {
+                    // SAFETY: a vector fits in each 32-element row.
+                    unsafe { $store(dst.as_mut_ptr(), lo); }
+                }
+            }
+
             // Keep the input vector hot across four rows. Two independent
             // accumulators per row hide FMA latency without spilling on AVX2.
             #[target_feature(enable = $feature)]
@@ -523,6 +539,10 @@ pub trait Real: Copy {
     );
     fn small(cpu: Cpu, shape: [usize; 3], a: &[Self], b: &[Self], c: &mut [Self]) -> bool;
     fn tile(cpu: Cpu, a: &[[Self; MR]], b: &[Self], out: &mut [[Self; 32]; MR]);
+    /// Compute the first vector of a tile. The RHS retains its full packed stride.
+    fn half_tile(cpu: Cpu, a: &[[Self; MR]], b: &[Self], out: &mut [[Self; 32]; MR]) {
+        Self::tile(cpu, a, b, out);
+    }
     fn dot(cpu: Cpu, x: &[Self], y: &[Self]) -> Self;
     fn update(cpu: Cpu, alpha: Self, x: Option<&[Self]>, y: &mut [Self]);
     fn complex_dot(cpu: Cpu, x: &[Self], y: &[Self], conj: bool) -> [Self; 2];
@@ -590,6 +610,17 @@ macro_rules! dispatch {
                         $large::tile(a, b, out)
                     } else {
                         $small::tile(a, b, out)
+                    }
+                }
+            }
+            fn half_tile(cpu: Cpu, a: &[[Self; MR]], b: &[Self], out: &mut [[Self; 32]; MR]) {
+                assert_eq!(b.len(), a.len() * (2 * cpu.bytes() / size_of::<Self>()));
+                // SAFETY: Cpu guarantees the selected target features.
+                unsafe {
+                    if cpu.wide {
+                        $large::half_tile(a, b, out)
+                    } else {
+                        $small::half_tile(a, b, out)
                     }
                 }
             }
