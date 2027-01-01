@@ -125,6 +125,7 @@ struct Options {
     order_seed: u64,
     timing: Timing,
     scaling: bool,
+    cpu_sweep: bool,
     workers: NonZeroUsize,
     list: bool,
     catalog: bool,
@@ -164,6 +165,7 @@ impl Options {
             order_seed: 20261212,
             timing: Timing::Routine,
             scaling: false,
+            cpu_sweep: false,
             workers: NonZeroUsize::MIN,
             list: false,
             catalog: false,
@@ -246,6 +248,7 @@ impl Options {
                         other => panic!("unknown timing mode {other}"),
                     }
                 }
+                "--cpu-sweep" => options.cpu_sweep = true,
                 "--scaling" => options.scaling = true,
                 "--threads" => {
                     options.workers = value().parse().expect("positive CPU worker count")
@@ -255,7 +258,7 @@ impl Options {
                 "--validate-only" => options.validate_only = true,
                 "--bench" => {}
                 "--help" | "-h" => {
-                    println!("blas_suite [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N | --sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--list | --catalog | --validate-only] [--blas-only]\n  [--timing routine|include-reset] [--scaling --threads N]\n  [--backend openblas|portable|native|metal|cuda ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
+                    println!("blas_suite [--tier small|medium|large] [--out DIRECTORY]\n  [--seconds N | --sample-ms N] [--rounds N] [--seed N] [--order-seed N]\n  [--list | --catalog | --validate-only] [--blas-only]\n  [--timing routine|include-reset] [--scaling | --cpu-sweep] [--threads N]\n  [--backend openblas|portable|native|metal|cuda ...]\n  [--case SUBSTRING ...] [--case-id ID ...] [--case-file FILE]\n  [--profile-ms N with exactly one --backend and the signpost library]");
                     return None;
                 }
                 _ => panic!("unknown argument {arg}"),
@@ -278,8 +281,15 @@ impl Options {
             );
         }
         assert!(
-            options.workers.get() == 1 || options.scaling,
-            "multiple CPU workers require --scaling, which selects GEMM cases"
+            options.workers.get() == 1 || options.scaling || options.cpu_sweep,
+            "multiple CPU workers require --scaling or --cpu-sweep"
+        );
+        assert!(
+            !options.cpu_sweep
+                || (!options.scaling
+                    && cfg!(feature = "threading")
+                    && options.backends == [Backend::OpenBlas, Backend::Portable]),
+            "--cpu-sweep requires threading and --backend openblas --backend portable"
         );
         assert!(
             !options.scaling || !options.backends.contains(&Backend::Gpu),
@@ -948,7 +958,7 @@ fn select_cases(options: &Options) -> Selection {
         lapack_cases::inventory(options.tier, &options.exact_cases)
     };
     lapack.retain(|case| selected(&case.id));
-    let mut application = if blas_only {
+    let mut application = if blas_only || options.cpu_sweep {
         Vec::new()
     } else {
         workflows::inventory(options.tier)
@@ -1029,6 +1039,10 @@ fn main() -> std::process::ExitCode {
         }
         (portable, native)
     };
+    if options.cpu_sweep {
+        #[cfg(feature = "threading")]
+        assert_eq!(portable.num_threads(), options.workers);
+    }
     let ctx = Context {
         portable,
         native,
@@ -1189,6 +1203,7 @@ fn main() -> std::process::ExitCode {
         options.sample_floor.map_or(0, |duration| duration.as_millis()),
     )
     .unwrap();
+    writeln!(metadata, "cpu_sweep={}", options.cpu_sweep).unwrap();
     if let Ok(flags) = env::var("OPENBLAS_BUILD_FLAGS") {
         writeln!(metadata, "openblas_build_flags={flags:?}").unwrap();
     }

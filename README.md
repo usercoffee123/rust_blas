@@ -395,6 +395,17 @@ CARGO_TARGET_DIR=target/ndarray-downstream \
 
 ## Verify and benchmark
 
+Run one matched CPU benchmark covering BLAS Levels 1–3 and LAPACK.
+
+| Command | Total measurement budget | Rust and OpenBLAS thread caps |
+| --- | --- | --- |
+| `./scripts/benchmark small` | 10 minutes | 1 |
+| `./scripts/benchmark medium` | 30 minutes | 1, 2, 4, 8, 16 |
+| `./scripts/benchmark large` | 60 minutes | 1, 2, 4, 8, 16 |
+
+Add `--plan` to preview the cases. First-time builds take extra time.
+See [setup, coverage and reporting](experiments/performance/cpu-profiles.md).
+
 [AMD EPYC measurements](benchmark-results/epyc-9554-rust-cpu-pass3/README.md)
 compare the default Rust kernels and a host-specific build with OpenBLAS.
 To optimize a release build for the machine that will run it, use

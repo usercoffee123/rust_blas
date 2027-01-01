@@ -54,7 +54,24 @@ struct LuCholesky<T> {
     vendor_pivots: Vec<i32>,
 }
 
-fn lu_and_cholesky_typed<T: Value + lapack::LapackScalar>(
+// Only the matched CPU sweep changes the public one-shot call to a reusable
+// workspace. Build and check the pool before validation and timing, including
+// the one-worker baseline used for speedup calculations.
+pub(super) fn sweep_workspace(runner: &Runner) -> Option<blas_rust::LinearAlgebraWorkspace> {
+    #[cfg(feature = "threading")]
+    if runner.options.cpu_sweep {
+        let mut workspace = blas_rust::LinearAlgebraWorkspace::portable();
+        let gemm = workspace.gemm_workspace();
+        gemm.set_num_threads(runner.options.workers)
+            .expect("initialize LAPACK workers");
+        assert_eq!(gemm.num_threads(), runner.options.workers);
+        return Some(workspace);
+    }
+    let _ = runner;
+    None
+}
+
+fn lu_and_cholesky_typed<T: Value + lapack::LapackScalar + 'static>(
     runner: &mut Runner,
     case: &Case,
     data: &mut Data,
@@ -65,7 +82,12 @@ fn lu_and_cholesky_typed<T: Value + lapack::LapackScalar>(
     let (n, rhs) = (case.n, case.rhs);
     let (ni, ri) = (n as i32, rhs as i32);
     let cholesky = matches!(case.routine, Potrf | Potrs);
-    let factor = |mode, state: &mut LuCholesky<T>| -> Result<(), Failure> {
+    let mut workspace = if rhs == 0 {
+        sweep_workspace(runner)
+    } else {
+        None
+    };
+    let mut factor = |mode, state: &mut LuCholesky<T>| -> Result<(), Failure> {
         let a = &mut state.a.work;
         match (mode, cholesky) {
             (Backend::OpenBlas, false) => info(unsafe {
@@ -81,8 +103,14 @@ fn lu_and_cholesky_typed<T: Value + lapack::LapackScalar>(
             (Backend::OpenBlas, true) => {
                 info(unsafe { (vendor.potrf)(COL, LOWER, ni, a.as_mut_ptr(), ni) })
             }
-            (_, false) => Ok(lapack::getrf(matrix(a, n, n), &mut state.pivots)?),
-            (_, true) => Ok(lapack::potrf(Triangle::Lower, matrix(a, n, n))?),
+            (_, false) => Ok(match &mut workspace {
+                Some(ws) => ws.getrf(matrix(a, n, n), &mut state.pivots)?,
+                None => lapack::getrf(matrix(a, n, n), &mut state.pivots)?,
+            }),
+            (_, true) => Ok(match &mut workspace {
+                Some(ws) => ws.potrf(Triangle::Lower, matrix(a, n, n))?,
+                None => lapack::potrf(Triangle::Lower, matrix(a, n, n))?,
+            }),
         }
     };
     let mut a = dense::<T>(case, data);
@@ -459,6 +487,7 @@ fn qr(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
         i32
     );
     let pivot = case.routine == Routine::Geqp3;
+    let mut workspace = if pivot { None } else { sweep_workspace(runner) };
     let probe: Vec<f64> = (0..n).map(|_| data.next()).collect();
     let mut work = vec![0.; 129 * n + 1];
     measure(
@@ -497,10 +526,14 @@ fn qr(runner: &mut Runner, case: &Case, lib: &Lapacke, data: &mut Data) {
                     work.len() as i32,
                 )
             }),
-            (_, false) => Ok(lapack::geqrf(
-                matrix(&mut state.a.work, m, n),
-                &mut state.tau,
-            )?),
+            (_, false) => {
+                let a = matrix(&mut state.a.work, m, n);
+                match &mut workspace {
+                    Some(ws) => ws.geqrf(a, &mut state.tau)?,
+                    None => lapack::geqrf(a, &mut state.tau)?,
+                }
+                Ok(())
+            }
             (_, true) => {
                 state.pivots.resize(n, 0);
                 Ok(lapack::geqp3(

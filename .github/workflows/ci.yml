@@ -66,6 +66,8 @@ jobs:
       - run: python3 experiments/performance/test-blas-comparison-report.py
       - run: python3 experiments/performance/test-benchmark-suite-report.py
       - run: python3 experiments/performance/test-benchmark-suite.py
+      - run: python3 experiments/performance/test-cpu-profiles.py
+      - run: scripts/benchmark large --plan
       - run: |
           cargo bench --locked --features openblas-bench --bench blas_compare -- --list > /tmp/local-cases.txt
           cargo bench --locked --features openblas-bench --bench blas_compare -- --all-sizes --list > /tmp/published-cases.txt

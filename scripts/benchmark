@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
-
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+case "${1:-}" in
+    small|medium|large) exec python3 "$repo/experiments/performance/cpu-profiles.py" "$@" ;;
+    -h|--help) echo "Timed CPU profiles: $0 small|medium|large [--plan | --validate-only | --check]" ;;
+esac
+
 previous=
 advanced=
 for argument do

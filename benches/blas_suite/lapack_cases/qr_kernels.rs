@@ -157,7 +157,8 @@ fn run_factor<T: Value + QrScalar>(
     let mut work = queried_workspace(|capacity| vendor_call(&mut state, capacity, -1));
     let probes: [Vec<_>; 2] =
         std::array::from_fn(|_| (0..n).map(|_| data.make::<Complex64>()).collect());
-    let mut portable = LinearAlgebraWorkspace::portable();
+    let mut portable =
+        super::factors::sweep_workspace(runner).unwrap_or_else(LinearAlgebraWorkspace::portable);
     let mut native = LinearAlgebraWorkspace::new();
     measure(
         runner,
