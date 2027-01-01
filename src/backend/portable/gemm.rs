@@ -359,6 +359,25 @@ macro_rules! packed_gemm {
                             for (v, panel) in pb.iter_mut().enumerate() {
                                 let col = j + v * NR;
                                 let active = (n - col).min(NR);
+                                // Check each row slice once per full transposed panel.
+                                // Partial tiles still need the zero padding below.
+                                if cfg!(target_arch = "x86_64")
+                                    && size_of::<$scalar>() == 8
+                                    && !MIRROR_B
+                                    && tb
+                                    && active == NR
+                                {
+                                    let rows: [&[$scalar]; NR] =
+                                        std::array::from_fn(|s| &b.row(col + s)[p..p + depth]);
+                                    for (q, values) in panel[..depth].iter_mut().enumerate() {
+                                        *values = std::array::from_fn(|v| {
+                                            <$vec>::new(std::array::from_fn(|lane| {
+                                                rows[v * $lanes + lane][q]
+                                            }))
+                                        });
+                                    }
+                                    continue;
+                                }
                                 for (q, values) in panel[..depth].iter_mut().enumerate() {
                                     let mut lanes = [0.0; NR];
                                     if MIRROR_B {

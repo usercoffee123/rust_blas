@@ -218,8 +218,17 @@ fn try_potrf<T: LapackScalar>(
     let gemm = gemm_or_default(gemm, &mut fallback);
     let split_panel_solve = gemm.prefers_wide_f64_panels() && triangle == Triangle::Lower;
     // A wider panel reduces repeated sweeps of the trailing matrix.
+    // A 128-column panel halves the number of triangular updates. Use it
+    // once there is room for at least three panels on portable x86-64.
+    let medium_portable = cfg!(target_arch = "x86_64")
+        && lower_real
+        && T::TILED_TRIANGULAR_LEFT
+        && !gemm.prefers_packed_level3()
+        && n >= 3 * MEDIUM_BLOCK;
     let wide_portable = crate::backend::portable::NEON && triangle == Triangle::Lower;
-    let mut block = if n >= 4 * WIDE_BLOCK
+    let mut block = if medium_portable {
+        MEDIUM_BLOCK
+    } else if n >= 4 * WIDE_BLOCK
         && T::TILED_TRIANGULAR_LEFT
         && (split_panel_solve || wide_portable)
     {

@@ -1593,6 +1593,32 @@ fn workspace_syrk_preserves_the_other_triangle_and_padding() {
 }
 
 #[test]
+fn portable_syrk_splits_odd_lower_triangle_and_applies_beta_once() {
+    let (n, k, stride) = (259, 128, 262);
+    let mut a = vec![f64::NAN; n * (k + 1)];
+    for (i, row) in a.chunks_exact_mut(k + 1).enumerate() {
+        row[..k].fill(i as f64 + 1.);
+    }
+    let mut c = vec![7.; n * stride];
+    blas_rust::GemmWorkspace::portable()
+        .syrk(
+            -0.5,
+            MatrixRef::with_stride(&a, n, k, k + 1).unwrap(),
+            N,
+            Triangle::Lower,
+            2.,
+            MatrixMut::with_stride(&mut c, n, n, stride).unwrap(),
+        )
+        .unwrap();
+    for (i, row) in c.chunks_exact(stride).enumerate() {
+        for (j, &value) in row[..=i].iter().enumerate() {
+            assert_eq!(value, 14. - 0.5 * (k * (i + 1) * (j + 1)) as f64);
+        }
+        assert!(row[i + 1..].iter().all(|&value| value == 7.));
+    }
+}
+
+#[test]
 fn narrow_transposed_syrk_preserves_padding_and_applies_beta() {
     let (n, k, lda, ldc) = (32, 81, 35, 37);
     let mut input = vec![f64::NAN; k * lda];

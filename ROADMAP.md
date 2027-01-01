@@ -20,7 +20,9 @@ covers the 30 cases below plus two strided products. The default build reached
 a median 55.3% of OpenBLAS throughput and the host-specific build reached
 91.0%. The [second pass](benchmark-results/epyc-9554-rust-cpu-pass2/README.md)
 reached 60.1% and 94.8% respectively. Only 9 of 30 default and 20 of 30
-host cases reached 90%. Prioritize the default-target GEMM gap, strided
+host cases reached 90%. The [third pass](benchmark-results/epyc-9554-rust-cpu-pass3/README.md)
+improved 512² Cholesky by 15% on both builds. The 30-case median Rust
+speedup remained near 1.00×. Prioritize the default-target GEMM gap, strided
 dot and large LU and Cholesky. The Arm64 comparison and matched
 multithreaded runs are still open.
 

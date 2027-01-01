@@ -215,7 +215,8 @@ pub(crate) fn rank_update<T: MatrixScalar>(
     let parallel = false;
     // Keep the narrow Cholesky updates in large rectangles so the portable
     // GEMM can reuse its packed panels even when the workspace is serial.
-    let narrow_lower = crate::backend::portable::NEON
+    let narrow_lower = (crate::backend::portable::NEON
+        || (cfg!(target_arch = "x86_64") && !native && k == 128))
         && triangle == Triangle::Lower
         && k <= 128
         && blocks.workspace.is_some();

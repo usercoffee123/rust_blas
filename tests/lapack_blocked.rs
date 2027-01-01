@@ -5,7 +5,7 @@ use blas_rust::{
 
 #[test]
 fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
-    for n in [129, 193, 256, 257, 517, 1027] {
+    for n in [129, 193, 256, 257, 383, 384, 385, 517, 1027] {
         check_cholesky_reconstruction(n, potrf);
     }
 }

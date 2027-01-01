@@ -395,7 +395,7 @@ CARGO_TARGET_DIR=target/ndarray-downstream \
 
 ## Verify and benchmark
 
-[AMD EPYC measurements](benchmark-results/epyc-9554-rust-cpu-pass2/README.md)
+[AMD EPYC measurements](benchmark-results/epyc-9554-rust-cpu-pass3/README.md)
 compare the default Rust kernels and a host-specific build with OpenBLAS.
 To optimize a release build for the machine that will run it, use
 `RUSTFLAGS="-C target-cpu=native" cargo build --release`. This lets the
