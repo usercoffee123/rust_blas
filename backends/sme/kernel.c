@@ -1,5 +1,4 @@
 #include <arm_sme.h>
-#include <arm_neon.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/types.h>
@@ -30,59 +29,7 @@ int sme_single_performance_cluster_cores(void) {
 
 enum { A_PANEL_ROWS = 32 };
 
-// Pack each up-to-32-row panel depth first. No padding is needed, so the
-// public scratch requirement remains exactly m*k elements.
-static inline __attribute__((always_inline))
-void pack_a_panel(size_t width, size_t k, size_t lda, const float *a, float *panel) {
-    const size_t width4 = width / 4 * 4;
-    const size_t k4 = k / 4 * 4;
-    for (size_t q = 0; q < k4; q += 4) {
-        for (size_t r = 0; r < width4; r += 4) {
-            const float32x4_t a0 = vld1q_f32(a + r*lda + q);
-            const float32x4_t a1 = vld1q_f32(a + (r+1)*lda + q);
-            const float32x4_t a2 = vld1q_f32(a + (r+2)*lda + q);
-            const float32x4_t a3 = vld1q_f32(a + (r+3)*lda + q);
-            const float64x2_t e01 = vreinterpretq_f64_f32(vtrn1q_f32(a0, a1));
-            const float64x2_t o01 = vreinterpretq_f64_f32(vtrn2q_f32(a0, a1));
-            const float64x2_t e23 = vreinterpretq_f64_f32(vtrn1q_f32(a2, a3));
-            const float64x2_t o23 = vreinterpretq_f64_f32(vtrn2q_f32(a2, a3));
-            vst1q_f32(panel + q*width + r, vreinterpretq_f32_f64(vzip1q_f64(e01, e23)));
-            vst1q_f32(panel + (q+1)*width + r, vreinterpretq_f32_f64(vzip1q_f64(o01, o23)));
-            vst1q_f32(panel + (q+2)*width + r, vreinterpretq_f32_f64(vzip2q_f64(e01, e23)));
-            vst1q_f32(panel + (q+3)*width + r, vreinterpretq_f32_f64(vzip2q_f64(o01, o23)));
-        }
-    }
-    for (size_t q = 0; q < k4; ++q)
-        for (size_t r = width4; r < width; ++r)
-            panel[q*width + r] = a[r*lda + q];
-    for (size_t q = k4; q < k; ++q)
-        for (size_t r = 0; r < width; ++r)
-            panel[q*width + r] = a[r*lda + q];
-}
-
-void blas_rust_sme_pack_a(size_t m, size_t k, const float *a, float *packed) {
-    const size_t full = m / A_PANEL_ROWS * A_PANEL_ROWS;
-    for (size_t i = 0; i < full; i += A_PANEL_ROWS)
-        pack_a_panel(A_PANEL_ROWS, k, k, a + i*k, packed + i*k);
-    if (full < m)
-        pack_a_panel(m - full, k, k, a + full*k, packed + full*k);
-}
-
-void blas_rust_sme_pack_a_strided(size_t m, size_t k, size_t lda,
-                                  const float *a, float *packed, int transpose) {
-    for (size_t i = 0; i < m; i += A_PANEL_ROWS) {
-        const size_t width = m - i < A_PANEL_ROWS ? m - i : A_PANEL_ROWS;
-        float *panel = packed + i*k;
-        if (transpose) {
-            for (size_t p = 0; p < k; ++p)
-                memcpy(panel + p*width, a + p*lda + i, width*sizeof(float));
-        } else {
-            pack_a_panel(width, k, lda, a + i*lda, panel);
-        }
-    }
-}
-
-// A uses the panel layout above. B and C are row-major.
+// A is depth-major in panels of up to 32 rows (src/packing.rs). B and C are row-major.
 static inline __attribute__((always_inline))
 void sme_sgemm_impl(size_t m, size_t n, size_t k, const float *a,
                     const float *b, float *c, int edges_only, size_t ldc,
@@ -326,7 +273,7 @@ int blas_rust_sme_compact_f32(size_t m, size_t n, size_t k, const float *a,
 }
 
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
-static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
+void blas_rust_sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
                                  const float *b, float *c, size_t start,
                                  size_t end, int packed_b) {
     for (size_t i = 0; i < m; i += 32) {
@@ -342,7 +289,7 @@ static void sme2_sgemm_full_tiles(size_t m, size_t n, size_t k, const float *a,
 }
 
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
-static void sme2_ssyrk_tiles(size_t padded, size_t k, const float *a, float *c,
+void blas_rust_sme2_ssyrk_tiles(size_t padded, size_t k, const float *a, float *c,
                              int upper) {
     for (size_t i = 0; i < padded; i += A_PANEL_ROWS) {
         const size_t start = upper ? i : 0;
@@ -353,31 +300,8 @@ static void sme2_ssyrk_tiles(size_t padded, size_t k, const float *a, float *c,
     }
 }
 
-// A^T uses the same panel layout as B. Pack A once and visit only the
-// selected triangular tiles. Pad the final panel so the full-tile kernel
-// can also handle orders that are not multiples of the panel width.
-int blas_rust_ssyrk(size_t n, size_t k, const float *a, float *packed,
-                    float *product, int upper) {
-    if (!sme_grouped_available())
-        return 0;
-    const size_t full = n / A_PANEL_ROWS * A_PANEL_ROWS;
-    blas_rust_sme_pack_a(full, k, a, packed);
-    if (full < n) {
-        for (size_t p = 0; p < k; ++p) {
-            float *panel_row = packed + full*k + p*A_PANEL_ROWS;
-            for (size_t i = 0; i < n - full; ++i)
-                panel_row[i] = a[(full + i)*k + p];
-            for (size_t i = n - full; i < A_PANEL_ROWS; ++i)
-                panel_row[i] = 0.0f;
-        }
-    }
-    const size_t padded = full == n ? n : full + A_PANEL_ROWS;
-    sme2_ssyrk_tiles(padded, k, packed, product, upper);
-    return 1;
-}
-
 __attribute__((target("sme2"))) __arm_new("za") __arm_locally_streaming
-static void sme2_sgemm_online_tiles(size_t m, size_t n, size_t k, const float *a,
+void blas_rust_sme2_sgemm_online_tiles(size_t m, size_t n, size_t k, const float *a,
                                     const float *b, float *c, float *panel,
                                     size_t start, size_t end) {
     for (size_t j = start; j < end; j += 32) {
@@ -392,7 +316,7 @@ void sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     if (!edges_only && m >= 1024 && n >= 1024 && k >= 1024 &&
         m % A_PANEL_ROWS == 0 && n % A_PANEL_ROWS == 0 &&
         sme_grouped_available() && blas_rust_sme2_f32_available()) {
-        sme2_sgemm_full_tiles(m, n, k, a, b, c, 0, n, 0);
+        blas_rust_sme2_sgemm_full_tiles(m, n, k, a, b, c, 0, n, 0);
         return;
     }
     sme_sgemm_sme1(m, n, k, a, b, c, edges_only);
@@ -430,72 +354,6 @@ void sme_sgemm_run_group(size_t m, size_t n, size_t k, const float *a,
             }
         }
     }
-}
-
-// Pack a slab of source rows at a time. The source pages then stay
-// resident while we copy each adjacent 32-column panel in the group.
-static inline __attribute__((always_inline))
-void pack_b_group(size_t n, size_t k, const float *b,
-                                size_t start, size_t width, float *panel,
-                                size_t depth_slab) {
-    for (size_t p0 = 0; p0 < k; p0 += depth_slab) {
-        const size_t end = k - p0 < depth_slab ? k : p0 + depth_slab;
-        for (size_t j = 0; j < width; j += A_PANEL_ROWS)
-            for (size_t p = p0; p < end; ++p)
-                memcpy(panel + j*k + p*A_PANEL_ROWS,
-                       b + p*n + start + j, A_PANEL_ROWS*sizeof(float));
-    }
-}
-
-void sme_pack_b_group(size_t n, size_t k, const float *b,
-                      size_t start, size_t width, float *panel) {
-    pack_b_group(n, k, b, start, width, panel, 32);
-}
-
-// The Rust boundary supplies a tile-aligned group width that fits the
-// scratch buffer and disjoint buffers with checked lengths.
-void sme_sgemm_grouped(size_t m, size_t n, size_t k, const float *a,
-                       const float *b, float *c, float *panel, size_t group) {
-    // Do not enter the fixed-width kernel if this thread's streaming
-    // vector length differs from the value seen by the Rust handle.
-    if (!sme_grouped_available()) {
-        sme_sgemm(m, n, k, a, b, c, 0);
-        return;
-    }
-    const size_t full_m = m / A_PANEL_ROWS * A_PANEL_ROWS;
-    const size_t full_n = n / A_PANEL_ROWS * A_PANEL_ROWS;
-    // Reuse packed RHS tiles across the wider products that can amortize
-    // the first strided load over several row panels.
-    const int wide = m <= 1024 && n >= 4096 && k >= 1536 && (m < 256 || k < 3072);
-    const int short_rows = m >= 64 && m <= 256 && n >= 1024 && k >= 1024;
-    const int use_sme2 = (wide || short_rows) && blas_rust_sme2_f32_available();
-    for (size_t start = 0; start < full_n; start += group) {
-        const size_t width = full_n - start < group ? full_n - start : group;
-        if (use_sme2) {
-            if (full_m >= 96) {
-                sme2_sgemm_online_tiles(full_m, n, k, a, b, c, panel, start, start + width);
-            } else {
-                pack_b_group(n, k, b, start, width, panel, 8);
-                sme2_sgemm_full_tiles(full_m, n, k, a, panel, c, start, start + width, 1);
-            }
-        } else {
-            sme_pack_b_group(n, k, b, start, width, panel);
-            sme_sgemm_run_group(full_m, n, k, a, panel, c, start, start + width);
-        }
-    }
-    if (full_m != m || full_n != n)
-        sme_sgemm(m, n, k, a, b, c, 1);
-}
-
-int blas_rust_sme_sgemm_packed_rhs(size_t m, size_t n, size_t k, const float *a,
-                                   const float *b, float *c) {
-    if (!sme_grouped_available()) return 0;
-    const size_t group = 256;
-    for (size_t start = 0; start < n; start += group) {
-        const size_t end = n - start < group ? n : start + group;
-        sme2_sgemm_full_tiles(m, n, k, a, b + start*k, c, start, end, 1);
-    }
-    return 1;
 }
 
 // Adapted from OpenBLAS kernel/arm64/sme2_gemm_tile.h.

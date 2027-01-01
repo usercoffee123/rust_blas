@@ -37,7 +37,14 @@ pub(crate) fn getrf_with_workspace<T: LapackScalar>(
 ) -> Result<(), LapackError> {
     check_pivot_length(a.rows().min(a.cols()), pivots.len())?;
     let depth = pivots.len();
-    if depth < 3 * BLOCK {
+    // Two full panels already amortize packing for x86-64 FP64. The
+    // second panel can use a GEMM update before its own pivot search.
+    let min_panels = if cfg!(target_arch = "x86_64") && T::TILED_TRIANGULAR_LEFT {
+        2
+    } else {
+        3
+    };
+    if depth < min_panels * BLOCK {
         let cols = a.cols();
         return factor_lu_panel(&mut a, pivots, 0, cols);
     }

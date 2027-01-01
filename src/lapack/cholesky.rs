@@ -193,7 +193,8 @@ fn try_potrf<T: LapackScalar>(
     gemm: Option<&mut GemmWorkspace>,
 ) -> Option<Result<(), LapackError>> {
     let n = a.rows();
-    if triangle == Triangle::Lower && size_of::<T>() == size_of::<T::Real>() && n >= 16 {
+    let lower_real = triangle == Triangle::Lower && size_of::<T>() == size_of::<T::Real>();
+    if lower_real && n >= 16 {
         if n <= 128 {
             return Some(factor_lower_real::<T, 128>(a));
         }
@@ -202,7 +203,14 @@ fn try_potrf<T: LapackScalar>(
         }
     }
     // Smaller FP32 matrices benefit from the unblocked kernel's locality.
-    let crossover = if size_of::<T>() == 4 { 1024 } else { 512 };
+    let crossover = if size_of::<T>() == 4 {
+        1024
+    } else if lower_real {
+        // Continue with blocked updates once the lower panel no longer fits.
+        WIDE_BLOCK + 1
+    } else {
+        512
+    };
     if n < crossover {
         return None;
     }
@@ -364,7 +372,7 @@ fn factor<T: LapackScalar>(
                 split_panel_solve,
                 &mut [],
             )
-        } else if block > BLOCK {
+        } else if triangle == Triangle::Lower && size_of::<T>() == size_of::<T::Real>() {
             factor_lower_real::<T, WIDE_BLOCK>(&mut diagonal)
         } else {
             potrf_unblocked(triangle, diagonal)

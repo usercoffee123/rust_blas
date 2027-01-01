@@ -1,7 +1,14 @@
 # Rust BLAS
 
-Safe Rust vector and matrix operations on slices. The default build does not
-link to a native BLAS library.
+Rust BLAS aims to get as close as possible to OpenBLAS CPU performance in
+pure Rust. The default library uses safe Rust and portable SIMD without
+linking a native BLAS. Performance varies by operation, shape and CPU.
+
+Optional x86 kernels use Rust intrinsics. Apple SME currently uses C kernels.
+The [roadmap](ROADMAP.md) tracks the performance gap and the work to limit
+foreign CPU code to instruction access. Metal and CUDA require explicit use.
+
+Already using `ndarray`? [Solve a system with your existing arrays](#use-blas-and-lapack-with-ndarray).
 
 Implement the checked GEMM and GEMV backend interface to add CPU instruction
 sets or GPU libraries. [Backend integration guide](BACKENDS.md)
@@ -293,27 +300,53 @@ measures Metal on Intel's FP32 GEMM workloads.
 
 ## Use BLAS and LAPACK with `ndarray`
 
-Enable the `ndarray` Cargo feature and use `ndarray` 0.17. Pass borrowed
-`ArrayView2` inputs and `ArrayViewMut2` outputs to an
-`NdarrayWorkspace`. The same workspace can multiply matrices, factor and
-solve systems, and compute least-squares solutions and decompositions.
+For a local checkout, add these dependencies to your application's
+`Cargo.toml`. Adjust the path to the directory containing this repository.
+The portable build needs no system BLAS or GPU SDK.
+
+```toml
+[dependencies]
+blas-rust = { path = "../rust_blas", features = ["ndarray"] }
+ndarray = "0.17"
+```
+
+For a single right-hand side, pass borrowed views of your existing `Array2`
+and `Array1`. The portable `solve_vec` function returns a new vector and
+preserves both inputs. For repeated solves, factor once and overwrite each
+right-hand side in place.
 
 ```rust
 # #[cfg(not(feature = "ndarray"))]
 # fn main() {}
 # #[cfg(feature = "ndarray")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use blas_rust::ndarray_adapter::NdarrayWorkspace;
+    use blas_rust::ndarray_adapter::{solve_vec, NdarrayWorkspace};
     use ndarray::array;
 
+    let a = array![[2.0_f64, 1.], [1., 3.]];
+    let b = array![4., 7.];
+    assert_eq!(solve_vec(a.view(), b.view())?, array![1., 2.]);
+
     let mut work = NdarrayWorkspace::portable();
-    let a = array![[2.0_f64, 1.0], [1.0, 3.0]];
-    let b = work.matmul(a.view(), array![[1.0], [2.0]].view())?;
-    let x = work.solve(a.view(), b.view())?;
-    assert_eq!(x, array![[1.0], [2.0]]);
+    let lu = work.lu_factor(a.view())?;
+    for (mut rhs, expected) in [(b, array![1., 2.]), (array![5., 5.], array![2., 1.])] {
+        work.solve_factored_vec_in_place(&lu, rhs.view_mut())?;
+        assert_eq!(rhs, expected);
+    }
     Ok(())
 }
 ```
+
+| Task | Workspace method for an `Array1` | Workspace method for an `Array2` |
+| --- | --- | --- |
+| New solution | `solve_vec` | `solve` |
+| Reuse LU in place | `solve_factored_vec_in_place` | `solve_factored_in_place` |
+| Reuse Cholesky in place | `solve_cholesky_vec_in_place` | `solve_cholesky_in_place` |
+
+Contiguous vectors are borrowed directly for in-place solves. To update a
+stepped or reversed vector that needs packing, opt into `CopyPolicy::Allow`.
+Only the selected elements are written back. Use `work.matmul(a.view(), b.view())`
+for a matrix product with two 2D inputs.
 
 The owned `solve` copies A into its factors and B into its result in any
 array layout. If A is shared across solves, call `work.lu_factor(a.view())`
@@ -361,6 +394,13 @@ CARGO_TARGET_DIR=target/ndarray-downstream \
 ```
 
 ## Verify and benchmark
+
+[AMD EPYC measurements](benchmark-results/epyc-9554-rust-cpu-pass2/README.md)
+compare the default Rust kernels and a host-specific build with OpenBLAS.
+To optimize a release build for the machine that will run it, use
+`RUSTFLAGS="-C target-cpu=native" cargo build --release`. This lets the
+safe SIMD kernels use wider vectors when AVX is available. Use the default
+target for binaries distributed to machines with unknown CPU capabilities.
 
 Run `cargo test` for the default correctness suite. For Reference-LAPACK
 correctness checks, install GNU Fortran and Clang and run

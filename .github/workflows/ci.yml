@@ -17,6 +17,11 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked
       - run: cargo test --locked --features sme2-gemv
+      - run: cargo test --locked -p blas-rust-sme --all-features
+      - name: Test compiler-selected SIMD on this host
+        env:
+          RUSTFLAGS: "-C target-cpu=native"
+        run: cargo test --locked --release --test level2 --test level3
       - run: cargo test --locked --features metal
       - run: cargo test --locked --features x86,threading --test x86 --test threaded_gemm
       - name: Check CUDA fallback without a GPU
@@ -28,16 +33,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Check portable runtime dependencies
+        shell: bash
+        run: |
+          set -eu
+          cargo tree --locked --edges normal --prefix none > portable-deps.txt
+          cargo tree --locked --edges normal --prefix none --manifest-path tests/ndarray-downstream/Cargo.toml >> portable-deps.txt
+          if grep -E '^(blas-rust-(x86|sme|cuda|metal)|cudarc|blas-src|openblas-src|lapack-src|cblas-sys|lapack-sys) ' portable-deps.txt; then
+            exit 1
+          fi
       - run: cargo test --locked --features ndarray
       - run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml
       - if: runner.os == 'macOS'
         run: cargo run --locked --release --manifest-path tests/ndarray-downstream/Cargo.toml --features native
-      - run: scripts/check-packaged-ndarray.sh
+      - if: runner.os != 'Windows'
+        run: scripts/check-packaged-ndarray.sh
       - if: runner.os == 'macOS'
         run: scripts/check-packaged-ndarray.sh --features native
 
@@ -57,6 +72,7 @@ jobs:
           test "$(wc -l < /tmp/local-cases.txt)" -eq 21
           test "$(wc -l < /tmp/published-cases.txt)" -eq 67
       - run: scripts/benchmark --suite core --tier smoke --catalog
+      - run: scripts/benchmark --suite core --tier exhaustive --case-file experiments/performance/cpu-baseline.txt --catalog
 
   benchmark-adapters:
     name: Numerical benchmark smoke (${{ matrix.os }})

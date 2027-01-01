@@ -199,7 +199,7 @@ pub(crate) fn gemv_checked<T: MatrixScalar>(
 
 /// Strided version of [`gemv`] for checked positive or negative vector strides.
 ///
-/// Matrix storage is still row-major. The x86 path may pack vectors on the stack.
+/// Matrix storage is still row-major. Eligible products pack vectors into bounded stack storage.
 pub fn gemv_strided<T: MatrixScalar>(
     trans: Transpose,
     alpha: T,
@@ -211,20 +211,20 @@ pub fn gemv_strided<T: MatrixScalar>(
     gemv_strided_impl(trans, alpha, a, x, beta, y).map(|_| ())
 }
 
-#[cfg(all(feature = "x86", target_arch = "x86_64"))]
+// Use the smaller buffer when possible. Clearing the full scratch can cost
+// more than computing a small product. The largest buffer is 32 KiB for c64.
+const SMALL_GEMV_SCRATCH: usize = 256;
 const GEMV_SCRATCH: usize = 2048;
 
 // Keep the fixed-size scratch off the stack of small and scalar calls.
-#[cfg(all(feature = "x86", target_arch = "x86_64"))]
 #[inline(never)]
-fn packed_gemv<T: MatrixScalar>(
-    cpu: crate::backend::x86::Cpu,
+fn packed_gemv<T: MatrixScalar, const LEN: usize>(
     options: GemvOptions<T>,
     a: MatrixRef<'_, T>,
     x: &Strided<'_, T>,
     y: &mut StridedMut<'_, T>,
 ) -> bool {
-    let mut scratch = [T::zero(); GEMV_SCRATCH];
+    let mut scratch = [T::zero(); LEN];
     let (input, rest) = scratch.split_at_mut(x.len());
     let output = &mut rest[..y.len()];
     for (dst, src) in input.iter_mut().zip(x.iter()) {
@@ -235,14 +235,22 @@ fn packed_gemv<T: MatrixScalar>(
             *dst = *src;
         }
     }
-    let mut backend = crate::backend::x86::X86::new(cpu);
-    if !crate::backend::try_gemv(&mut backend, a, input, output, options) {
-        return false;
+    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+    let native = crate::backend::x86::detect().is_some_and(|cpu| {
+        let mut backend = crate::backend::x86::X86::new(cpu);
+        crate::backend::try_gemv(&mut backend, a, input, output, options)
+    });
+    #[cfg(not(all(feature = "x86", target_arch = "x86_64")))]
+    let native = false;
+    // A declined or unavailable native kernel leaves the gathered operands
+    // intact. Reuse them for portable SIMD instead of striding once per row.
+    if !native {
+        gemv_checked(options.op, options.alpha, a, input, options.beta, output);
     }
     for (dst, src) in y.iter_mut().zip(output) {
         *dst = *src;
     }
-    true
+    native
 }
 
 #[cfg(feature = "openblas-bench")]
@@ -271,18 +279,17 @@ fn gemv_strided_impl<T: MatrixScalar>(
     if rows == 0 || cols == 0 {
         return Ok(false);
     }
-    #[cfg(all(feature = "x86", target_arch = "x86_64"))]
     if alpha != T::zero() && rows >= 16 && cols >= 16 && rows.saturating_add(cols) <= GEMV_SCRATCH {
-        if let Some(cpu) = crate::backend::x86::detect() {
-            let options = GemvOptions {
-                op: trans,
-                alpha,
-                beta,
-            };
-            if packed_gemv(cpu, options, a, &x, &mut y) {
-                return Ok(true);
-            }
-        }
+        let options = GemvOptions {
+            op: trans,
+            alpha,
+            beta,
+        };
+        return Ok(if rows + cols <= SMALL_GEMV_SCRATCH {
+            packed_gemv::<_, SMALL_GEMV_SCRATCH>(options, a, &x, &mut y)
+        } else {
+            packed_gemv::<_, GEMV_SCRATCH>(options, a, &x, &mut y)
+        });
     }
     if alpha == T::zero() || transposed(trans) {
         if beta != T::one() {

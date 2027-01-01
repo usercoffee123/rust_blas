@@ -10,6 +10,36 @@ fn cholesky_reconstructs_padded_matrices_across_block_boundaries() {
     }
 }
 
+#[test]
+fn blocked_lower_f32_cholesky_preserves_upper_and_padding() {
+    let n = 1025;
+    let stride = n + 3;
+    let mut a = vec![99_f32; n * stride];
+    // L has twos on its diagonal and ones just below. Form L Lᵀ exactly.
+    for (i, row) in a.chunks_exact_mut(stride).enumerate() {
+        row[..i].fill(0.);
+        if i > 0 {
+            row[i - 1] = 2.;
+        }
+        row[i] = if i == 0 { 4. } else { 5. };
+        row[i + 1..n].fill(f32::NAN);
+    }
+    potrf(
+        Triangle::Lower,
+        MatrixMut::with_stride(&mut a, n, n, stride).unwrap(),
+    )
+    .unwrap();
+    for (i, row) in a.chunks_exact(stride).enumerate() {
+        assert_eq!(row[i], 2.);
+        if i > 0 {
+            assert_eq!(row[i - 1], 1.);
+            assert!(row[..i - 1].iter().all(|&value| value == 0.));
+        }
+        assert!(row[i + 1..n].iter().all(|value| value.is_nan()));
+        assert_eq!(row[n..], [99.; 3]);
+    }
+}
+
 #[cfg(feature = "threading")]
 #[test]
 fn threaded_cholesky_preserves_the_unused_triangle_and_padding() {
@@ -97,7 +127,7 @@ fn cholesky_reports_global_failure_index_and_preserves_rhs() {
 
 #[test]
 fn packed_lu_panel_handles_odd_order_padding_and_pivots() {
-    for n in [1000, 1024, 1025, 1537] {
+    for n in [127, 128, 129, 191, 1000, 1024, 1025, 1537] {
         for padding in [0, 7] {
             let stride = n + padding;
             let mut data = vec![123.; n * stride];

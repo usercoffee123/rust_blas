@@ -8,6 +8,14 @@ use std::error::Error;
 type Result = std::result::Result<(), Box<dyn Error>>;
 
 fn main() -> Result {
+    let a = array![[2.0_f64, 1.], [1., 3.]];
+    let mut b = array![4., 7.];
+    let x = blas_rust::ndarray_adapter::solve_vec(a.view(), b.view())?;
+    assert_eq!(x, array![1., 2.]);
+    let mut work = NdarrayWorkspace::portable();
+    let lu = work.lu_factor(a.view())?;
+    work.solve_factored_vec_in_place(&lu, b.view_mut())?;
+    assert_eq!(b, x);
     borrowed_gemm()?;
     let mut workspace = NdarrayWorkspace::new().with_copy_policy(CopyPolicy::Allow);
     dense_solves(&mut workspace)?;

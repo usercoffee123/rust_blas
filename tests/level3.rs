@@ -62,8 +62,36 @@ fn gemm_tiles_with_tails_match_a_direct_product() {
 }
 
 #[test]
+fn small_f32_gemm_streams_compact_rhs_into_padded_rows() {
+    let a = MatrixRef::with_stride(&[1_f32, 2., 3., 99., 4., 5., 6.], 2, 3, 4).unwrap();
+    let b = std::array::from_fn::<_, 96, _>(|i| i as f32 - 40.);
+    let b = matrix(&b, 3, 32);
+    let mut c = [f32::NAN; 66];
+    c[32..34].fill(123.);
+    for (alpha, beta) in [(1., 0.), (0.5, -2.)] {
+        gemm(
+            alpha,
+            a,
+            N,
+            b,
+            N,
+            beta,
+            MatrixMut::with_stride(&mut c, 2, 32, 34).unwrap(),
+        )
+        .unwrap();
+        for i in 0..2 {
+            for j in 0..32 {
+                let dot: f32 = (0..3).map(|p| a[(i, p)] * b[(p, j)]).sum();
+                assert_eq!(c[i * 34 + j], (alpha + beta) * dot);
+            }
+        }
+        assert_eq!(&c[32..34], &[123.; 2]);
+    }
+}
+
+#[test]
 fn small_f64_gemm_preserves_padding_and_overwrites_nan_output() {
-    for (m, n, k) in [(12, 24, 17), (13, 23, 17)] {
+    for (m, n, k) in [(12, 24, 17), (13, 23, 17), (48, 64, 61), (65, 65, 65)] {
         let lda = k + 3;
         let ldc = n + 2;
         let a: Vec<_> = (0..m * lda).map(|i| (i % 11) as f64 - 5.0).collect();
@@ -920,8 +948,8 @@ fn packed_symm_uses_only_stored_triangle_with_padded_and_partial_panels() {
 #[test]
 fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
     macro_rules! check {
-        ($complex:ident, $real:ty, $tol:expr, $k:expr) => {{
-            let (m, k, n) = (67, $k, 37);
+        ($complex:ident, $real:ty, $tol:expr, $shape:expr) => {{
+            let (m, k, n) = $shape;
             let (lda, ldb, ldc) = (k + 2, n + 3, n + 4);
             let pad = $complex::new(123.0, -456.0);
             let mut a = vec![pad; m * lda];
@@ -984,10 +1012,38 @@ fn packed_complex_nn_handles_padded_rows_and_all_panel_tails() {
             }
         }};
     }
-    for k in [131, 259] {
-        check!(Complex32, f32, 1e-5, k);
-        check!(Complex64, f64, 1e-12, k);
+    for shape in [(32, 32, 32), (33, 65, 35), (67, 131, 37), (67, 259, 37)] {
+        check!(Complex32, f32, 1e-5, shape);
+        check!(Complex64, f64, 1e-12, shape);
     }
+}
+
+#[test]
+fn complex_gemm_cancels_extreme_terms_before_accumulation() {
+    let n = 32;
+    let zero = Complex64::new(0., 0.);
+    let one = Complex64::new(1., 0.);
+    let mut a = vec![zero; n * n];
+    let mut b = a.clone();
+    let mut c = a.clone();
+    // Adding the first real term of the second product directly to
+    // the running sum would overflow before the second term cancels it.
+    a[0] = Complex64::new(f64::MAX * 0.875, 0.);
+    a[1] = Complex64::new(f64::MAX * 0.25, f64::MAX * 0.25);
+    b[0] = one;
+    b[n] = Complex64::new(1., 1.);
+    gemm(
+        one,
+        matrix(&a, n, n),
+        N,
+        matrix(&b, n, n),
+        N,
+        zero,
+        output(&mut c, n, n),
+    )
+    .unwrap();
+    assert_eq!(c[0], Complex64::new(a[0].re, f64::MAX * 0.5));
+    assert!(c[1..].iter().all(|&z| z == zero));
 }
 
 #[test]

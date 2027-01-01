@@ -427,10 +427,13 @@ fn factor_with_workspace<T: LapackReal>(
     #[cfg(not(feature = "threading"))]
     let transpose_projection = false;
     let order = m.min(n);
-    let compact_portable =
+    let compact_neon =
         transpose_projection && (1024..3072).contains(&order) && crate::backend::portable::NEON;
     let tall_x86 = m / 4 >= n && gemm.uses_x86();
-    if fp64 && (tall_x86 || (order >= 1024 && (native || compact_portable))) {
+    // Single-threaded portable x86-64 benefits from contiguous reflector
+    // columns and a compact transform even at modest panel counts.
+    let compact_x86 = cfg!(target_arch = "x86_64") && !native && !transpose_projection && m >= n;
+    if fp64 && (compact_x86 || tall_x86 || (order >= 1024 && (native || compact_neon))) {
         let factored = if transpose_projection {
             factor_compact_blocks::<T, true>(a, tau, v, work, panels, gemm)
         } else {
@@ -568,7 +571,10 @@ fn factor_compact_blocks<T: LapackReal, const TRANSPOSE_PROJECTION: bool>(
 
     for start in (0..tau.len()).step_by(block) {
         let end = (start + block).min(tau.len());
-        if !tall_x86 && (end == tau.len() || n - end < block) {
+        // A partial packed panel needs no transform when it ends at n.
+        // Wide matrices must instead handle the remaining columns directly.
+        let packed_tail = tall_x86 || (cfg!(target_arch = "x86_64") && !gemm.uses_x86() && m >= n);
+        if !packed_tail && (end == tau.len() || n - end < block) {
             factor_panel(a, &mut tau[start..], start, n, v, work);
             break;
         }
@@ -1034,7 +1040,7 @@ fn apply_one<T: LapackReal>(side: Side, v: &[T], t: T, mut c: MatrixMut<'_, T>, 
     ger(-t, x, y, c).expect("reflector GER shapes agree");
 }
 
-#[cfg(all(test, feature = "x86", target_arch = "x86_64"))]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[test]
 fn tall_least_squares_handles_padded_and_partial_compact_panels() {
     for n in [128, 129, 133] {

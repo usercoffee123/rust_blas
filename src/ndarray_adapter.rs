@@ -1,4 +1,7 @@
-//! Checked BLAS and LAPACK on borrowed two-dimensional `ndarray` views.
+//! Checked BLAS and LAPACK on borrowed `ndarray` views.
+//!
+//! Use [`solve_vec`] for a single vector, or [`NdarrayWorkspace::lu_factor`]
+//! and [`NdarrayWorkspace::solve_factored_vec_in_place`] to reuse a factor.
 //!
 //! GEMM can borrow compact row-major and column-major matrices directly,
 //! including transposed views. Most factorizations borrow compact row-major
@@ -9,7 +12,7 @@
 
 use std::fmt;
 
-use ndarray::{Array2, ArrayView2, ArrayViewMut2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, Axis};
 
 use crate::{
     lapack::{Eigenvectors, LapackError, LapackScalar, SvdScalar},
@@ -482,7 +485,30 @@ impl<T: MatrixScalar + 'static> NdarrayWorkspace<T> {
     }
 }
 
+/// Solves a square system for one vector using a portable LU workspace.
+///
+/// Accepts any input layout and returns a new vector. Both inputs are preserved.
+/// Returns a LAPACK error for incompatible shapes or a singular matrix.
+/// For repeated calls, reuse an [`NdarrayWorkspace`] and its owned factors.
+pub fn solve_vec<T: LapackScalar + 'static>(
+    a: ArrayView2<'_, T>,
+    b: ArrayView1<'_, T>,
+) -> Result<Array1<T>, NdarrayError> {
+    NdarrayWorkspace::portable().solve_vec(a, b)
+}
+
 impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
+    /// Solves a square system with one right-hand side and returns a new vector.
+    /// Like [`Self::solve`], this copies both logical inputs regardless of layout.
+    pub fn solve_vec(
+        &mut self,
+        a: ArrayView2<'_, T>,
+        b: ArrayView1<'_, T>,
+    ) -> Result<Array1<T>, NdarrayError> {
+        self.solve(a, b.insert_axis(Axis(1)))
+            .map(|solution| solution.remove_axis(Axis(1)))
+    }
+
     /// Solves a square system and returns the solution as a new row-major array.
     ///
     /// A and B are copied once into the factor and solution buffers. Any array
@@ -505,6 +531,18 @@ impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
     pub fn lu_factor(&mut self, a: ArrayView2<'_, T>) -> Result<Lu<T>, NdarrayError> {
         check_square(a.dim())?;
         Ok(self.inner.lu_factor_owned(copy_array(a, "a")?)?)
+    }
+
+    /// Overwrites a vector with the solution using existing LU factors.
+    /// Contiguous vectors are borrowed directly. Strided vectors that need
+    /// packing require [`CopyPolicy::Allow`]. See [`Self::solve_factored_in_place`]
+    /// for multiple right-hand sides.
+    pub fn solve_factored_vec_in_place(
+        &mut self,
+        lu: &Lu<T>,
+        b: ArrayViewMut1<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        self.solve_factored_in_place(lu, b.insert_axis(Axis(1)))
     }
 
     /// Overwrites the supplied right-hand sides using an owned LU factorization.
@@ -531,6 +569,18 @@ impl<T: LapackScalar + 'static> NdarrayWorkspace<T> {
         Ok(self
             .inner
             .cholesky_factor_owned(triangle, copy_array(a, "a")?)?)
+    }
+
+    /// Overwrites a vector with the solution using existing Cholesky factors.
+    /// Contiguous vectors are borrowed directly. Strided vectors that need
+    /// packing require [`CopyPolicy::Allow`]. See [`Self::solve_cholesky_in_place`]
+    /// for multiple right-hand sides.
+    pub fn solve_cholesky_vec_in_place(
+        &mut self,
+        factor: &Cholesky<T>,
+        b: ArrayViewMut1<'_, T>,
+    ) -> Result<(), NdarrayError> {
+        self.solve_cholesky_in_place(factor, b.insert_axis(Axis(1)))
     }
 
     /// Overwrites the supplied right-hand sides using an owned Cholesky factorization.

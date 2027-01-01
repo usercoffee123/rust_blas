@@ -1,7 +1,15 @@
 //! Packed SIMD microkernels for real and complex GEMM.
 
 use crate::{MatrixMut, MatrixRef, Side, Transpose, Triangle};
-use wide::{f32x4, f64x2};
+// Use wider safe SIMD only when the compilation target guarantees AVX.
+// The default binary still runs on baseline x86-64 without runtime probing.
+#[cfg(not(target_feature = "avx"))]
+use wide::{f32x4 as FloatVec, f64x2 as DoubleVec};
+#[cfg(target_feature = "avx")]
+use wide::{f32x8 as FloatVec, f64x4 as DoubleVec};
+
+const FLOAT_LANES: usize = size_of::<FloatVec>() / size_of::<f32>();
+const DOUBLE_LANES: usize = size_of::<DoubleVec>() / size_of::<f64>();
 
 // The logical row is partly contiguous in storage and partly reflected.
 // Split at the diagonal so the microkernel never checks the triangle.
@@ -35,7 +43,7 @@ fn pack_symmetric_row<T: Copy>(
 }
 
 macro_rules! packed_gemm {
-    ($(#[$attr:meta])* $gemm:ident, $packed:ident, $kernel:ident, $madd:ident, $scalar:ty, $vec:ty, $lanes:literal, $transposed_a_min:literal) => {
+    ($gemm:ident, $direct:ident, $store:ident, $packed:ident, $kernel:ident, $madd:ident, $scalar:ty, $vec:ty, $lanes:ident, $transposed_a_min:literal) => {
         #[inline(always)]
         fn $madd(a: $scalar, b: $vec, sum: $vec) -> $vec {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -72,7 +80,80 @@ macro_rules! packed_gemm {
             *acc = sums;
         }
 
-        $(#[$attr])*
+        #[inline(always)]
+        fn $store(out: &mut [$scalar], sums: &[$vec; 4], alpha: $scalar, beta: $scalar) {
+            let (out, _) = out.as_chunks_mut::<$lanes>();
+            if alpha == 1.0 && beta == 0.0 {
+                for (dst, &sum) in out.iter_mut().zip(sums) {
+                    *dst = sum.to_array();
+                }
+            } else {
+                let alpha = <$vec>::splat(alpha);
+                let scale = <$vec>::splat(beta);
+                for (dst, &sum) in out.iter_mut().zip(sums) {
+                    let product = alpha * sum;
+                    *dst = if beta == 0.0 {
+                        product.to_array()
+                    } else {
+                        (product + scale * <$vec>::new(*dst)).to_array()
+                    };
+                }
+            }
+        }
+
+        fn $direct(
+            alpha: $scalar,
+            a: MatrixRef<'_, $scalar>,
+            b: MatrixRef<'_, $scalar>,
+            beta: $scalar,
+            c: &mut MatrixMut<'_, $scalar>,
+        ) -> bool {
+            const MR: usize = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+            const NR: usize = 4 * $lanes;
+            let (m, n) = c.shape();
+            let k = a.cols();
+            // Keep the streamed RHS within 32 KiB even for f64 on x86-64.
+            const EXTENT: usize = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
+            if !(MR..=EXTENT).contains(&m)
+                || !(NR..=EXTENT).contains(&n)
+                || k > EXTENT
+                || m % MR != 0
+                || n % NR != 0
+            {
+                return false;
+            }
+            let Some(b) = b.contiguous_data() else {
+                return false;
+            };
+            // Stream B straight from its rows. Keeping a complete tile in registers
+            // avoids both operand packing and writes to product scratch.
+            for i in (0..m).step_by(MR) {
+                let a: [&[$scalar]; MR] = std::array::from_fn(|r| a.row(i + r));
+                for j in (0..n).step_by(NR) {
+                    let mut tile = [[<$vec>::ZERO; 4]; MR];
+                    for (p, row) in b.chunks_exact(n).enumerate() {
+                        let (lanes, _) = row[j..j + NR].as_chunks::<$lanes>();
+                        let rhs = [
+                            <$vec>::new(lanes[0]),
+                            <$vec>::new(lanes[1]),
+                            <$vec>::new(lanes[2]),
+                            <$vec>::new(lanes[3]),
+                        ];
+                        for (lhs, sums) in a.iter().zip(&mut tile) {
+                            let x = lhs[p];
+                            for (sum, y) in sums.iter_mut().zip(rhs) {
+                                *sum = $madd(x, y, *sum);
+                            }
+                        }
+                    }
+                    for (r, sums) in tile.iter().enumerate() {
+                        $store(&mut c.row_mut(i + r)[j..j + NR], sums, alpha, beta);
+                    }
+                }
+            }
+            true
+        }
+
         pub(crate) fn $gemm(
             alpha: $scalar,
             a: MatrixRef<'_, $scalar>,
@@ -82,20 +163,46 @@ macro_rules! packed_gemm {
             beta: $scalar,
             c: &mut MatrixMut<'_, $scalar>,
         ) -> bool {
+            let use_direct = cfg!(target_arch = "x86_64")
+                || (size_of::<$scalar>() == 8
+                    && cfg!(all(target_arch = "aarch64", target_feature = "neon")));
+            if use_direct
+                && ta == Transpose::None
+                && tb == Transpose::None
+                && $direct(alpha, a, b, beta, c)
+            {
+                return true;
+            }
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             if c.rows().min(c.cols()).min(a.op_shape(ta).1) >= 512
                 && $packed::<false, false, { 256 / (4 * $lanes) }>(
-                    alpha, a, ta, b, tb, beta, c, Triangle::Upper,
+                    alpha,
+                    a,
+                    ta,
+                    b,
+                    tb,
+                    beta,
+                    c,
+                    Triangle::Upper,
                 )
             {
                 return true;
             }
             $packed::<false, false, { 64 / (4 * $lanes) }>(
-                alpha, a, ta, b, tb, beta, c, Triangle::Upper,
+                alpha,
+                a,
+                ta,
+                b,
+                tb,
+                beta,
+                c,
+                Triangle::Upper,
             )
         }
 
         #[allow(clippy::too_many_arguments)]
+        // Keep the large packing frame out of the direct path.
+        #[inline(never)]
         fn $packed<const MIRROR_A: bool, const MIRROR_B: bool, const N_TILES: usize>(
             alpha: $scalar,
             a: MatrixRef<'_, $scalar>,
@@ -106,9 +213,12 @@ macro_rules! packed_gemm {
             c: &mut MatrixMut<'_, $scalar>,
             triangle: Triangle,
         ) -> bool {
-            // AArch64 has enough vector registers for a six-row tile.
+            // A two-row tile leaves room in x86-64's 16 baseline SIMD
+            // registers for eight accumulators, four RHS vectors and temporaries.
             const MR: usize = if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
                 6
+            } else if cfg!(target_arch = "x86_64") {
+                2
             } else {
                 4
             };
@@ -127,8 +237,13 @@ macro_rules! packed_gemm {
             } else {
                 64
             };
-            let narrow_f32 =
-                $lanes == 4 && !MIRROR_A && !MIRROR_B && !ta && !tb && n >= NR && m.min(k) >= 128;
+            let narrow_f32 = size_of::<$scalar>() == 4
+                && !MIRROR_A
+                && !MIRROR_B
+                && !ta
+                && !tb
+                && n >= NR
+                && m.min(k) >= 128;
             if m.min(n).min(k) < packing_min && !narrow_f32 {
                 return false;
             }
@@ -145,7 +260,22 @@ macro_rules! packed_gemm {
 
             let pack_a = |row: usize, p: usize, panel: &mut [[$scalar; MR]]| {
                 let active = (m - row).min(MR);
-                panel.fill([0.0; MR]);
+                if active != MR {
+                    panel.fill([0.0; MR]);
+                }
+                // Interleave both rows in one pass so LLVM can vectorize the pack.
+                if MR == 2 && active == 2 && !MIRROR_A && !ta {
+                    let end = p + panel.len();
+                    for ((pair, &first), &second) in panel
+                        .iter_mut()
+                        .zip(&a.row(row)[p..end])
+                        .zip(&a.row(row + 1)[p..end])
+                    {
+                        pair[0] = first;
+                        pair[1] = second;
+                    }
+                    return;
+                }
                 if MIRROR_A {
                     for (q, values) in panel.iter_mut().enumerate() {
                         pack_symmetric_row(a, p + q, row, triangle, &mut values[..active]);
@@ -243,6 +373,9 @@ macro_rules! packed_gemm {
                                         for (s, lane) in lanes[..active].iter_mut().enumerate() {
                                             *lane = b.row(col + s)[p + q];
                                         }
+                                    } else if active == NR {
+                                        // Fixed-size copies lower to vector loads for full tiles.
+                                        lanes.copy_from_slice(&b.row(p + q)[col..col + NR]);
                                     } else {
                                         lanes[..active]
                                             .copy_from_slice(&b.row(p + q)[col..col + active]);
@@ -265,7 +398,7 @@ macro_rules! packed_gemm {
                                 &cached_a[offset..offset + depth]
                             }
                         };
-                        if wide_strip {
+                        if wide_strip || cfg!(target_arch = "x86_64") {
                             // Consume each RHS tile across a row block while
                             // its working set is still in the private cache.
                             for (v, b) in pb.iter().enumerate() {
@@ -287,6 +420,10 @@ macro_rules! packed_gemm {
                             let active_cols = (n - col).min(NR);
                             for (r, vectors) in acc[..(m - i - u * MR).min(MR)].iter().enumerate() {
                                 let out = &mut c.row_mut(i + u * MR + r)[col..col + active_cols];
+                                if active_cols == NR {
+                                    $store(out, vectors, alpha, beta);
+                                    continue;
+                                }
                                 for (dst, sum) in out
                                     .iter_mut()
                                     .zip(vectors.iter().flat_map(|v| v.to_array()))
@@ -309,98 +446,30 @@ macro_rules! packed_gemm {
 
 // Keep the larger FP32 transpose cutoff for targets without the AArch64
 // fused microkernel, where lower setup cost can offset slower compute.
-packed_gemm!(gemm_f32, packed_f32, kernel_f32, madd_f32, f32, f32x4, 4, 128);
-// Keep the packed scratch frame out of the tiny-product fast path.
 packed_gemm!(
-    #[cfg_attr(all(target_arch = "aarch64", target_feature = "neon"), inline(never))]
-    packed_gemm_f64,
+    gemm_f32,
+    direct_f32,
+    store_f32,
+    packed_f32,
+    kernel_f32,
+    madd_f32,
+    f32,
+    FloatVec,
+    FLOAT_LANES,
+    128
+);
+packed_gemm!(
+    gemm_f64,
+    direct_f64,
+    store_f64,
     packed_f64,
     kernel_f64,
     madd_f64,
     f64,
-    f64x2,
-    2,
+    DoubleVec,
+    DOUBLE_LANES,
     64
 );
-
-pub(crate) fn gemm_f64(
-    alpha: f64,
-    a: MatrixRef<'_, f64>,
-    ta: Transpose,
-    b: MatrixRef<'_, f64>,
-    tb: Transpose,
-    beta: f64,
-    c: &mut MatrixMut<'_, f64>,
-) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if ta == Transpose::None && tb == Transpose::None && direct_gemm_f64(alpha, a, b, beta, c) {
-        return true;
-    }
-    packed_gemm_f64(alpha, a, ta, b, tb, beta, c)
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-fn direct_gemm_f64(
-    alpha: f64,
-    a: MatrixRef<'_, f64>,
-    b: MatrixRef<'_, f64>,
-    beta: f64,
-    c: &mut MatrixMut<'_, f64>,
-) -> bool {
-    const MR: usize = 4;
-    const NR: usize = 8;
-    let (m, n) = c.shape();
-    let k = a.cols();
-    if !(MR..=32).contains(&m) || !(NR..=32).contains(&n) || k > 32 || m % MR != 0 || n % NR != 0 {
-        return false;
-    }
-    let Some(b) = b.contiguous_data() else {
-        return false;
-    };
-    // Stream B straight from its rows. Keeping a complete tile in registers
-    // avoids both operand packing and writes to product scratch.
-    for i in (0..m).step_by(MR) {
-        let a = [a.row(i), a.row(i + 1), a.row(i + 2), a.row(i + 3)];
-        for j in (0..n).step_by(NR) {
-            let mut tile = [[f64x2::ZERO; 4]; MR];
-            for (p, row) in b.chunks_exact(n).enumerate() {
-                let (pairs, _) = row[j..j + NR].as_chunks::<2>();
-                let rhs = [
-                    f64x2::new(pairs[0]),
-                    f64x2::new(pairs[1]),
-                    f64x2::new(pairs[2]),
-                    f64x2::new(pairs[3]),
-                ];
-                for (lhs, sums) in a.iter().zip(&mut tile) {
-                    let x = lhs[p];
-                    for (sum, y) in sums.iter_mut().zip(rhs) {
-                        *sum = madd_f64(x, y, *sum);
-                    }
-                }
-            }
-            for (r, sums) in tile.iter().enumerate() {
-                let (out, _) = c.row_mut(i + r)[j..j + NR].as_chunks_mut::<2>();
-                if alpha == 1.0 && beta == 0.0 {
-                    for (dst, &sum) in out.iter_mut().zip(sums) {
-                        *dst = sum.to_array();
-                    }
-                } else {
-                    let alpha = f64x2::splat(alpha);
-                    let scale = f64x2::splat(beta);
-                    for (dst, &sum) in out.iter_mut().zip(sums) {
-                        let product = alpha * sum;
-                        *dst = if beta == 0.0 {
-                            product.to_array()
-                        } else {
-                            (product + scale * f64x2::new(*dst)).to_array()
-                        };
-                    }
-                }
-            }
-        }
-    }
-    true
-}
 
 pub(crate) fn symm_f64(
     alpha: f64,
@@ -412,16 +481,17 @@ pub(crate) fn symm_f64(
     c: &mut MatrixMut<'_, f64>,
 ) -> bool {
     let n = Transpose::None;
+    const TILES: usize = 64 / (4 * DOUBLE_LANES);
     match side {
-        Side::Left => packed_f64::<true, false, 8>(alpha, a, n, b, n, beta, c, triangle),
-        Side::Right => packed_f64::<false, true, 8>(alpha, b, n, a, n, beta, c, triangle),
+        Side::Left => packed_f64::<true, false, TILES>(alpha, a, n, b, n, beta, c, triangle),
+        Side::Right => packed_f64::<false, true, TILES>(alpha, b, n, a, n, beta, c, triangle),
     }
 }
 
 // Complex GEMM. Pack a short RHS panel into separate
 // real and imaginary vectors, then reuse it across a tile of output rows.
 macro_rules! packed_complex_gemm {
-    ($name:ident, $kernel:ident, $madd:ident, $complex:ident, $real:ty, $vec:ident, $lanes:literal) => {
+    ($name:ident, $kernel:ident, $madd:ident, $complex:ident, $real:ty, $vec:ident, $lanes:ident) => {
         #[inline(always)]
         fn $kernel<const MR: usize, const FUSE_SUM: bool>(
             a: &[[crate::$complex; MR]],
@@ -466,20 +536,37 @@ macro_rules! packed_complex_gemm {
             c: &mut MatrixMut<'_, crate::$complex>,
         ) -> bool {
             use crate::$complex;
-            const MR: usize = 4;
-            const ROW_TILES: usize = 8;
+            // As for real GEMM, each output row requires four vector accumulators.
+            // AVX-512 provides enough registers for four rows of accumulators.
+            const WIDE_X86: bool = cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "fma"
+            ));
+            const MR: usize = if cfg!(target_arch = "x86_64") && !WIDE_X86 {
+                2
+            } else {
+                4
+            };
+            const ROW_TILES: usize = 32 / MR;
             const NR: usize = 2 * $lanes;
             let (m, n) = c.shape();
             let k = a.op_shape(ta).1;
-            let fused = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
-            let min_rows = if fused { 16 } else { 64 };
-            let min_cols = if fused { 16 } else { 32 };
+            let neon = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+            let min_rows = if neon {
+                16
+            } else if cfg!(target_arch = "x86_64") {
+                32
+            } else {
+                64
+            };
+            let min_cols = if neon { 16 } else { 32 };
             if m < min_rows || k < min_cols || n < min_cols {
                 return false;
             }
-            // The fused kernel can cover the cost of packing smaller products.
+            // The NEON kernel can cover the cost of packing smaller products.
             // Other targets need more work to amortize a transformed operand.
-            if !fused && (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
+            if !neon && (ta != Transpose::None || tb != Transpose::None) && (k < 64 || n < 64) {
                 return false;
             }
             let zero = $complex::new(0.0, 0.0);
@@ -494,8 +581,9 @@ macro_rules! packed_complex_gemm {
                     })
                 })
             };
-            let min_fused_depth = if $lanes == 4 { 64 } else { 32 };
-            let fuse_sum = fused && k >= min_fused_depth && within_bound(a) && within_bound(b);
+            let min_fused_depth = if size_of::<$real>() == 4 { 64 } else { 32 };
+            let fuse_sum =
+                (neon || WIDE_X86) && k >= min_fused_depth && within_bound(a) && within_bound(b);
             let pack_left = |r: usize, p: usize, panel: &mut [[$complex; MR]]| {
                 let rows = (m - r).min(MR);
                 if ta == Transpose::None {
@@ -646,5 +734,21 @@ macro_rules! packed_complex_gemm {
     };
 }
 
-packed_complex_gemm!(gemm_c32, kernel_c32, madd_f32, Complex32, f32, f32x4, 4);
-packed_complex_gemm!(gemm_c64, kernel_c64, madd_f64, Complex64, f64, f64x2, 2);
+packed_complex_gemm!(
+    gemm_c32,
+    kernel_c32,
+    madd_f32,
+    Complex32,
+    f32,
+    FloatVec,
+    FLOAT_LANES
+);
+packed_complex_gemm!(
+    gemm_c64,
+    kernel_c64,
+    madd_f64,
+    Complex64,
+    f64,
+    DoubleVec,
+    DOUBLE_LANES
+);

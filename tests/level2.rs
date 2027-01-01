@@ -786,3 +786,52 @@ fn strided_gemv_padded_reverse_input_and_output_with_scaling() {
         }
     }
 }
+
+#[test]
+fn strided_gemv_handles_scratch_boundaries_and_negative_increments() {
+    use blas_rust::{Strided, StridedMut};
+
+    // Both scratch sizes, the transition to scalar execution and short rows.
+    for (m, n) in [
+        (15, 41),
+        (16, 16),
+        (39, 217),
+        (39, 218),
+        (65, 1983),
+        (65, 1984),
+    ] {
+        let data: Vec<f64> = (0..m * n).map(|i| (i % 7) as f64 - 3.).collect();
+        let a = MatrixRef::new(&data, m, n).unwrap();
+        for op in [N, T] {
+            let (rows, cols) = if op == N { (m, n) } else { (n, m) };
+            let mut x = vec![f64::NAN; 2 * cols - 1];
+            for (i, xi) in x.iter_mut().rev().step_by(2).enumerate() {
+                *xi = (i % 5) as f64 - 2.;
+            }
+            for beta in [0., -0.5] {
+                let mut y = vec![19.; 2 * rows];
+                y.iter_mut()
+                    .step_by(2)
+                    .for_each(|v| *v = if beta == 0. { f64::NAN } else { 4. });
+                gemv_strided(
+                    op,
+                    0.25,
+                    a,
+                    Strided::new(&x, x.len() - 1, -2, cols).unwrap(),
+                    beta,
+                    StridedMut::every(&mut y, 2).unwrap(),
+                )
+                .unwrap();
+                for (i, pair) in y.chunks_exact(2).enumerate() {
+                    let sum: f64 = (0..cols)
+                        .map(|j| {
+                            let entry = if op == N { a[(i, j)] } else { a[(j, i)] };
+                            entry * ((j % 5) as f64 - 2.)
+                        })
+                        .sum();
+                    assert_eq!(pair, [beta * 4. + 0.25 * sum, 19.]);
+                }
+            }
+        }
+    }
+}

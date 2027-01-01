@@ -485,3 +485,68 @@ fn packed_singular_lu_returns_partial_factors_and_preserves_rhs() {
     assert_eq!(packed_pivots, direct_pivots);
     assert_eq!(rhs, original_rhs);
 }
+
+#[test]
+fn vector_solves_preserve_inputs_and_reuse_both_factor_types() {
+    use blas_rust::ndarray_adapter::solve_vec;
+    use ndarray::array;
+
+    let a = array![[2.0_f64, 1.], [1., 3.]];
+    let b = array![7., 99., 4.];
+    assert_eq!(
+        solve_vec(a.t(), b.slice(s![..;-2])).unwrap(),
+        array![1., 2.]
+    );
+    assert_eq!(b, array![7., 99., 4.]);
+
+    let mut work = NdarrayWorkspace::portable();
+    let lu = work.lu_factor(a.view()).unwrap();
+    let chol = work.cholesky_factor(Triangle::Lower, a.view()).unwrap();
+    let mut rhs = b.clone();
+    assert_eq!(
+        work.solve_factored_vec_in_place(&lu, rhs.slice_mut(s![..;-2])),
+        Err(NdarrayError::CopyRequired { operand: "b" })
+    );
+    assert_eq!(rhs, b);
+    let mut work = work.with_copy_policy(CopyPolicy::Allow);
+    work.solve_factored_vec_in_place(&lu, rhs.slice_mut(s![..;-2]))
+        .unwrap();
+    assert_eq!(rhs, array![2., 99., 1.]);
+    rhs.assign(&b);
+    work.solve_cholesky_vec_in_place(&chol, rhs.slice_mut(s![..;-2]))
+        .unwrap();
+    assert!((rhs[0] - 2.).abs() < 1e-12 && (rhs[2] - 1.).abs() < 1e-12);
+    assert_eq!(rhs[1], 99.);
+    let mut other = array![5., 5.];
+    work.solve_factored_vec_in_place(&lu, other.view_mut())
+        .unwrap();
+    assert_eq!(other, array![2., 1.]);
+}
+
+#[test]
+fn vector_solves_handle_empty_singular_and_mismatched_inputs() {
+    use ndarray::{array, Array1};
+
+    let mut work = NdarrayWorkspace::<f64>::portable();
+    let empty = Array1::zeros(0);
+    assert_eq!(
+        work.solve_vec(Array2::zeros((0, 0)).view(), empty.view())
+            .unwrap(),
+        empty
+    );
+    let a = array![[1., 2.], [2., 4.]];
+    assert_eq!(
+        work.solve_vec(a.view(), array![1., 1.].view()),
+        Err(NdarrayError::Lapack(LapackError::Singular { index: 1 }))
+    );
+    let lu = work.lu_factor(Array2::eye(2).view()).unwrap();
+    let mut b = array![7.];
+    assert_eq!(
+        work.solve_factored_vec_in_place(&lu, b.view_mut()),
+        Err(NdarrayError::Lapack(LapackError::RhsRowMismatch {
+            expected: 2,
+            actual: 1
+        }))
+    );
+    assert_eq!(b, array![7.]);
+}

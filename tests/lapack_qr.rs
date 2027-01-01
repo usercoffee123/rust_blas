@@ -17,7 +17,14 @@ fn fixture(i: usize, j: usize) -> f64 {
 
 #[test]
 fn qr_reconstructs_and_forms_orthogonal_q_with_padding() {
-    for (m, n) in [(9, 5), (6, 11), (211, 197), (197, 211)] {
+    for (m, n) in [
+        (9, 5),
+        (6, 11),
+        (258, 129),
+        (193, 193),
+        (211, 197),
+        (197, 211),
+    ] {
         let stride = n + 3;
         let k = m.min(n);
         let mut factors = vec![77.; (m - 1) * stride + n];

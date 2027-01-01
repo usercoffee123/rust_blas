@@ -1,17 +1,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! Opt-in, checked access to Arm SME matrix kernels.
 
+#[cfg(feature = "sme2-gemm")]
+mod lu;
+mod packing;
+mod transpose;
+#[cfg(all(
+    feature = "sme2-gemm",
+    any(test, all(target_os = "macos", target_arch = "aarch64"))
+))]
+mod triangular;
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
-    fn blas_rust_sme_pack_a(m: usize, k: usize, a: *const f32, packed: *mut f32);
-    fn blas_rust_sme_pack_a_strided(
-        m: usize,
-        k: usize,
-        lda: usize,
-        a: *const f32,
-        packed: *mut f32,
-        transpose: std::ffi::c_int,
-    );
     fn sme_f32_available() -> std::ffi::c_int;
     #[cfg(feature = "threading")]
     fn sme_single_performance_cluster_cores() -> std::ffi::c_int;
@@ -49,34 +50,28 @@ extern "C" {
         c: *mut f32,
         scratch: *mut f32,
     ) -> std::ffi::c_int;
-    fn sme_sgemm_grouped(
+    fn blas_rust_sme2_sgemm_full_tiles(
         m: usize,
         n: usize,
         k: usize,
         a: *const f32,
         b: *const f32,
         c: *mut f32,
-        scratch: *mut f32,
-        columns: usize,
-    );
-    #[cfg(feature = "threading")]
-    fn sme_pack_b_group(
-        n: usize,
-        k: usize,
-        b: *const f32,
         start: usize,
-        width: usize,
-        panel: *mut f32,
+        end: usize,
+        packed_b: std::ffi::c_int,
     );
-    fn blas_rust_sme_sgemm_packed_rhs(
+    fn blas_rust_sme2_sgemm_online_tiles(
         m: usize,
         n: usize,
         k: usize,
         a: *const f32,
         b: *const f32,
         c: *mut f32,
-    ) -> std::ffi::c_int;
-    #[cfg(feature = "threading")]
+        panel: *mut f32,
+        start: usize,
+        end: usize,
+    );
     fn sme_sgemm_run_group(
         m: usize,
         n: usize,
@@ -146,15 +141,6 @@ extern "C" {
 #[cfg(all(feature = "sme2-gemm", target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn blas_sme2_dgemm_available() -> std::ffi::c_int;
-    fn blas_lu_leaf_columns_f64(
-        rows: usize,
-        cols: usize,
-        a: *mut f64,
-        stride: usize,
-        columns: *mut f64,
-        panel: *mut f64,
-        pivots: *mut usize,
-    ) -> usize;
     fn blas_sme2_dtrsm_narrow(
         m: usize,
         n: usize,
@@ -169,13 +155,11 @@ extern "C" {
     fn blas_sme2_dtrsm_lower(
         m: usize,
         n: usize,
-        a: *const f64,
-        lda: usize,
+        inverse: *const f64,
         b: *mut f64,
         ldb: usize,
-        left: *mut f64,
+        left: *const f64,
         right: *mut f64,
-        unit: std::ffi::c_int,
         transposed: std::ffi::c_int,
         retain_right: std::ffi::c_int,
     ) -> std::ffi::c_int;
@@ -188,7 +172,7 @@ extern "C" {
         ldb: usize,
         left: *mut f64,
         right: *mut f64,
-        unit: std::ffi::c_int,
+        inverse: *const f64,
     ) -> std::ffi::c_int;
     fn blas_sme2_lu_subtract_packed(
         m: usize,
@@ -234,14 +218,13 @@ extern "C" {
         right: *mut f64,
         right_columns: usize,
     ) -> std::ffi::c_int;
-    fn blas_rust_ssyrk(
-        n: usize,
+    fn blas_rust_sme2_ssyrk_tiles(
+        padded: usize,
         k: usize,
-        a: *const f32,
-        packed: *mut f32,
+        packed: *const f32,
         product: *mut f32,
         upper: std::ffi::c_int,
-    ) -> std::ffi::c_int;
+    );
     fn blas_rust_cgemm_split(
         m: usize,
         n: usize,
@@ -535,18 +518,23 @@ impl Sme {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            // SAFETY: The operand and scratch lengths and OS feature have
-            // been checked. Each mutable slice is disjoint from the others.
-            Ok(unsafe {
-                blas_rust_ssyrk(
-                    n,
+            // SAFETY: Detection established SME support. Recheck this thread's width.
+            if unsafe { sme_grouped_available() } == 0 {
+                return Ok(false);
+            }
+            packing::left(n, k, k, a, false, packed);
+            // SAFETY: The exact lengths cover all full tiles, including the
+            // zero-padded tail. The output cannot alias the packed operand.
+            unsafe {
+                blas_rust_sme2_ssyrk_tiles(
+                    padded,
                     k,
-                    a.as_ptr(),
-                    packed.as_mut_ptr(),
+                    packed.as_ptr(),
                     product.as_mut_ptr(),
                     _upper.into(),
                 )
-            } != 0)
+            }
+            Ok(true)
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         Ok(false)
@@ -810,7 +798,7 @@ impl Sme {
     ) -> Option<usize> {
         let len = rows.checked_mul(cols)?;
         if !self.dgemm
-            || cols != 32
+            || cols != lu::WIDTH
             || rows < cols
             || pivots.len() != cols
             || !matrix_fits(rows, cols, stride, a.len())
@@ -819,22 +807,14 @@ impl Sme {
         {
             return None;
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: The checked lengths cover all strided and packed accesses.
-        // All writable arrays are mutually exclusive.
-        return Some(unsafe {
-            blas_lu_leaf_columns_f64(
-                rows,
-                cols,
-                a.as_mut_ptr(),
-                stride,
-                columns.as_mut_ptr(),
-                panel.as_mut_ptr(),
-                pivots.as_mut_ptr(),
-            )
-        });
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        None
+        Some(lu::factor(
+            rows,
+            a,
+            stride,
+            &mut columns[..len],
+            &mut panel[..len],
+            pivots,
+        ))
     }
 
     /// Solves a triangular system with 9 to 16 right-hand sides in place.
@@ -862,21 +842,26 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: Both matrix views fit their backing slices, including live
-        // elements of partial tiles, and scratch is disjoint from both views.
-        return Ok(unsafe {
-            blas_sme2_dtrsm_narrow(
-                m,
-                n,
-                a.as_ptr(),
-                lda,
-                b.as_mut_ptr(),
-                ldb,
-                left.as_mut_ptr(),
-                unit.into(),
-                upper.into(),
-            )
-        } != 0);
+        {
+            if !unit && !triangular::narrow_supported(m, a, lda) {
+                return Ok(false);
+            }
+            // SAFETY: Both matrix views fit their backing slices, including live
+            // elements of partial tiles, and scratch is disjoint from both views.
+            Ok(unsafe {
+                blas_sme2_dtrsm_narrow(
+                    m,
+                    n,
+                    a.as_ptr(),
+                    lda,
+                    b.as_mut_ptr(),
+                    ldb,
+                    left.as_mut_ptr(),
+                    unit.into(),
+                    upper.into(),
+                )
+            } != 0)
+        }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (unit, upper);
@@ -939,21 +924,28 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: The checked lengths cover the strided views and packed
-        // panels. All writable slices are disjoint.
-        return Ok(unsafe {
-            blas_sme2_dtrsm_upper(
-                m,
-                n,
-                a.as_ptr(),
-                lda,
-                b.as_mut_ptr(),
-                ldb,
-                left.as_mut_ptr(),
-                right.as_mut_ptr(),
-                unit.into(),
-            )
-        } != 0);
+        {
+            let mut inverse = [0.; 1536];
+            if !triangular::inverse_diagonal(a, lda, unit, true, &mut inverse[..m]) {
+                return Ok(false);
+            }
+            triangular::pack_upper_diagonal(m, a, lda, left);
+            // SAFETY: The checked lengths cover the strided views and packed
+            // panels. All writable slices are disjoint.
+            Ok(unsafe {
+                blas_sme2_dtrsm_upper(
+                    m,
+                    n,
+                    a.as_ptr(),
+                    lda,
+                    b.as_mut_ptr(),
+                    ldb,
+                    left.as_mut_ptr(),
+                    right.as_mut_ptr(),
+                    inverse.as_ptr(),
+                )
+            } != 0)
+        }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = unit;
@@ -1017,23 +1009,28 @@ impl Sme {
             return Err(ShapeMismatch);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: The checked lengths cover every packed and strided access.
-        // Output and scratch are disjoint and the OS enabled FP64 ZA.
-        return Ok(unsafe {
-            blas_sme2_dtrsm_lower(
-                m,
-                n,
-                a.as_ptr(),
-                lda,
-                b.as_mut_ptr(),
-                ldb,
-                left.as_mut_ptr(),
-                right.as_mut_ptr(),
-                unit.into(),
-                transposed.into(),
-                retain_right.into(),
-            )
-        } != 0);
+        {
+            let mut inverse = [0.; 512];
+            if !triangular::inverse_diagonal(a, lda, unit, false, &mut inverse[..m]) {
+                return Ok(false);
+            }
+            triangular::pack_lower(m, a, lda, left);
+            // SAFETY: The checked lengths cover every packed and strided access.
+            // Output and scratch are disjoint and the OS enabled FP64 ZA.
+            Ok(unsafe {
+                blas_sme2_dtrsm_lower(
+                    m,
+                    n,
+                    inverse.as_ptr(),
+                    b.as_mut_ptr(),
+                    ldb,
+                    left.as_ptr(),
+                    right.as_mut_ptr(),
+                    transposed.into(),
+                    retain_right.into(),
+                )
+            } != 0)
+        }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = unit;
@@ -1541,20 +1538,39 @@ impl Sme {
             return false;
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        // SAFETY: The packed layout, dense lengths and full tiles are checked.
-        // The exclusive output cannot overlap either input.
-        return unsafe {
-            blas_rust_sme_sgemm_packed_rhs(
-                m,
-                n,
-                k,
-                a.data.as_ptr(),
-                b_transposed.data.as_ptr(),
-                c.as_mut_ptr(),
-            ) != 0
-        };
+        {
+            // SAFETY: Detection established SME support. Recheck this thread's width.
+            if unsafe { sme_grouped_available() } == 0 {
+                return false;
+            }
+            for start in (0..n).step_by(256) {
+                let end = n.min(start + 256);
+                // SAFETY: All dimensions and groups contain complete tiles.
+                // B starts at the group's panel. The checked output is disjoint.
+                unsafe {
+                    blas_rust_sme2_sgemm_full_tiles(
+                        m,
+                        n,
+                        k,
+                        a.data.as_ptr(),
+                        b_transposed.data[start * k..].as_ptr(),
+                        c.as_mut_ptr(),
+                        start,
+                        end,
+                        1,
+                    );
+                }
+            }
+            true
+        }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         false
+    }
+
+    fn use_sme2_groups(&self, m: usize, n: usize, k: usize) -> bool {
+        let wide = (128..=1024).contains(&m) && n >= 4096 && k >= 1536 && (m < 256 || k < 3072);
+        let short = (64..=256).contains(&m) && n >= 1024 && k >= 1024;
+        self.f32_sme2 && (wide || short)
     }
 
     fn group_columns(&self, m: usize, n: usize, k: usize, scratch_len: usize) -> usize {
@@ -1562,22 +1578,13 @@ impl Sme {
             return 0;
         }
         let large_rectangular = m >= 256 && n >= 1024 && k >= 3072;
-        let wide = self.f32_sme2
-            && (128..=1024).contains(&m)
-            && n >= 4096
-            && k >= 1536
-            && (m < 256 || k < 3072);
-        let short = self.f32_sme2 && (64..=256).contains(&m) && n >= 1024 && k >= 1024;
-        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !wide && !short {
+        let use_sme2 = self.use_sme2_groups(m, n, k);
+        if m.min(n).min(k) < GROUP_MIN && !large_rectangular && !use_sme2 {
             return 0;
         }
         // The packed A and B working set stays within a few MiB even when
         // the row-major RHS spans many more pages.
-        let max_columns = if wide || short {
-            256
-        } else {
-            MAX_GROUP_COLUMNS
-        };
+        let max_columns = if use_sme2 { 256 } else { MAX_GROUP_COLUMNS };
         (scratch_len / k).min(n).min(max_columns) / TILE * TILE
     }
 
@@ -1794,19 +1801,7 @@ impl Sme {
                     .par_chunks_mut(panels * TILE * k)
                     .enumerate()
                     .for_each(|(group, packed)| {
-                        // SAFETY: This tile-aligned slice covers exactly
-                        // its columns times k and writes only this worker's
-                        // exclusive portion of the next group.
-                        unsafe {
-                            sme_pack_b_group(
-                                n,
-                                k,
-                                b.as_ptr(),
-                                start + group * panels * TILE,
-                                packed.len() / k,
-                                packed.as_mut_ptr(),
-                            );
-                        }
+                        packing::right(n, k, b, start + group * panels * TILE, packed, 32);
                     });
             };
             pool.install(|| pack(current_buf, 0, width));
@@ -1917,19 +1912,7 @@ impl Sme {
             {
                 return Err(ShapeMismatch);
             }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            // SAFETY: The checked stride and span cover each input row and
-            // the exact scratch length covers all disjoint output panels.
-            unsafe {
-                blas_rust_sme_pack_a_strided(
-                    m,
-                    k,
-                    lda,
-                    a.as_ptr(),
-                    scratch.as_mut_ptr(),
-                    transpose.into(),
-                );
-            }
+            packing::left(m, k, lda, a, transpose, scratch);
         }
         Ok(PackedA {
             m,
@@ -1945,19 +1928,7 @@ impl Sme {
         a: &[f32],
         scratch: &'a mut [f32],
     ) -> PackedA<'a> {
-        if m != 0 && k != 0 {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            // SAFETY: The checked product is the exact length of both slices.
-            // The immutable input and writable output are disjoint by borrowing.
-            unsafe {
-                blas_rust_sme_pack_a(m, k, a.as_ptr(), scratch.as_mut_ptr())
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            {
-                let _ = a;
-                unreachable!("Sme::detect cannot construct a handle on this target");
-            }
-        }
+        packing::left(m, k, k, a, false, scratch);
         PackedA {
             m,
             k,
@@ -2032,22 +2003,67 @@ impl Sme {
                 }
             };
             let columns = self.group_columns(m, n, k, scratch.len());
-            if columns != 0 {
-                // SAFETY: Checked sizes cover each matrix. Group columns
-                // are tile-aligned, with columns*k <= scratch.len(). The
-                // checked layout of packed A and exclusive borrows keep all
-                // writes in disjoint buffers. C rechecks the streaming width.
-                unsafe {
-                    sme_sgemm_grouped(
-                        m,
-                        n,
-                        k,
-                        data.as_ptr(),
-                        b.as_ptr(),
-                        c.as_mut_ptr(),
-                        scratch.as_mut_ptr(),
-                        columns,
-                    )
+            // SAFETY: Detection established SME support. Fixed tiles also
+            // require 16 streaming lanes on the current thread.
+            if columns != 0 && unsafe { sme_grouped_available() } != 0 {
+                let rows = m / TILE * TILE;
+                let cols = n / TILE * TILE;
+                let sme2 = self.use_sme2_groups(m, n, k);
+                for start in (0..cols).step_by(columns) {
+                    let end = cols.min(start + columns);
+                    let panel = &mut scratch[..(end - start) * k];
+                    // Reuse the first tile's RHS loads for the remaining rows.
+                    if sme2 && rows >= 96 {
+                        // SAFETY: Full tiles have checked dense spans. Scratch
+                        // covers the online kernel's k by TILE temporary.
+                        unsafe {
+                            blas_rust_sme2_sgemm_online_tiles(
+                                rows,
+                                n,
+                                k,
+                                data.as_ptr(),
+                                b.as_ptr(),
+                                c.as_mut_ptr(),
+                                panel.as_mut_ptr(),
+                                start,
+                                end,
+                            )
+                        }
+                    } else {
+                        packing::right(n, k, b, start, panel, if sme2 { 8 } else { 32 });
+                        // SAFETY: The checked disjoint buffers cover complete
+                        // tiles and the packed panel starts at this group.
+                        unsafe {
+                            if sme2 {
+                                blas_rust_sme2_sgemm_full_tiles(
+                                    rows,
+                                    n,
+                                    k,
+                                    data.as_ptr(),
+                                    panel.as_ptr(),
+                                    c.as_mut_ptr(),
+                                    start,
+                                    end,
+                                    1,
+                                )
+                            } else {
+                                sme_sgemm_run_group(
+                                    rows,
+                                    n,
+                                    k,
+                                    data.as_ptr(),
+                                    panel.as_ptr(),
+                                    c.as_mut_ptr(),
+                                    start,
+                                    end,
+                                )
+                            }
+                        }
+                    }
+                }
+                if rows != m || cols != n {
+                    // SAFETY: The checked buffers cover the masked tail tiles.
+                    unsafe { sme_sgemm(m, n, k, data.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 1) }
                 }
                 return;
             }
