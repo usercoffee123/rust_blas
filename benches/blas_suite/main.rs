@@ -288,8 +288,11 @@ impl Options {
             !options.cpu_sweep
                 || (!options.scaling
                     && cfg!(feature = "threading")
-                    && options.backends == [Backend::OpenBlas, Backend::Portable]),
-            "--cpu-sweep requires threading and --backend openblas --backend portable"
+                    && matches!(
+                        options.backends.as_slice(),
+                        [Backend::OpenBlas, Backend::Portable | Backend::Native]
+                    )),
+            "--cpu-sweep requires threading and OpenBLAS paired with portable or native Rust"
         );
         assert!(
             !options.scaling || !options.backends.contains(&Backend::Gpu),
@@ -1041,7 +1044,14 @@ fn main() -> std::process::ExitCode {
     };
     if options.cpu_sweep {
         #[cfg(feature = "threading")]
-        assert_eq!(portable.num_threads(), options.workers);
+        {
+            let active = if options.backends.contains(&Backend::Native) {
+                &native
+            } else {
+                &portable
+            };
+            assert_eq!(active.num_threads(), options.workers);
+        }
     }
     let ctx = Context {
         portable,
@@ -1204,6 +1214,7 @@ fn main() -> std::process::ExitCode {
     )
     .unwrap();
     writeln!(metadata, "cpu_sweep={}", options.cpu_sweep).unwrap();
+    writeln!(metadata, "x86_dispatch={}", x86_name()).unwrap();
     if let Ok(flags) = env::var("OPENBLAS_BUILD_FLAGS") {
         writeln!(metadata, "openblas_build_flags={flags:?}").unwrap();
     }

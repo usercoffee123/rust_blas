@@ -60,7 +60,11 @@ struct LuCholesky<T> {
 pub(super) fn sweep_workspace(runner: &Runner) -> Option<blas_rust::LinearAlgebraWorkspace> {
     #[cfg(feature = "threading")]
     if runner.options.cpu_sweep {
-        let mut workspace = blas_rust::LinearAlgebraWorkspace::portable();
+        let mut workspace = if runner.options.backends.contains(&Backend::Native) {
+            blas_rust::LinearAlgebraWorkspace::new()
+        } else {
+            blas_rust::LinearAlgebraWorkspace::portable()
+        };
         let gemm = workspace.gemm_workspace();
         gemm.set_num_threads(runner.options.workers)
             .expect("initialize LAPACK workers");
