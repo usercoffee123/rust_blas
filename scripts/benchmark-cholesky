@@ -1,0 +1,30 @@
+#!/bin/sh
+# Measure repeated FP64 lower Cholesky calls, excluding input restoration.
+set -eu
+order=512
+sample_ms=3000
+if [ "${1:-}" = --large ]; then
+    # A single large factorization already exceeds the sampling floor.
+    order=6144
+    sample_ms=1
+    shift
+fi
+if [ "$#" -gt 2 ]; then
+    echo "Usage: $0 [--large] [output-directory [prebuilt-blas_suite]]" >&2
+    exit 2
+fi
+out=${1:-target/cholesky-$order-$(date -u +%Y%m%dT%H%M%SZ)}
+if [ -e "$out" ]; then
+    echo "Choose a fresh output directory. $out already exists." >&2
+    exit 2
+fi
+if [ "$#" -eq 2 ]; then
+    set -- "$2"
+else
+    set -- cargo bench --locked --bench blas_suite --features openblas-bench,ndarray --
+fi
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+"$@" --tier large --case-id "LAPACK-dpotrf-${order}x${order}-cond2" \
+    --backend openblas --backend portable --threads 1 --timing routine \
+    --rounds 3 --sample-ms "$sample_ms" --order-seed 8241 --out "$out"
+cat "$out/comparison.csv"

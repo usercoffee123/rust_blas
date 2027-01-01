@@ -945,7 +945,7 @@ fn select_cases(options: &Options) -> Selection {
     let mut lapack = if blas_only {
         Vec::new()
     } else {
-        lapack_cases::inventory(options.tier)
+        lapack_cases::inventory(options.tier, &options.exact_cases)
     };
     lapack.retain(|case| selected(&case.id));
     let mut application = if blas_only {

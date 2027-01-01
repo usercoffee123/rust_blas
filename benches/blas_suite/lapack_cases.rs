@@ -201,7 +201,7 @@ fn precision(name: &str) -> Precision {
     }
 }
 
-pub(super) fn inventory(tier: usize) -> Vec<Case> {
+pub(super) fn inventory(tier: usize, exact_cases: &[String]) -> Vec<Case> {
     use Routine::*;
     let mut cases = Vec::new();
     for scale in 0..=tier {
@@ -261,7 +261,7 @@ pub(super) fn inventory(tier: usize) -> Vec<Case> {
         push(Gees, "zgees", spectral, spectral, 0, true);
         push(Gges, "zgges", spectral, spectral, 0, true);
     }
-    extend_inventory(&mut cases, tier);
+    extend_inventory(&mut cases, tier, exact_cases);
     extend_qr_inventory(&mut cases, tier);
     extend_indefinite_inventory(&mut cases, tier);
     extend_spectral_inventory(&mut cases, tier);
@@ -594,7 +594,7 @@ fn extend_qr_inventory(cases: &mut Vec<Case>, tier: usize) {
     }
 }
 
-fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
+fn extend_inventory(cases: &mut Vec<Case>, tier: usize, exact_cases: &[String]) {
     use Fixture::*;
     use Routine::*;
     let mut push = |routine, name: &str, m, n, rhs, job, fixture: Fixture, bandwidth| {
@@ -637,6 +637,15 @@ fn extend_inventory(cases: &mut Vec<Case>, tier: usize) {
         for n in [127, 129, 255, 256, 257] {
             push(Potrf, "dpotrf", n, n, 0, '-', Cond2, no_band);
         }
+    }
+    // One matrix occupies 288 MiB. Keep this sustained workload out of
+    // normal suite runs, even when filtering by a routine substring.
+    if tier == 2
+        && exact_cases
+            .iter()
+            .any(|id| id == "LAPACK-dpotrf-6144x6144-cond2")
+    {
+        push(Potrf, "dpotrf", 6144, 6144, 0, '-', Cond2, no_band);
     }
     for n in [32, 128, 512, 1024, 2048][..[2, 4, 5][tier]]
         .iter()

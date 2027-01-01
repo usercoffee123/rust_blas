@@ -11,6 +11,11 @@ unblocked implementation remains available.
 
 ## Results
 
+A [longer follow-up](../epyc-9554-cholesky/README.md) measured 512²
+Cholesky in isolation. The 15% gain below was specific to this short
+suite. With three-second samples the default build gained 3.9% and the
+host build lost 4–6% throughput.
+
 All 12 processes passed numerical validation. Each speedup compares
 Rust against its paired baseline in this run.
 
